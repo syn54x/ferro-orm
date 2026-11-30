@@ -64,11 +64,29 @@ would change an applied step's checksum."""
 SQL_STEP_PLACEHOLDER = """\
 -- write this step
 --
--- A `-- ferro:` header goes on the first line of the file, above this comment.
--- Under `-- ferro: no-transaction`, a statement that times out waiting for a
--- lock on Postgres makes the whole step run again from its first statement.
--- Write every statement so it is safe to repeat (IF NOT EXISTS, an UPDATE that
--- sets a value rather than adding to one), or split the step.
+-- Headers go on the first lines of the file, above this comment, one per line
+-- as `-- ferro: <option>`. With none, the step runs in a transaction. Options:
+--
+--   no-transaction     run outside a transaction, as CREATE INDEX CONCURRENTLY
+--                      needs (Postgres only; SQLite refuses it). A statement
+--                      that times out waiting for a lock makes the whole step
+--                      run again from its first statement, so each statement
+--                      must be safe to repeat:
+--                        repeats safely:  UPDATE "author" SET "version" = 2 WHERE "version" = 1;
+--                        does not:        UPDATE "author" SET "version" = "version" + 1;
+--                        DROP INDEX CONCURRENTLY IF EXISTS "author_lower_email";
+--                        CREATE INDEX CONCURRENTLY "author_lower_email" ON "author" (lower("email"));
+--   foreign-keys-off   turn foreign-key checks off while the step runs
+--                      (SQLite only; Postgres refuses it)
+--   destructive        the step discards data (a review flag)
+--   data-dependent     the step can fail on existing rows (a review flag)
+--   expand             the previous release keeps working beside this step;
+--                      without it the step is contract
+--   nothing-to-reverse <reason>   in the .down file: reverting runs nothing
+--   irreversible <reason>         in the .down file: reverting is refused
+--
+-- https://ferro-orm.x54.sh/guide/schema/migrations/#step-file-headers
+-- https://ferro-orm.x54.sh/reference/migrations/#step-file-headers
 """
 """The body of a hand-written step `new --sql-step` adds."""
 
