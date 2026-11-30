@@ -61,7 +61,15 @@ GITATTRIBUTES = "* -text\n"
 """Mark every migration file byte-exact: a line-ending conversion on checkout
 would change an applied step's checksum."""
 
-SQL_STEP_PLACEHOLDER = "-- write this step\n"
+SQL_STEP_PLACEHOLDER = """\
+-- write this step
+--
+-- A `-- ferro:` header goes on the first line of the file, above this comment.
+-- Under `-- ferro: no-transaction`, a statement that times out waiting for a
+-- lock on Postgres makes the whole step run again from its first statement.
+-- Write every statement so it is safe to repeat (IF NOT EXISTS, an UPDATE that
+-- sets a value rather than adding to one), or split the step.
+"""
 """The body of a hand-written step `new --sql-step` adds."""
 
 _NAME = re.compile(r"^[a-z0-9_]+$")

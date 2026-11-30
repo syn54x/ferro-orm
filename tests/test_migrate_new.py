@@ -271,14 +271,25 @@ def test_dropping_a_model_drops_children_first_and_the_down_recreates_them(
     )
 
 
+SQL_STEP_SCAFFOLD = """\
+-- write this step
+--
+-- A `-- ferro:` header goes on the first line of the file, above this comment.
+-- Under `-- ferro: no-transaction`, a statement that times out waiting for a
+-- lock on Postgres makes the whole step run again from its first statement.
+-- Write every statement so it is safe to repeat (IF NOT EXISTS, an UPDATE that
+-- sets a value rather than adding to one), or split the step.
+"""
+
+
 def test_a_hand_written_sql_step_is_a_portable_placeholder(project, pkg):
     write_config(project, pkg)
     write_models(project, pkg, AUTHOR)
     assert run("migrate", "new", "create_author", "--sql-step", "fix_rows") == 0
 
     migration = project / "migrations/0001_create_author"
-    assert (migration / "02_fix_rows.up.sql").read_text() == "-- write this step\n"
-    assert (migration / "02_fix_rows.down.sql").read_text() == "-- write this step\n"
+    assert (migration / "02_fix_rows.up.sql").read_text() == SQL_STEP_SCAFFOLD
+    assert (migration / "02_fix_rows.down.sql").read_text() == SQL_STEP_SCAFFOLD
     assert (migration / "01_schema.up.sqlite.sql").exists()
 
     # With no schema change, the hand-written step is the whole migration and
@@ -294,6 +305,19 @@ def test_a_hand_written_sql_step_is_a_portable_placeholder(project, pkg):
     child = json.loads((second / "ir.json").read_text())
     assert child["parent_checksum"] == sha384(migration / "ir.json")
     assert child["payload"] == parent["payload"]
+    assert run("migrate", "check") == 0
+
+
+def test_a_no_transaction_header_on_the_scaffold_first_line_passes_check(
+    project, pkg
+):
+    write_config(project, pkg)
+    write_models(project, pkg, AUTHOR)
+    assert run("migrate", "new", "create_author", "--sql-step", "fix_rows") == 0
+
+    for name in ("02_fix_rows.up.sql", "02_fix_rows.down.sql"):
+        step = project / "migrations/0001_create_author" / name
+        step.write_text("-- ferro: no-transaction\n" + step.read_text())
     assert run("migrate", "check") == 0
 
 

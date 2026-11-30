@@ -200,7 +200,7 @@ def new(
         database: The configured database.
         name: The migration's name: lowercase letters, digits and `_`.
         sql_step: Also add a hand-written portable SQL step
-            `NN_<sql_step>.up.sql` / `.down.sql` holding `-- write this step`.
+            `NN_<sql_step>.up.sql` / `.down.sql` holding a placeholder comment.
         data_step: Also add a Python data step `NN_backfill_<model>.py` over
             this model (its class name, `Author`), whose `up` and `down` hold
             `todo("write this step")` (or the project's

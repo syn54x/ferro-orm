@@ -312,6 +312,16 @@ def test_a_sql_step_precedes_the_data_step_whether_or_not_the_models_changed(
     ]
     assert (migrations(project) / "0002_slugs" / "02_audit.up.sql").read_text() == (
         "-- write this step\n"
+        "--\n"
+        "-- A `-- ferro:` header goes on the first line of the file, above this"
+        " comment.\n"
+        "-- Under `-- ferro: no-transaction`, a statement that times out waiting"
+        " for a\n"
+        "-- lock on Postgres makes the whole step run again from its first"
+        " statement.\n"
+        "-- Write every statement so it is safe to repeat (IF NOT EXISTS, an"
+        " UPDATE that\n"
+        "-- sets a value rather than adding to one), or split the step.\n"
     )
 
     # The models change nothing: the SQL step, then the data step.
