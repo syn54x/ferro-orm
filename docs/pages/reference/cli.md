@@ -105,7 +105,7 @@ On a terminal the heading is bold with a green tick, and each file's stem is col
 | Flag | What it does |
 | :--- | :--- |
 | `NAME` | The migration's name: lowercase letters, digits and `_`. |
-| `--sql-step NAME` | Also add a hand-written SQL step `NN_<name>.up.sql` / `.down.sql` that serves every dialect. Given a `-- ferro: no-transaction` header, the step runs again from its first statement when a statement times out on a Postgres lock, so write every statement to be safe to repeat ([Step file headers](../guide/schema/migrations.md#step-file-headers)). |
+| `--sql-step NAME` | Also add a hand-written SQL step `NN_<name>.up.sql` / `.down.sql` that serves every dialect. The files start with a comment listing the headers the step can carry. Given a `-- ferro: no-transaction` header (Postgres only), the step runs again from its first statement when a statement times out on a Postgres lock, so write every statement to be safe to repeat ([Step file headers](../guide/schema/migrations.md#step-file-headers)). |
 | `--data-step MODEL` | Also add a Python data step `NN_backfill_<model>.py` over this model (its class name), to be written where it says `todo(...)`. |
 | `--data-only` | Write only the `--data-step`: no DDL, and a full copy of the previous migration's snapshot. |
 | `--no-backfill TABLE.COLUMN` | Replace the generated backfill of this column with a guard step that fails the migration while any row still needs a value. Repeatable. |

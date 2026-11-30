@@ -237,7 +237,7 @@ ok Wrote migrations/0003_fix_slugs/
 
 The data step says `todo("write this step")` where your code goes. The flags:
 
-- `--sql-step <name>` adds `NN_<name>.up.sql` / `.down.sql` without a dialect suffix: one file serves every dialect, so write portable SQL. The files start with `-- write this step` and a comment: a `-- ferro:` header goes on the file's first line, and a `no-transaction` step [re-runs from its first statement](#step-file-headers) when a statement times out on a Postgres lock.
+- `--sql-step <name>` adds `NN_<name>.up.sql` / `.down.sql` without a dialect suffix: one file serves every dialect, so write portable SQL. The files start with `-- write this step` and a comment you delete once the step is written. It lists every header a hand-written step can carry and says the headers go on the first lines of the file. It also gives the re-run rule for `no-transaction`, with statements that are safe to repeat and one that is not, and links to [Step file headers](#step-file-headers). SQLite refuses `no-transaction`, and Postgres refuses `foreign-keys-off`.
 - `--data-step <Model>` adds a Python data step over that model (`NN_backfill_<model>.py`), with `todo("write this step")` in its `up` and `down`.
 - `--data-only` writes only the data step: no DDL, and a copy of the previous snapshot.
 

@@ -26,8 +26,8 @@ A step file may open with `-- ferro: …` lines. The generator writes them, exce
 | :--- | :--- |
 | `-- ferro: destructive` | The step discards data: it drops a column, a table or an enum type. Review is the gate; nothing refuses it. |
 | `-- ferro: data-dependent` | The step discards nothing but fails on rows that do not satisfy it: a `NOT NULL`, a unique over existing rows, a type cast, the validation of a staged constraint, a removed enum label. |
-| `-- ferro: no-transaction` | The runner opens no transaction around the step, so a statement such as `CREATE INDEX CONCURRENTLY` can run. The step is written to be safe to re-run from its first statement. |
-| `-- ferro: foreign-keys-off` | A SQLite [table rebuild](../guide/schema/migrations.md#sqlite-table-rebuilds): the runner turns foreign-key enforcement off while the step runs. |
+| `-- ferro: no-transaction` | The runner opens no transaction around the step, so a statement such as `CREATE INDEX CONCURRENTLY` can run. The step is written to be safe to re-run from its first statement. Postgres only: SQLite refuses it. |
+| `-- ferro: foreign-keys-off` | A SQLite [table rebuild](../guide/schema/migrations.md#sqlite-table-rebuilds): the runner turns foreign-key enforcement off while the step runs. SQLite only: Postgres refuses it. |
 | `-- ferro: not-applicable` | This dialect has nothing to do at this step number. |
 | `-- ferro: expand` | In a [hand-written SQL step](../guide/schema/migrations.md#hand-written-steps): its author declares it *expand*, so the previous release's writes keep succeeding beside it (see [step classes](#step-classes)). A hand-written step without it is *contract*. The generator never writes it: a generated step's class comes from what the step does. |
 | `-- ferro: nothing-to-reverse <reason>` | In a `.down` file: reverting removes the step's record and runs nothing. |
