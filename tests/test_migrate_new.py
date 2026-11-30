@@ -21,6 +21,7 @@ import pytest
 
 import ferro
 from ferro._core import _live_schema_ir, _plan_from_ir
+from ferro.migrations.layout import read_migrations
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -308,17 +309,32 @@ def test_a_hand_written_sql_step_is_a_portable_placeholder(project, pkg):
     assert run("migrate", "check") == 0
 
 
-def test_a_no_transaction_header_on_the_scaffold_first_line_passes_check(
-    project, pkg
+@pytest.mark.parametrize(
+    ("place", "no_transaction"), [("first_line", True), ("below_comment", False)]
+)
+def test_a_no_transaction_header_counts_only_on_the_scaffold_first_line(
+    project, pkg, place, no_transaction
 ):
+    """The scaffold says a header goes on the first line: there the runner
+    reads the step as no-transaction; below the comment it is ignored."""
     write_config(project, pkg)
     write_models(project, pkg, AUTHOR)
     assert run("migrate", "new", "create_author", "--sql-step", "fix_rows") == 0
 
+    migration = project / "migrations/0001_create_author"
     for name in ("02_fix_rows.up.sql", "02_fix_rows.down.sql"):
-        step = project / "migrations/0001_create_author" / name
-        step.write_text("-- ferro: no-transaction\n" + step.read_text())
+        step = migration / name
+        if place == "first_line":
+            step.write_text("-- ferro: no-transaction\n" + step.read_text())
+        else:
+            step.write_text(step.read_text() + "-- ferro: no-transaction\n")
     assert run("migrate", "check") == 0
+
+    (read,) = read_migrations(project / "migrations")
+    [fix_rows] = [step for step in read["steps"] if step["name"] == "fix_rows"]
+    [file] = fix_rows["files"].values()
+    assert file["headers"]["no_transaction"] is no_transaction
+    assert file["down_headers"]["no_transaction"] is no_transaction
 
 
 def test_a_hand_step_after_an_edit_that_renders_no_ddl_stores_the_models(project, pkg):
