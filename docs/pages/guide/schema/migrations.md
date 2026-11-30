@@ -158,6 +158,32 @@ CREATE INDEX CONCURRENTLY "idx_author_nickname" ON "author" ("nickname");
 
 The first statement removes whatever an earlier failed build left under that name, so the step is exact from the top. On SQLite the same step is a plain `CREATE INDEX IF NOT EXISTS` inside a transaction.
 
+Exact from the top matters because of what happens on a lock timeout. Here is a hand-written step that moves every author to `version` 2 and indexes their emails:
+
+```sql
+-- ferro: no-transaction
+
+UPDATE "author" SET "version" = "version" + 1;
+
+CREATE INDEX CONCURRENTLY "author_lower_email" ON "author" (lower("email"));
+```
+
+Another session holds `author`, so the `CREATE INDEX` times out waiting for its lock (Postgres, after [`ddl_lock_timeout`](../../reference/configuration.md#ddl_lock_timeout)). With no transaction, the `UPDATE` has already committed. The runner retries the whole step from its first statement, up to ten attempts, so the `UPDATE` adds 1 again on each one: three attempts leave every author at `version` 4.
+
+Write each statement so that running it twice changes nothing more than running it once:
+
+```sql
+-- ferro: no-transaction
+
+UPDATE "author" SET "version" = 2 WHERE "version" = 1;
+
+DROP INDEX CONCURRENTLY IF EXISTS "author_lower_email";
+
+CREATE INDEX CONCURRENTLY "author_lower_email" ON "author" (lower("email"));
+```
+
+The `UPDATE` sets a value instead of adding to one, and the `DROP INDEX` clears a half-built index from an earlier attempt. When a statement cannot be written that way, put it in a step of its own without the header, where it runs in a transaction.
+
 ### Index steps
 
 On a table that already exists, every index, and every unique, gets a step of its own after the migration's data steps. A unique's step is the migration's data-dependent step: a duplicate fails it, and nothing is generated to resolve one. An index on a table the same migration creates needs no step of its own.
@@ -211,7 +237,7 @@ ok Wrote migrations/0003_fix_slugs/
 
 The data step says `todo("write this step")` where your code goes. The flags:
 
-- `--sql-step <name>` adds `NN_<name>.up.sql` / `.down.sql` without a dialect suffix: one file serves every dialect, so write portable SQL. The files start as `-- write this step`.
+- `--sql-step <name>` adds `NN_<name>.up.sql` / `.down.sql` without a dialect suffix: one file serves every dialect, so write portable SQL. The files start with `-- write this step` and a comment: a `-- ferro:` header goes on the file's first line, and a `no-transaction` step [re-runs from its first statement](#step-file-headers) when a statement times out on a Postgres lock.
 - `--data-step <Model>` adds a Python data step over that model (`NN_backfill_<model>.py`), with `todo("write this step")` in its `up` and `down`.
 - `--data-only` writes only the data step: no DDL, and a copy of the previous snapshot.
 
