@@ -61,6 +61,8 @@ lock on "post" not acquired within 5s after 10 attempts; set ddl_lock_timeout un
 
 and `up` resumes it. One config key per database, `ddl_lock_timeout`, default `5s`, `0` disabling both the timeout and the retry: the timeout is the one number that depends on the workload; attempts and backoff are policy, and two more keys would be two more ways to configure the pile-up back in. The key is not `lock_timeout`, which `up()` and `baseline()` already take for the run-lock wait (ADR-0038); the two waits are different locks. It applies to DDL steps only: a data step runs the developer's queries under Postgres defaults. `statement_timeout` is not set: a `VALIDATE` or a concurrent build legitimately runs for minutes. The run lock's own acquisition is outside it (a second runner waits by default, ADR-0029). SQLite has no lock queue of this shape; its `busy_timeout` is the connection's and the key is a no-op there.
 
+Where the author reads it (2026-11-30, #616): a hand-written no-transaction step being exact from the top is the author's obligation, so the rule is stated where they write one: the scaffold `ferro migrate new NAME --sql-step STEP` writes, the Migrations guide's "Step file headers" section (an unsafe step, what a lock timeout does to it, and the safe form) and the `--sql-step` row of the CLI reference.
+
 The reconciliation pass reads the same key through `FerroSettings` (ADR-0038 already has it reading the file) and executes through the same primitive: rung 2 of the ladder is a production door too, and a `CREATE INDEX IF NOT EXISTS` queued behind a long read freezes a table there just the same. The pass keeps its plain statements, since it runs inside its transaction; only the lock policy is shared.
 
 ## Where it applies

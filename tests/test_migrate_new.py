@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sys
 import textwrap
+import tomllib
 import warnings
 from pathlib import Path
 
@@ -21,6 +23,7 @@ import pytest
 
 import ferro
 from ferro._core import _live_schema_ir, _plan_from_ir
+from ferro.migrations.layout import read_migrations
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -271,14 +274,43 @@ def test_dropping_a_model_drops_children_first_and_the_down_recreates_them(
     )
 
 
+SQL_STEP_SCAFFOLD = """\
+-- write this step
+--
+-- Headers go on the first lines of the file, above this comment, one per line
+-- as `-- ferro: <option>`. With none, the step runs in a transaction. Options:
+--
+--   no-transaction     run outside a transaction, as CREATE INDEX CONCURRENTLY
+--                      needs (Postgres only; SQLite refuses it). A statement
+--                      that times out waiting for a lock makes the whole step
+--                      run again from its first statement, so each statement
+--                      must be safe to repeat:
+--                        repeats safely:  UPDATE "author" SET "version" = 2 WHERE "version" = 1;
+--                        does not:        UPDATE "author" SET "version" = "version" + 1;
+--                        DROP INDEX CONCURRENTLY IF EXISTS "author_lower_email";
+--                        CREATE INDEX CONCURRENTLY "author_lower_email" ON "author" (lower("email"));
+--   foreign-keys-off   turn foreign-key checks off while the step runs
+--                      (SQLite only; Postgres refuses it)
+--   destructive        the step discards data (a review flag)
+--   data-dependent     the step can fail on existing rows (a review flag)
+--   expand             the previous release keeps working beside this step;
+--                      without it the step is contract
+--   nothing-to-reverse <reason>   in the .down file: reverting runs nothing
+--   irreversible <reason>         in the .down file: reverting is refused
+--
+-- https://ferro-orm.x54.sh/guide/schema/migrations/#step-file-headers
+-- https://ferro-orm.x54.sh/reference/migrations/#step-file-headers
+"""
+
+
 def test_a_hand_written_sql_step_is_a_portable_placeholder(project, pkg):
     write_config(project, pkg)
     write_models(project, pkg, AUTHOR)
     assert run("migrate", "new", "create_author", "--sql-step", "fix_rows") == 0
 
     migration = project / "migrations/0001_create_author"
-    assert (migration / "02_fix_rows.up.sql").read_text() == "-- write this step\n"
-    assert (migration / "02_fix_rows.down.sql").read_text() == "-- write this step\n"
+    assert (migration / "02_fix_rows.up.sql").read_text() == SQL_STEP_SCAFFOLD
+    assert (migration / "02_fix_rows.down.sql").read_text() == SQL_STEP_SCAFFOLD
     assert (migration / "01_schema.up.sqlite.sql").exists()
 
     # With no schema change, the hand-written step is the whole migration and
@@ -295,6 +327,115 @@ def test_a_hand_written_sql_step_is_a_portable_placeholder(project, pkg):
     assert child["parent_checksum"] == sha384(migration / "ir.json")
     assert child["payload"] == parent["payload"]
     assert run("migrate", "check") == 0
+
+
+def _scaffold_headers(project: Path) -> tuple[dict, dict]:
+    """The up and down headers the directory reader gives the `fix_rows` step."""
+    (read,) = read_migrations(project / "migrations")
+    [fix_rows] = [step for step in read["steps"] if step["name"] == "fix_rows"]
+    [file] = fix_rows["files"].values()
+    return file["headers"], file["down_headers"]
+
+
+def _scaffolded(project: Path, pkg: str) -> Path:
+    write_config(project, pkg)
+    write_models(project, pkg, AUTHOR)
+    assert run("migrate", "new", "create_author", "--sql-step", "fix_rows") == 0
+    return project / "migrations/0001_create_author"
+
+
+def test_the_untouched_scaffold_sets_no_header(project, pkg):
+    _scaffolded(project, pkg)
+
+    for headers in _scaffold_headers(project):
+        assert not any(headers.values()), headers
+
+
+@pytest.mark.parametrize(
+    ("place", "no_transaction"), [("first_line", True), ("below_comment", False)]
+)
+def test_a_no_transaction_header_counts_only_on_the_scaffold_first_line(
+    project, pkg, place, no_transaction
+):
+    """The scaffold says headers go on the first lines: there the runner reads
+    the step as no-transaction and nothing else; below the comment, not at all."""
+    migration = _scaffolded(project, pkg)
+    for name in ("02_fix_rows.up.sql", "02_fix_rows.down.sql"):
+        step = migration / name
+        if place == "first_line":
+            step.write_text("-- ferro: no-transaction\n" + step.read_text())
+        else:
+            step.write_text(step.read_text() + "-- ferro: no-transaction\n")
+    assert run("migrate", "check") == 0
+
+    for headers in _scaffold_headers(project):
+        set_ = {name for name, value in headers.items() if value}
+        assert set_ == ({"no_transaction"} if no_transaction else set())
+
+
+# `Headers::parse` in crates/ferro-migrate/src/directory.rs accepts these, and
+# the directory reader serializes every field of `Headers` (dashes become
+# underscores). `not-applicable` is the generator's alone: it marks a dialect's
+# rendering that has nothing to do, and a hand-written step is one file for
+# every dialect.
+GENERATOR_ONLY_HEADERS = {"not-applicable"}
+
+
+def test_the_scaffold_names_every_header_a_hand_step_may_carry(project, pkg):
+    _scaffolded(project, pkg)
+    up, _ = _scaffold_headers(project)
+    accepted = {name.replace("_", "-") for name in up}
+    assert accepted == {
+        "no-transaction",
+        "foreign-keys-off",
+        "destructive",
+        "data-dependent",
+        "not-applicable",
+        "expand",
+        "nothing-to-reverse",
+        "irreversible",
+    }
+
+    lines = SQL_STEP_SCAFFOLD.splitlines()
+    assert not [line for line in lines if line.startswith("-- ferro:")]
+    named = {
+        match.group(1)
+        for line in lines
+        if (match := re.match(r"^--   ([a-z-]+)", line))
+    }
+    assert named == accepted - GENERATOR_ONLY_HEADERS
+
+
+def _heading_ids(page: Path) -> set[str]:
+    """The anchors a docs page's headings get: an explicit `{#id}`, else the
+    heading text lowercased, punctuation dropped and spaces as dashes."""
+    ids = set()
+    for line in page.read_text().splitlines():
+        if not (heading := re.match(r"^#{1,6} (.+)$", line)):
+            continue
+        text = heading.group(1)
+        if explicit := re.search(r"\{#([\w-]+)\}\s*$", text):
+            ids.add(explicit.group(1))
+            continue
+        slug = re.sub(r"[^\w\s-]", "", text.lower()).strip()
+        ids.add(re.sub(r"[\s]+", "-", slug))
+    return ids
+
+
+def test_every_scaffold_url_lands_on_a_docs_page_heading():
+    repo = Path(__file__).resolve().parents[1]
+    config = tomllib.loads((repo / "zensical.toml").read_text())
+    site_url = config["project"]["site_url"]
+    docs = repo / config["project"]["docs_dir"]
+
+    urls = re.findall(r"https?://\S+", SQL_STEP_SCAFFOLD)
+    assert len(urls) == 2
+    for url in urls:
+        assert url.startswith(site_url), url
+        path, _, anchor = url.removeprefix(site_url).partition("#")
+        page = docs / f"{path.strip('/')}.md"
+        assert page.is_file(), url
+        assert anchor in _heading_ids(page), url
 
 
 def test_a_hand_step_after_an_edit_that_renders_no_ddl_stores_the_models(project, pkg):

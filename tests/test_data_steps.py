@@ -287,6 +287,36 @@ def test_a_column_the_migration_drops_is_dropped_by_a_contract_after_the_step(
     assert plan_against(db, snapshot(project, 2), snapshot(project, 1)) == []
 
 
+# The scaffold `new --sql-step` writes, pinned as text.
+SQL_STEP_SCAFFOLD = """\
+-- write this step
+--
+-- Headers go on the first lines of the file, above this comment, one per line
+-- as `-- ferro: <option>`. With none, the step runs in a transaction. Options:
+--
+--   no-transaction     run outside a transaction, as CREATE INDEX CONCURRENTLY
+--                      needs (Postgres only; SQLite refuses it). A statement
+--                      that times out waiting for a lock makes the whole step
+--                      run again from its first statement, so each statement
+--                      must be safe to repeat:
+--                        repeats safely:  UPDATE "author" SET "version" = 2 WHERE "version" = 1;
+--                        does not:        UPDATE "author" SET "version" = "version" + 1;
+--                        DROP INDEX CONCURRENTLY IF EXISTS "author_lower_email";
+--                        CREATE INDEX CONCURRENTLY "author_lower_email" ON "author" (lower("email"));
+--   foreign-keys-off   turn foreign-key checks off while the step runs
+--                      (SQLite only; Postgres refuses it)
+--   destructive        the step discards data (a review flag)
+--   data-dependent     the step can fail on existing rows (a review flag)
+--   expand             the previous release keeps working beside this step;
+--                      without it the step is contract
+--   nothing-to-reverse <reason>   in the .down file: reverting runs nothing
+--   irreversible <reason>         in the .down file: reverting is refused
+--
+-- https://ferro-orm.x54.sh/guide/schema/migrations/#step-file-headers
+-- https://ferro-orm.x54.sh/reference/migrations/#step-file-headers
+"""
+
+
 def test_a_sql_step_precedes_the_data_step_whether_or_not_the_models_changed(
     project, pkg, db
 ):
@@ -310,9 +340,9 @@ def test_a_sql_step_precedes_the_data_step_whether_or_not_the_models_changed(
         f"04_contract.up.{backend}.sql",
         "ir.json",
     ]
-    assert (migrations(project) / "0002_slugs" / "02_audit.up.sql").read_text() == (
-        "-- write this step\n"
-    )
+    assert (
+        migrations(project) / "0002_slugs" / "02_audit.up.sql"
+    ).read_text() == SQL_STEP_SCAFFOLD
 
     # The models change nothing: the SQL step, then the data step.
     new("again", "--data-step", "Author", "--sql-step", "audit")
