@@ -52,7 +52,11 @@ from .relations import (
     read_relations,
 )
 from .relations.fixes import DeclarationRefusal, Edit
-from .relations.descriptors import ForwardDescriptor, UnresolvedRelation
+from .relations.descriptors import (
+    ForwardDescriptor,
+    UnresolvedRelation,
+    own_relation,
+)
 
 if TYPE_CHECKING:
     from pydantic._internal._model_construction import NoInitField
@@ -373,23 +377,23 @@ def prune_cached_relations(instance: BaseModel) -> None:
 def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
     """Assign a forward relation through its key column; drop a stale one when the key changes.
 
-    `relations` names the forward relations `cls` declares, and
-    `cls.__ferro_relation_key_columns__` holds their foreign-key columns,
-    published with their specs. Assigning one of those columns keeps a loaded
-    relation only while the key still points at it, the refresh rule of
-    ADR-0008.
+    `relations` names the forward relations `cls` declares. A subclass
+    inherits this hook and none of those relations, so the hook acts only
+    where the instance's own class declares the relation, and reads that
+    class's `__ferro_relation_key_columns__`, the foreign-key columns of its
+    forward relations, published with their specs. Assigning one of those
+    columns keeps a loaded relation only while the key still points at it,
+    the refresh rule of ADR-0008.
     """
 
     def __setattr__(self: BaseModel, name: str, value: Any) -> None:
-        # A subclass inherits this hook and none of `cls`'s relations: a name
-        # its own body gives another meaning is assigned as that.
         if name in relations and isinstance(
-            type(self).__ferro_relations__.get(name), ForwardRelation
+            own_relation(type(self), name), ForwardRelation
         ):
             _assign_relation(self, name, value)
             return
         inherited(self, name, value)
-        if name in cls.__ferro_relation_key_columns__:
+        if name in type(self).__ferro_relation_key_columns__:
             prune_cached_relations(self)
 
     return __setattr__

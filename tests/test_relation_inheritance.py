@@ -32,6 +32,7 @@ from ferro import (
     engines,
     reset_engine,
 )
+from ferro.exceptions import InstanceNotLoaded
 from ferro.registry import REGISTRY
 from ferro.relations.fixes import DeclarationRefusal
 
@@ -853,3 +854,192 @@ async def test_a_relations_attribute_reads_on_its_own_class_as_it_always_has(db_
     ferro.ensure_resolved_modelset()
     assert Team.players.field_name == "players"
     assert Team.__ferro_reverse_specs__["players"].child_fk_column == "team_id"
+
+
+# -- a column over a base's relation is a column, at every entry ------------------------
+#
+# A relation is several attributes and records that Python inheritance hands
+# to a subclass. Each cell declares `link` as a relation on Base and as a
+# column on a subclass, and holds the subclass (Subject) to one thing at
+# every way in: it behaves exactly as Control does, a model with the same
+# columns and no base that holds a relation.
+
+_BASE_RELATION = {
+    "forward": 'link: Relation[Team] = Forward("team_id")',
+    "reverse": 'link: Relation[list["Fan"]] = Reverse("base_id")',
+    "many-to-many": 'link: Relation[list[Tag]] = ManyToMany(through="base_links")',
+}
+_ENTRY_HEAD = f"""\
+import ferro
+from ferro import Field, Forward, ManyToMany, Model, Relation, Reverse
+
+class Team(Model):
+    {_PK}
+
+class Tag(Model):
+    {_PK}
+
+class Base(Model):
+    {_PK}
+    team_id: int = Field(foreign_key=Team)
+
+    RELATION
+
+class Fan(Model):
+    {_PK}
+    base_id: int = Field(foreign_key=Base)
+
+"""
+_ENTRY_TAIL = f"""\
+class Control(Model):
+    {_PK}
+    team_id: int = Field(foreign_key=Team)
+    link: str = "x"
+
+class RequiredControl(Model):
+    {_PK}
+    team_id: int = Field(foreign_key=Team)
+    link: str
+
+class Required(Base):
+    link: str
+
+class Holder(Model):
+    {_PK}
+    subject_id: int = Field(foreign_key=Subject)
+    control_id: int = Field(foreign_key=Control)
+
+    subject: Relation[Subject] = Forward("subject_id")
+    control: Relation[Control] = Forward("control_id")
+"""
+_SUBJECT = {
+    "the class": 'class Subject(Base):\n    link: str = "x"\n\n',
+    "one level up": (
+        'class Mid(Base):\n    link: str = "x"\n\nclass Subject(Mid):\n    pass\n\n'
+    ),
+}
+
+
+def _entry_source(relation: str, declared_on: str, resolved: bool) -> str:
+    """Base with `link` a relation, then Subject, Control and Holder, defined
+    before relations resolve or after."""
+    resolve = "ferro.ensure_resolved_modelset()\n\n" if resolved else ""
+    head = _ENTRY_HEAD.replace("RELATION", _BASE_RELATION[relation])
+    return head + resolve + _SUBJECT[declared_on] + _ENTRY_TAIL
+
+
+def _same(text: str) -> str:
+    """``text`` with the two models' names made one, so outcomes compare."""
+    for name in ("Subject", "Control", "Required"):
+        text = text.replace(name, "M").replace(name.lower(), "m")
+    return text
+
+
+def _outcome(read) -> tuple[str, str]:
+    """What ``read`` gives: its value, or the error it raises."""
+    try:
+        return "value", _same(repr(read()))
+    except Exception as error:
+        return type(error).__name__, _same(str(error))
+
+
+def _on_instance(instance) -> dict[str, tuple[str, str]]:
+    """Every way into `link` on one instance, in order: read, dump, assign,
+    key change."""
+
+    def assign():
+        instance.link = "y"
+        return instance.link, instance.team_id
+
+    def change_key():
+        instance.team_id = 2
+        return instance.link, instance.team_id
+
+    return {
+        "read": _outcome(lambda: instance.link),
+        "dump": _outcome(lambda: instance.model_dump()),
+        "assign": _outcome(assign),
+        "key change": _outcome(change_key),
+    }
+
+
+async def _through_queries(model) -> dict[str, tuple[str, str]]:
+    """`link` named in a query: filtered on, ordered by, and included."""
+    outcomes = {}
+    for entry, query in {
+        "where": lambda: model.where(lambda row: row.link == "x").count(),
+        "order_by": lambda: model.order_by(lambda row: row.link).all(),
+        "include": lambda: model.select().include(lambda row: row.link).all(),
+    }.items():
+        try:
+            outcomes[entry] = "value", _same(repr(await query()))
+        except Exception as error:
+            outcomes[entry] = type(error).__name__, _same(str(error))
+    return outcomes
+
+
+_ENTRY_CELLS = [
+    (relation, declared_on, resolved)
+    for relation in _BASE_RELATION
+    for declared_on in _SUBJECT
+    for resolved in (False, True)
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+@pytest.mark.parametrize(("relation", "declared_on", "resolved"), _ENTRY_CELLS)
+async def test_a_column_over_a_bases_relation_is_a_column_at_every_entry(
+    db_url, tmp_path, relation, declared_on, resolved
+):
+    cell = _load(tmp_path, _entry_source(relation, declared_on, resolved))
+    Subject, Control, Holder = cell.Subject, cell.Control, cell.Holder
+
+    # The declaration: the same field, the same column, no relation record.
+    for model, control in ((Subject, Control), (cell.Required, cell.RequiredControl)):
+        assert repr(model.model_fields["link"]) == repr(control.model_fields["link"])
+        assert model.model_fields["link"].is_required() is (model is cell.Required)
+        assert model.__ferro_columns__["link"] == control.__ferro_columns__["link"]
+        assert model.__ferro_relations__ == {}
+    assert _outcome(lambda: Subject.link) == _outcome(lambda: Control.link)
+
+    # Constructed, before any connection.
+    assert _on_instance(Subject(team_id=1)) == _on_instance(Control(team_id=1))
+
+    ferro.ensure_resolved_modelset()
+    assert Subject.__ferro_relation_specs__ == Subject.__ferro_reverse_specs__ == {}
+    assert Subject.__ferro_relation_key_columns__ == frozenset()
+    assert _outcome(lambda: Subject.link) == _outcome(lambda: Control.link)
+    assert _on_instance(Subject(team_id=1)) == _on_instance(Control(team_id=1))
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await cell.Team.create()
+        await cell.Team.create()
+        for model in (Subject, Control):
+            await model.create(team_id=1)
+            await model.create(team_id=1, link="z")
+        await Holder.create(subject_id=1, control_id=1)
+
+    async with engines.session():
+        assert await _through_queries(Subject) == await _through_queries(Control)
+        fetched = await Subject.get(1), await Control.get(1)
+        assert fetched[0].link == "x"
+        assert _on_instance(fetched[0]) == _on_instance(fetched[1])
+
+    async with engines.session():
+        holder = await Holder.get(1)
+        unloaded = _on_instance(holder.subject)
+        assert unloaded == _on_instance(holder.control)
+        # Nothing but its key: every entry is the refusal, naming how to load.
+        for kind, message in unloaded.values():
+            assert kind == "InstanceNotLoaded", unloaded
+            assert "include(lambda holder: holder.m)" in message, message
+            assert "await holder.m.load()" in message, message
+        with pytest.raises(InstanceNotLoaded):
+            holder.subject.link
+
+        await holder.subject.load()
+        await holder.control.load()
+        assert holder.subject.link == "x"
+        assert _on_instance(holder.subject) == _on_instance(holder.control)

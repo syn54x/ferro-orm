@@ -48,27 +48,41 @@ def _first_read_route(instance: object) -> "RouteHandle | None":
     return resolve_relation_read_scope(using=origin)
 
 
-def _for_its_own_class(descriptor, owner: type):
-    """``descriptor`` read on the class that declares its relation.
+def own_relation(model_cls: type, name: str):
+    """Return the relation ``model_cls``'s own body declares under ``name``, or ``None``.
 
-    A relation is never inherited, so on a subclass the name is not this
-    relation: the read raises as for any attribute the class lacks, and
-    Pydantic does not take the descriptor for an inherited field's default.
+    A relation is never inherited, so this one reading decides whether a
+    relation acts for a class. What a subclass still gets from a base's
+    relation through Python inheritance (its attribute, its assignment hook)
+    asks here first and stands aside on ``None``.
     """
-    if descriptor.field_name not in (vars(owner).get("__ferro_relations__") or {}):
-        raise AttributeError(descriptor.field_name)
-    return descriptor
+    return (vars(model_cls).get("__ferro_relations__") or {}).get(name)
+
+
+def _acts_for(attribute, owner: type) -> None:
+    """Raise as a missing attribute when ``owner`` does not declare the relation.
+
+    ``owner`` is the class read, or the class of the instance read. The read
+    then falls through to what the class holds under the name without the
+    base's relation: a column's value, the refusal of an unloaded instance,
+    or no attribute, and Pydantic does not take the base's attribute for an
+    inherited field's default.
+    """
+    if own_relation(owner, attribute.field_name) is None:
+        raise AttributeError(attribute.field_name)
 
 
 class UnresolvedRelation:
-    """The attribute behind a reverse or many-to-many relation until relations
-    resolve: it reads as ``None``, on the class that declares it."""
+    """The attribute behind a reverse or many-to-many relation until relations resolve.
+
+    It reads as ``None`` on the class that declares the relation.
+    """
 
     def __init__(self, field_name: str) -> None:
         self.field_name = field_name
 
     def __get__(self, instance, owner):
-        _for_its_own_class(self, owner)
+        _acts_for(self, owner)
         return None
 
 
@@ -101,8 +115,9 @@ class RelationshipDescriptor(BaseModel):
     _target_model: Model | None = None
 
     def __get__(self, instance, owner):
+        _acts_for(self, owner)
         if instance is None:
-            return _for_its_own_class(self, owner)
+            return self
 
         if self._target_model is None:
             self._target_model = REGISTRY.resolve_reference(self.target_model_name)
@@ -158,8 +173,9 @@ class ForwardDescriptor(BaseModel):
     _target_model: Model | None = None
 
     def __get__(self, instance, owner):
+        _acts_for(self, owner)
         if instance is None:
-            return _for_its_own_class(self, owner)
+            return self
 
         if self._target_model is None:
             self._target_model = REGISTRY.resolve_reference(self.target_model_name)
