@@ -58,3 +58,83 @@ async def test_every_save_stamps_the_row(script, save_kwargs, db_url):
         after = await _row()
     assert after["text"] == "Second draft"
     assert after["updated_at"] > before["updated_at"]
+
+
+def _statements(caplog) -> list[str]:
+    return [record.sql for record in caplog.records if record.name == "ferro.sql"]
+
+
+@SCRIPTS
+async def test_a_partial_save_sends_both_columns(script, db_url, caplog):
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        note.text = "Second draft"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            await note.save(only={"text"})
+    [statement] = _statements(caplog)
+    assert statement.startswith('UPDATE "note" SET "text" = ')
+    set_clause, _ = statement.split(' WHERE "id"')
+    assert '"updated_at"' in set_clause.removeprefix('UPDATE "note" SET "text" = ')
+
+
+@SCRIPTS
+async def test_an_excluded_stamp_keeps_the_row_value(script, db_url):
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        before = await _row()
+
+        note.text = "Second draft"
+        await note.save(exclude={"updated_at"})
+
+        after = await _row()
+    assert after["text"] == "Second draft"
+    assert after["updated_at"] == before["updated_at"]
+
+
+@SCRIPTS
+@pytest.mark.parametrize(
+    ("only", "error", "match"),
+    [("text", TypeError, None), (set(), ValueError, "empty write-set")],
+    ids=["string", "empty"],
+)
+async def test_the_mixin_keeps_the_save_refusals(script, only, error, match, db_url):
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        before = await _row()
+
+        note.text = "Second draft"
+        with pytest.raises(error, match=match):
+            await note.save(only=only)
+
+        after = await _row()
+    assert after == before
+
+
+@SCRIPTS
+async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, caplog):
+    """``Model.save`` refuses ``only={"id"}`` as an empty write-set; the
+    mixin's stamp fills it, so the save touches the row and nothing else."""
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        before = await _row()
+
+        note.text = "Second draft"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            await note.save(only={"id"})
+
+        after = await _row()
+    [statement] = _statements(caplog)
+    assert statement.startswith('UPDATE "note" SET "updated_at" = ')
+    assert '"text"' not in statement
+    assert after["text"] == "First draft"
+    assert after["updated_at"] > before["updated_at"]
