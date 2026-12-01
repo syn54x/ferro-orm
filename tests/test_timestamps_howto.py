@@ -8,12 +8,13 @@ from the instance, since a partial save leaves the two apart.
 import importlib.util
 import logging
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 import ferro
-from ferro import connect, fetch_all
+from ferro import Field, Model, connect, fetch_all
 
 pytestmark = [pytest.mark.backend_matrix, pytest.mark.asyncio]
 
@@ -23,7 +24,7 @@ SCRIPTS = pytest.mark.parametrize(
 )
 
 
-def _load_note(script: str):
+def _load_script(script: str):
     spec = importlib.util.spec_from_file_location(
         script.removesuffix(".py"), EXAMPLES / script
     )
@@ -31,12 +32,21 @@ def _load_note(script: str):
     # pydantic reads the module to resolve annotations
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return module.Note
+    return module
+
+
+def _load_note(script: str):
+    return _load_script(script).Note
 
 
 async def _row() -> dict:
     [row] = await fetch_all('SELECT text, updated_at FROM "note"')
     return row
+
+
+def _stamp(row: dict) -> datetime:
+    # Compared as text, SQLite's "…:05Z" sorts after "…:05.123Z".
+    return datetime.fromisoformat(row["updated_at"])
 
 
 @SCRIPTS
@@ -57,7 +67,7 @@ async def test_every_save_stamps_the_row(script, save_kwargs, db_url):
 
         after = await _row()
     assert after["text"] == "Second draft"
-    assert after["updated_at"] > before["updated_at"]
+    assert _stamp(after) > _stamp(before)
 
 
 def _statements(caplog) -> list[str]:
@@ -93,27 +103,54 @@ async def test_an_excluded_stamp_keeps_the_row_value(script, db_url):
 
         after = await _row()
     assert after["text"] == "Second draft"
-    assert after["updated_at"] == before["updated_at"]
+    assert _stamp(after) == _stamp(before)
+
+
+async def _refusal(instance, only) -> Exception:
+    with pytest.raises(Exception) as caught:
+        await instance.save(only=only)
+    return caught.value
 
 
 @SCRIPTS
 @pytest.mark.parametrize(
-    ("only", "error", "match"),
-    [("text", TypeError, None), (set(), ValueError, "empty write-set")],
-    ids=["string", "empty"],
+    "make_only",
+    [
+        lambda: {"text": 1},
+        lambda: (name for name in ["text"]),
+        lambda: {"text": 1}.keys(),
+        lambda: 5,
+        lambda: "text",
+        lambda: b"text",
+        set,
+    ],
+    ids=["dict", "generator", "dict-keys", "int", "string", "bytes", "empty"],
 )
-async def test_the_mixin_keeps_the_save_refusals(script, only, error, match, db_url):
+async def test_the_mixin_keeps_the_save_refusals(script, make_only, db_url):
     Note = _load_note(script)
+
+    class PlainNote(Model):
+        """``Note``'s columns without the mixin: ``Model.save``'s own refusal."""
+
+        id: int | None = Field(default=None, primary_key=True)
+        text: str
+        created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+        updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
     await connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
+        plain = await PlainNote.create(text="First draft")
         note = await Note.create(text="First draft")
         before = await _row()
 
-        note.text = "Second draft"
-        with pytest.raises(error, match=match):
-            await note.save(only=only)
+        plain.text = note.text = "Second draft"
+        # make_only builds a fresh value per call, so a generator is unspent
+        expected = await _refusal(plain, make_only())
+        refused = await _refusal(note, make_only())
 
         after = await _row()
+    # Neither message names the model, so they compare as they are.
+    assert (type(refused), str(refused)) == (type(expected), str(expected))
     assert after == before
 
 
@@ -137,4 +174,30 @@ async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, ca
     assert statement.startswith('UPDATE "note" SET "updated_at" = ')
     assert '"text"' not in statement
     assert after["text"] == "First draft"
-    assert after["updated_at"] > before["updated_at"]
+    assert _stamp(after) > _stamp(before)
+
+
+@SCRIPTS
+async def test_a_stamp_on_a_whole_second_orders_before_a_later_one(
+    script, db_url, monkeypatch
+):
+    """SQLite stores ``12:00:05`` as ``…:05Z`` and ``12:00:05.123`` as
+    ``…:05.123Z``; as text the first sorts after the second."""
+    module = _load_script(script)
+    stamps = iter(
+        [
+            datetime(2026, 3, 1, 12, 0, 5, tzinfo=UTC),
+            datetime(2026, 3, 1, 12, 0, 5, 123000, tzinfo=UTC),
+        ]
+    )
+    monkeypatch.setattr(module, "utcnow", lambda: next(stamps))
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await module.Note.create(text="First draft")
+        before = await _row()
+
+        note.text = "Second draft"
+        await note.save(only={"text"})
+
+        after = await _row()
+    assert _stamp(after) > _stamp(before)
