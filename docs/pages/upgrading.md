@@ -15,7 +15,7 @@ description: "What upgrading Ferro asks of your code, release by release, and ho
 
 # Upgrading between versions
 
-This guide lists what upgrading Ferro asks of your code, release by release from `0.11` to `0.28`; the [changelog](changelog.md) is the exhaustive record. After an upgrade, a query reads like this, inside a session:
+This guide lists what upgrading Ferro asks of your code, release by release from `0.11` to `0.29`; the [changelog](changelog.md) is the exhaustive record. After an upgrade, a query reads like this, inside a session:
 
 ```python {test=run prelude=upgrade}
 from ferro import engines
@@ -47,7 +47,8 @@ Sections run newest first. From version X, read every section for a release newe
 
 | You are on | Moving to | Read |
 | --- | --- | --- |
-| `0.28.x` | The release after `0.28` | [After 0.28](#after-028) |
+| `0.29.x` | The release after `0.29` | [After 0.29](#after-029) |
+| `0.28.x` | `0.29` | [Upgrading to 0.29](#after-028) |
 | `0.27.x` | `0.28` | [Upgrading to 0.28](#explicit-foreign-keys) |
 | `0.26.x` | `0.28` | [Upgrading to 0.28](#explicit-foreign-keys) and [Upgrading to 0.27](#upgrading-to-027) |
 | `0.15.x` | `0.28` | Every `0.16` to `0.28` section, and the [no-action table](#releases-that-need-no-action) |
@@ -70,9 +71,15 @@ The run catches every change a release announced with a `DeprecationWarning`. It
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
 
-## After 0.28: SQLite column lengths {#after-028}
+## After 0.29: dependency floors {#after-029}
 
-The release after `0.28` stops treating a declared length as schema on SQLite. SQLite does not enforce the length in `varchar(8)`, so a column created as `varchar(8)` and one created as `varchar` hold the same values. `Account.role` is such a column: Ferro creates an enum column as wide as its longest label, here `varchar(6)` for `member`. Three things follow, on SQLite only; PostgreSQL enforces the length and is unchanged.
+Ferro now requires Pydantic 2.12 or newer and pydantic-settings 2.15 or newer. `0.29` declared `>=2.0` for both, but its `Field()` already needed Pydantic 2.12 and its `FerroSettings` already needed pydantic-settings 2.15, so a project that runs `0.29` today has nothing to change.
+
+A project pinned below either floor gets a resolver error when it installs Ferro. Raise the pin to `pydantic>=2.12` and `pydantic-settings>=2.15`, and the install goes through.
+
+## Upgrading to 0.29: SQLite column lengths {#after-028}
+
+`0.29` stops treating a declared length as schema on SQLite. SQLite does not enforce the length in `varchar(8)`, so a column created as `varchar(8)` and one created as `varchar` hold the same values. `Account.role` is such a column: Ferro creates an enum column as wide as its longest label, here `varchar(6)` for `member`. Three things follow, on SQLite only; PostgreSQL enforces the length and is unchanged.
 
 - **A width is no change.** `ferro migrate new`, `ferro migrate drift` and `ferro.migrate()` plan nothing for two types that differ only in the length of `varchar(n)`. Add a label longer than `member` and `ferro migrate new` writes no schema step for SQLite, where `0.28` rebuilt the table. Redeclare the field `role: str` in a project whose only dialect is SQLite and it writes nothing at all. A renamed label rewrites the rows with an `UPDATE`, and the table is rebuilt only when a `db_check` lists the labels. A table created at an earlier width keeps that width in its `CREATE TABLE` text, and nothing reads it as drift.
 - **A migration `0.28` generated still runs.** A migration that holds such a rebuild applies and reverts as it was written, and `ferro migrate drift` and `ferro migrate check` pass after it. Leave it in place.
@@ -431,7 +438,7 @@ A converted codebase declares the schema it had. Check it the way your project m
     assert report.statements == ()
     ```
 
-Two changes plan a statement, and you review and record each as a migration. One is the widening of a key column that gained a `db_type`. The other is a many-to-many join column whose key is stored as anything but a plain `int`, `str`, `UUID`, `float`, `bool` or `bytes`: a join column now takes its key's exact storage. Take a key declared `db_type="varchar(36)"`, whose join column `0.27` created as `varchar`. On Postgres the column moves to `varchar(36)`, and auto-migrate alters it. On SQLite the two are the same column, since SQLite does not enforce the length: from [the release after `0.28`](#after-028) nothing is planned for it. A key whose type name differs, such as `bigint` over a join column created `integer`, does plan a change on SQLite: auto-migrate leaves the column and warns, naming the two fixes [After 0.28](#after-028) shows. Anything else in the plan, such as a dropped `fk_*` constraint, is a declaration the conversion missed.
+Two changes plan a statement, and you review and record each as a migration. One is the widening of a key column that gained a `db_type`. The other is a many-to-many join column whose key is stored as anything but a plain `int`, `str`, `UUID`, `float`, `bool` or `bytes`: a join column now takes its key's exact storage. Take a key declared `db_type="varchar(36)"`, whose join column `0.27` created as `varchar`. On Postgres the column moves to `varchar(36)`, and auto-migrate alters it. On SQLite the two are the same column, since SQLite does not enforce the length: from [`0.29`](#after-028) nothing is planned for it. A key whose type name differs, such as `bigint` over a join column created `integer`, does plan a change on SQLite: auto-migrate leaves the column and warns, naming the two fixes [Upgrading to 0.29](#after-028) shows. Anything else in the plan, such as a dropped `fk_*` constraint, is a declaration the conversion missed.
 
 ??? example "Automate this: copy this prompt to your coding agent"
 

@@ -348,6 +348,49 @@ def test_a_block_under_a_run_fence_holds_what_the_fence_prints(
     assert "the block differs from what the fence at line 3 prints" in str(raised.value)
 
 
+LINK_212 = (
+    "For further information visit https://errors.pydantic.dev/2.12/v/int_parsing\n"
+)
+
+
+def _fake_pydantic_link(example: str, dialect: str) -> Run:
+    printed = [
+        "For further information visit https://errors.pydantic.dev/2.13/v/int_parsing"
+    ]
+    return Run({"first-query": Region(printed=printed)}, "", [])
+
+
+def test_a_block_differing_only_in_the_pydantic_link_version_passes(
+    tmp_path: Path,
+) -> None:
+    check_printed(
+        _block("<!-- prints: predicates.py:first-query -->", LINK_212),
+        _fake_pydantic_link,
+    )
+    fence = (
+        "```python {test=run prelude=reference}\n"
+        'print("For further information visit '
+        'https://errors.pydantic.dev/2.13/v/int_parsing")\n```'
+    )
+    check_printed(_page_below(tmp_path, fence, LINK_212))
+
+
+def test_a_block_differing_beyond_the_pydantic_link_version_fails() -> None:
+    def run(example: str, dialect: str) -> Run:
+        printed = [
+            "For further information visit https://errors.pydantic.dev/2.13/v/int_type"
+        ]
+        return Run({"first-query": Region(printed=printed)}, "", [])
+
+    with pytest.raises(AssertionError) as raised:
+        check_printed(
+            _block("<!-- prints: predicates.py:first-query -->", LINK_212), run
+        )
+    assert str(raised.value).startswith(
+        "docs/pages/guide/queries.md:6 (predicates.py:first-query): the block differs"
+    ), str(raised.value)
+
+
 def test_a_block_under_a_fence_that_does_not_run_is_refused(tmp_path: Path) -> None:
     fence = '```python {test=compile reason="needs Postgres"}\nprint(1)\n```'
     with pytest.raises(AssertionError, match=r"needs the fence above \(line 3\)"):

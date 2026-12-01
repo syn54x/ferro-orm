@@ -78,9 +78,12 @@ def _prompt(section: str) -> str:
     return section[fence : section.index("```\n", fence + len("```text"))]
 
 
-def test_the_section_is_the_first_upgrading_heading() -> None:
+def test_the_section_follows_only_the_0_29_section() -> None:
     headings = re.findall(r"^## Upgrading to .*$", _page(), flags=re.MULTILINE)
-    assert headings[0] == HEADING
+    assert headings[:2] == [
+        "## Upgrading to 0.29: SQLite column lengths {#after-028}",
+        HEADING,
+    ]
     assert headings.index(HEADING) < headings.index("## Upgrading to 0.26")
 
 
