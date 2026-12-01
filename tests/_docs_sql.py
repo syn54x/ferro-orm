@@ -68,6 +68,17 @@ PRINTS = re.compile(
 """The value of a ```text block's ``<!-- prints: <example>.py:<snippet> -->``
 note, with `` (postgres)`` after it for what the region prints on PostgreSQL."""
 
+PYDANTIC_ERROR_LINK = re.compile(r"(https://errors\.pydantic\.dev/)[^/\s]+/")
+"""The version segment of a Pydantic error link, which follows the installed
+Pydantic: ``https://errors.pydantic.dev/2.12/v/int_parsing``."""
+
+
+def without_pydantic_version(text: str) -> str:
+    """Drop the version from every Pydantic error link in printed text, so a
+    ``prints:`` block holds at every Pydantic the suite runs on."""
+    return PYDANTIC_ERROR_LINK.sub(r"\1", text)
+
+
 HIDDEN_OPERATIONS = frozenset({"migrate", "catalog", "settings", "transaction"})
 """Statement-log operations a block does not show: schema statements, the
 Postgres catalog probe, session settings and a transaction block's own
@@ -560,7 +571,9 @@ def check_printed(
     ``<!-- prints: <example>.py:<snippet> (postgres) -->`` what it prints on
     PostgreSQL. One under ``<!-- prints: above -->`` must equal what the
     nearest Python fence above it prints, a fence marked
-    ``{test=run prelude=<name>}``. A block under another note
+    ``{test=run prelude=<name>}``. Both sides drop the version from Pydantic
+    error links first (``without_pydantic_version``), since that follows the
+    installed Pydantic. A block under another note
     (``TEXT_NOTES``) is checked elsewhere, or says what it shows instead.
 
     Args:
@@ -606,7 +619,7 @@ def check_printed(
         return
     printed = run(example, dialect).regions.get(snippet, Region()).shown_output
     assert printed, f"{named}: the region {snippet!r} of {example} prints nothing"
-    assert block.body == printed, (
+    assert without_pydantic_version(block.body) == without_pydantic_version(printed), (
         f"{named}: the block differs from what {example}:{snippet} prints. "
         f"It prints:\n{printed}"
     )
@@ -643,7 +656,7 @@ def _check_printed_above(
     if dialect != ("postgres" if on_postgres(above) else "sqlite"):
         return
     printed = run_fence(above, database_url=database_url)
-    assert block.body == printed, (
+    assert without_pydantic_version(block.body) == without_pydantic_version(printed), (
         f"{where}: the block differs from what the fence at line "
         f"{above.start_line} prints. It prints:\n{printed}"
     )
