@@ -31,7 +31,7 @@ class TimestampMixin:
 
     async def save(self, *, only=None, **kwargs) -> None:
         self.updated_at = utcnow()
-        if only and not isinstance(only, (str, bytes)):
+        if only and isinstance(only, (set, frozenset, list, tuple)):
             only = {*only, "updated_at"}
         await super().save(only=only, **kwargs)
 
@@ -68,14 +68,14 @@ async def main() -> None:
 
         # --8<-- [start:partial]
         [row] = await fetch_all('SELECT updated_at FROM "note"')
-        stamped_before = row["updated_at"]
+        stamped_before = datetime.fromisoformat(row["updated_at"])
 
         note.text = "Third draft"
         await note.save(only={"text"})
 
         [row] = await fetch_all('SELECT text, updated_at FROM "note"')
         assert row["text"] == "Third draft"
-        assert row["updated_at"] > stamped_before
+        assert datetime.fromisoformat(row["updated_at"]) > stamped_before
         # --8<-- [end:partial]
 
         # --8<-- [start:batch]
