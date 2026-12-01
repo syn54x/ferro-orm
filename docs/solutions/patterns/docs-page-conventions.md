@@ -96,6 +96,11 @@ To savings -500
 | `<!-- output: <id> -->`, `<!-- refusal: <id> -->` | What `ferro migrate` prints | `tests/test_docs_migrations.py` |
 | `<!-- shows: <what it is> -->` | Text Ferro does not print: a sketch, a file tree, another tool's shell session, a prompt to paste | Nothing; the note says what it is |
 
+"Byte for byte" has one exception: both sides drop the version segment of a
+Pydantic error link (`https://errors.pydantic.dev/2.12/v/int_parsing`), which
+follows the installed Pydantic and so differs between the locked suite and the
+dependency-floors CI job (`without_pydantic_version` in `tests/_docs_sql.py`).
+
 `tests/test_docs_output.py` refuses a ```text block with no note. To add one
 under an embedded example, put the `print` inside the snippet region (a
 region that catches an error prints `f"{type(exc).__name__}: {exc}"`), write

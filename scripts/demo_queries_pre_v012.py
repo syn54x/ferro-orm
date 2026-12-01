@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "pydantic>=2.0",
+#     "pydantic>=2.12",
 #     "ferro-orm",
 #     "rich",
 # ]
