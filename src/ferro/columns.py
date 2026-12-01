@@ -771,7 +771,9 @@ def build_reverse_specs(model_cls: type[Any]) -> dict[str, ReverseSpec]:
     from .relations.descriptors import RelationshipDescriptor
 
     specs: dict[str, ReverseSpec] = {}
-    for klass in model_cls.__mro__:
+    # The class's own descriptors only: a relation is never inherited, so a
+    # base's descriptor says nothing about a subclass's rows.
+    for klass in (model_cls,):
         for name, attr in vars(klass).items():
             if not isinstance(attr, RelationshipDescriptor) or name in specs:
                 continue

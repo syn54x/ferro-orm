@@ -8,7 +8,7 @@ class Veteran(Player):
 
 A subclass of a model is a second table with every inherited column. It inherits no relation: a relation belongs to the class whose body declares it, and a subclass declares each one again, a many-to-many with a join table of its own. A class that would inherit a relation from a model or from a mixin without declaring it is refused at class definition, with the lines to add. A reverse relation on a model base cannot be declared again, because no column points at the subclass's table, so that refusal says what to do in words.
 
-The relation's name is free in the subclass. A body that declares it, as a relation or as a column (`team: str = "x"`), has inherited nothing: the class is defined, and nothing of the base's relation acts on the subclass's `team`.
+The relation's name is free in the subclass. A body that declares it, as a relation or as a column (`team: str = "x"`), has inherited nothing: the class is defined, and nothing of the base's relation acts on the subclass's `team`. The rule is one reading of the resolution order: a name belongs to the nearest class whose body declares it, the class being defined first, and it is an inherited relation only when that nearest declaration is a relation on a base. So `class Rookie(Veteran): pass` under that `Veteran` inherits the column `team` and is defined, and of two bases the first in the resolution order owns the name.
 
 Decided 2026-11-30 (Taylor): "Refuse". The mixin case was added by proxy in the same decision. The free name was added by proxy the same day, when review of the build found that "declares it again" read two ways.
 

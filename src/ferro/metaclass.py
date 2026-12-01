@@ -52,7 +52,7 @@ from .relations import (
     read_relations,
 )
 from .relations.fixes import DeclarationRefusal, Edit
-from .relations.descriptors import ForwardDescriptor
+from .relations.descriptors import ForwardDescriptor, UnresolvedRelation
 
 if TYPE_CHECKING:
     from pydantic._internal._model_construction import NoInitField
@@ -882,7 +882,7 @@ class ModelMetaclass(type(BaseModel)):
                     ),
                 )
             else:
-                setattr(cls, field_name, None)
+                setattr(cls, field_name, UnresolvedRelation(field_name))
 
     @staticmethod
     def _generate_and_register_schema(cls, name: str) -> None:

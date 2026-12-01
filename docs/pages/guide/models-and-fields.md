@@ -617,7 +617,9 @@ TypeError: Crate.shelf: Stocked.shelf is not inherited, since a relation belongs
 
 A many-to-many is declared again the same way, with a `through=` of its own, so each model keeps its links in its own join table. A relation declared on a plain class that models share follows the same rule: each model built from that class declares the relation again.
 
-The relation's name is free in the subclass. If `Crate` declares `shelf` as a column, such as `shelf: str`, it has inherited nothing: Ferro defines the class, and `crate.shelf` is that column.
+The relation's name is free in the subclass. If `Crate` declares `shelf` as a column, such as `shelf: str`, it has inherited nothing: Ferro defines the class, and `crate.shelf` is that column. A subclass of that `Crate` inherits the column, like any other.
+
+A class made with `pydantic.create_model("Crate", __base__=Stocked)` is a subclass like any other and is refused the same way. Pass the relation as a field: `shelf=(Relation[Shelf], Forward("shelf_id"))`.
 
 A reverse relation cannot be declared again. A `Reverse(...)` on a base reads the rows whose column points at the base's table. No column points at the subclass's table, so Ferro refuses a subclass of a model that holds a reverse relation. Declare that model from `Model` alone and share behaviour through a plain class. [Relationships](relationships.md) covers each kind of relation.
 

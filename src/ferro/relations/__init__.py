@@ -1794,6 +1794,32 @@ def _own_annotations(klass: type) -> dict[str, Any]:
 _Relation = ForwardRelation | ReverseRelation | ManyToManyRelation
 
 
+def _resolution_order(bases: tuple[type, ...]) -> list[type]:
+    """The method resolution order a class with ``bases`` gets, without it.
+
+    Python's own C3 merge of the bases' orders. Bases Python cannot order
+    are given as far as they merge, and creating the class raises.
+    """
+    sequences = [list(base.__mro__) for base in bases] + [list(bases)]
+    order: list[type] = []
+    while sequences := [sequence for sequence in sequences if sequence]:
+        head = next(
+            (
+                sequence[0]
+                for sequence in sequences
+                if not any(sequence[0] in other[1:] for other in sequences)
+            ),
+            None,
+        )
+        if head is None:
+            break
+        order.append(head)
+        for sequence in sequences:
+            if sequence[0] is head:
+                del sequence[0]
+    return order
+
+
 def _inherited_relations(
     name: str,
     bases: tuple[type, ...],
@@ -1803,36 +1829,43 @@ def _inherited_relations(
 ) -> dict[str, tuple[type, _Relation, bool]]:
     """Every relation a class with ``bases`` would inherit, by field name.
 
+    A name belongs to the nearest class in the method resolution order whose
+    body declares it at all, the class being defined first. It is an
+    inherited relation only when that nearest declaration is a relation and
+    sits on a base: a nearer body that declares the name as a relation, a
+    column, a plain attribute or a method owns it, and nothing further up
+    reaches the class.
+
     A model base gives the relations of its own class body, since a model
     never inherits one. A base that is not a model (a plain class, a Pydantic
     ``BaseModel``) gives the relations its body declares, read as
     `read_relations` reads a model's.
 
     Returns:
-        ``(base, record, from_model)`` per field, nearest base first, each
-        field from the nearest base that declares it.
+        ``(base, record, from_model)`` per field, nearest base first.
     """
     table = _declared_table(name, namespace)
+    owned = set(namespace) | set(namespace.get("__annotations__") or {})
     found: dict[str, tuple[type, _Relation, bool]] = {}
-    for base in bases:
-        for klass in base.__mro__:
-            if klass in (object, BaseModel):
-                continue
-            relations = vars(klass).get("__ferro_relations__")
-            from_model = relations is not None
-            if relations is None:
-                # Pydantic moves an assigned `Forward(...)` out of the class
-                # and into its fields.
-                body = {
-                    **vars(klass),
-                    **vars(klass).get("__pydantic_fields__", {}),
-                    "__ferro_table__": table,
-                }
-                relations = read_relations(
-                    name, body, _own_annotations(klass), frame_ns, scope
-                )
-            for field, relation in relations.items():
-                found.setdefault(field, (klass, relation, from_model))
+    for klass in _resolution_order(bases):
+        if klass in (object, BaseModel):
+            continue
+        annotations = _own_annotations(klass)
+        relations = vars(klass).get("__ferro_relations__")
+        from_model = relations is not None
+        if relations is None:
+            # Pydantic moves an assigned `Forward(...)` out of the class
+            # and into its fields.
+            body = {
+                **vars(klass),
+                **vars(klass).get("__pydantic_fields__", {}),
+                "__ferro_table__": table,
+            }
+            relations = read_relations(name, body, annotations, frame_ns, scope)
+        for field, relation in relations.items():
+            if field not in owned:
+                found[field] = (klass, relation, from_model)
+        owned |= vars(klass).keys() | annotations.keys() | relations.keys()
     return found
 
 
@@ -1867,15 +1900,11 @@ def inherited_relation_refusal(
         The refusal, or ``None`` when the class declares every relation it
         would inherit.
     """
-    own = namespace.get("__annotations__") or {}
     missing = [
         (base, field, relation, from_model)
         for field, (base, relation, from_model) in _inherited_relations(
             name, bases, namespace, frame_ns, scope
         ).items()
-        # The name is free in this class: a body that declares it, as a
-        # relation or as anything else, has inherited nothing.
-        if field not in namespace and field not in own
     ]
     if not missing:
         return None

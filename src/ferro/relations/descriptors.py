@@ -48,6 +48,30 @@ def _first_read_route(instance: object) -> "RouteHandle | None":
     return resolve_relation_read_scope(using=origin)
 
 
+def _for_its_own_class(descriptor, owner: type):
+    """``descriptor`` read on the class that declares its relation.
+
+    A relation is never inherited, so on a subclass the name is not this
+    relation: the read raises as for any attribute the class lacks, and
+    Pydantic does not take the descriptor for an inherited field's default.
+    """
+    if descriptor.field_name not in (vars(owner).get("__ferro_relations__") or {}):
+        raise AttributeError(descriptor.field_name)
+    return descriptor
+
+
+class UnresolvedRelation:
+    """The attribute behind a reverse or many-to-many relation until relations
+    resolve: it reads as ``None``, on the class that declares it."""
+
+    def __init__(self, field_name: str) -> None:
+        self.field_name = field_name
+
+    def __get__(self, instance, owner):
+        _for_its_own_class(self, owner)
+        return None
+
+
 class RelationshipDescriptor(BaseModel):
     """The attribute behind a reverse (`Reverse`) or many-to-many relation.
 
@@ -78,7 +102,7 @@ class RelationshipDescriptor(BaseModel):
 
     def __get__(self, instance, owner):
         if instance is None:
-            return self
+            return _for_its_own_class(self, owner)
 
         if self._target_model is None:
             self._target_model = REGISTRY.resolve_reference(self.target_model_name)
@@ -135,7 +159,7 @@ class ForwardDescriptor(BaseModel):
 
     def __get__(self, instance, owner):
         if instance is None:
-            return self
+            return _for_its_own_class(self, owner)
 
         if self._target_model is None:
             self._target_model = REGISTRY.resolve_reference(self.target_model_name)

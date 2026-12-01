@@ -12,8 +12,11 @@ Each test declares its own models in an empty registry, so the names in the
 refusals read as a user's would.
 """
 
+import importlib.util
+import sys
 from typing import Annotated
 
+import pydantic
 import pytest
 from pydantic import BaseModel
 
@@ -569,6 +572,8 @@ async def _column_named_team_is_its_own(db_url, Team, Veteran) -> None:
             f'SELECT "team", "team_id" FROM "{Veteran.__ferro_table__}"'
         )
         assert row == {"team": "blue", "team_id": 2}
+        # The column's own default, not anything of the base's relation.
+        assert (await Veteran.create(team_id=1)).team == "x"
 
 
 @pytest.mark.asyncio
@@ -635,3 +640,189 @@ async def test_a_method_under_a_relations_name_is_the_subclasss_own(db_url):
         assert veteran.team() == "team 1"
         veteran.team_id = 2
         assert veteran.team() == "team 2"
+
+
+# -- the nearest declaration owns the name ----------------------------------------------
+#
+# One rule: a name belongs to the nearest class in the resolution order whose
+# body declares it. Each cell is a root that declares `team` as a relation,
+# a nearer declaration of `team` of one kind, and a leaf model that many
+# levels below it.
+
+_PK = "id: int | None = Field(default=None, primary_key=True)"
+_ROOTS = {
+    "model": f"class Root(Model):\n    {_PK}\n",
+    "mixin": "class Root:\n",
+    "pydantic mixin": "class Root(BaseModel):\n",
+}
+_ROOT_BODY = (
+    "    team_id: int = Field(foreign_key=Team)\n\n"
+    '    team: Relation[Team] = Forward("team_id")\n'
+)
+_NEAREST = {
+    "relation": 'team: Relation[Team] = Forward("team_id")',
+    "column": 'team: str = "x"',
+    "attribute": "team = None",
+    "method": 'def team(self): return "m"',
+}
+_HEAD = (
+    "from pydantic import BaseModel\n"
+    "from ferro import Field, Forward, Model, Relation\n\n"
+    f'class Team(Model):\n    {_PK}\n    name: str = ""\n'
+)
+
+
+def _cell_source(base: str, kind: str, levels_up: int) -> str:
+    """The cell's module: Root, the classes between, and the model Leaf."""
+    model = base == "model"
+    leaf = "class Leaf({})" if model else "class Leaf({}, Model)"
+    own = "" if model else f"    {_PK}\n"
+    source = _HEAD + _ROOTS[base] + _ROOT_BODY
+    if levels_up == 0:
+        return source + f"{leaf.format('Root')}:\n{own}    {_NEAREST[kind]}\n"
+    source += f"class Mid(Root):\n    {_NEAREST[kind]}\n"
+    above = "Mid"
+    if levels_up == 2:
+        source += "class Mid2(Mid):\n    pass\n"
+        above = "Mid2"
+    return source + f"{leaf.format(above)}:\n{own or '    pass' + chr(10)}"
+
+
+def _load(tmp_path, source: str):
+    """``source`` imported as a module of its own."""
+    name = f"inheritance_cell_{abs(hash(source))}"
+    path = tmp_path / f"{name}.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[name]
+        raise
+    return module
+
+
+# A plain attribute or a method on a base that is not a model is left out:
+# Pydantic reads a value under an inherited annotation as that field's
+# default, so those cells are a field annotated `Relation[...]`, not a name
+# of the class's own.
+_CELLS = [
+    (base, kind, levels_up)
+    for base in _ROOTS
+    for kind in _NEAREST
+    for levels_up in (0, 1, 2)
+    if base == "model" or kind in ("relation", "column")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+@pytest.mark.parametrize(("base", "kind", "levels_up"), _CELLS)
+async def test_the_nearest_declaration_of_a_name_owns_it(
+    db_url, tmp_path, base, kind, levels_up
+):
+    source = _cell_source(base, kind, levels_up)
+    if kind == "relation" and levels_up:
+        # The first class below the relation that does not declare it.
+        refused = "Mid2" if base == "model" and levels_up == 2 else "Leaf"
+        with pytest.raises(DeclarationRefusal) as refusal:
+            _load(tmp_path, source)
+        assert str(refusal.value) == (
+            f"{refused}.team: Mid.team is not inherited, {_NOT_INHERITED}. Fix it "
+            f"by hand: (1) on {refused}, add {_TEAM_LINE}"
+        )
+        return
+
+    cell = _load(tmp_path, source)
+    Team, Leaf = cell.Team, cell.Leaf
+    if kind == "column":
+        await _column_named_team_is_its_own(db_url, Team, Leaf)
+        return
+    assert "team" not in Leaf.__ferro_columns__
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        leaf = await Leaf.create(team_id=1)
+        if kind == "relation":
+            assert leaf.team.id == 1
+        elif kind == "attribute":
+            assert leaf.team is None
+        else:
+            assert leaf.team() == "m"
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+async def test_of_two_bases_the_first_in_the_resolution_order_owns_the_name(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Scout(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team: str = "x"
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class PlayerScout(Player, Scout):
+            pass
+
+    assert str(refused.value) == (
+        f"PlayerScout.team: Player.team is not inherited, {_NOT_INHERITED}. Fix it "
+        f"by hand: (1) on PlayerScout, add {_TEAM_LINE}"
+    )
+
+    class ScoutPlayer(Scout, Player):
+        pass
+
+    await _column_named_team_is_its_own(db_url, Team, ScoutPlayer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+async def test_a_column_over_a_reverse_relation_leaves_no_reverse_of_the_bases(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        players: Relation[list["Player"]] = Reverse("team_id")  # noqa: F821
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+
+    class ProTeam(Team):
+        players: str = "x"
+
+    class Rookies(ProTeam):
+        pass
+
+    ferro.ensure_resolved_modelset()
+    assert "players" in Team.__ferro_reverse_specs__
+    for model in (ProTeam, Rookies):
+        assert model.__ferro_reverse_specs__ == {}
+        assert model.__ferro_columns__["players"].python_type is str
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        rookies = await Rookies.create()
+        assert rookies.players == "x"
+        rookies.players = "y"
+        assert rookies.players == "y"
+
+
+@pytest.mark.asyncio
+async def test_a_model_made_by_create_model_is_refused_like_any_subclass(db_url):
+    Team, Tag, Player = _league("team")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+        pydantic.create_model("Vet", __base__=Player)
+
+    assert (refused.value.model, refused.value.field) == ("Vet", "team")
+    assert refused.value.reason == f"Player.team is not inherited, {_NOT_INHERITED}"
+
+    Vet = pydantic.create_model(
+        "Vet", __base__=Player, team=(Relation[Team], Forward("team_id"))
+    )
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        assert (await Vet.create(team_id=1)).team.id == 1
