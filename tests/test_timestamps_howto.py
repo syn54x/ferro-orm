@@ -85,7 +85,7 @@ async def test_a_partial_save_sends_both_columns(script, db_url, caplog):
         with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
             await note.save(only={"text"})
     [statement] = _statements(caplog)
-    # A write lists columns in model_fields order (AGENTS.md I-16), and the
+    # save() lists columns in model_fields order (AGENTS.md I-16), and the
     # mixin's columns come before the model's own.
     assert statement.startswith('UPDATE "note" SET "updated_at" = ')
     set_clause, _ = statement.split(' WHERE "id"')

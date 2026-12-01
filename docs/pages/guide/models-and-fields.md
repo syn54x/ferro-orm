@@ -584,7 +584,7 @@ Each model that lists the mixin gets its columns in its own table, and a `Field(
 --8<-- "docs/examples/models_and_fields.py:mixin-rows"
 ```
 
-`created_at` is an aware datetime in UTC, and `model_dump()` lists it first. A model's mixin columns come before its own, `id` included, in `model_dump()` and in the column list of every `INSERT` or `UPDATE` Ferro sends. The table is unaffected: it lists its columns in name order, as the `CREATE TABLE` above shows.
+`created_at` is an aware datetime in UTC, and `model_dump()` lists it first. A model's mixin columns come before its own, `id` included, in `model_dump()` and in the column list of the statement that `create()`, `save()` or `bulk_create()` sends. A [batch update](mutations.md#batch-updates-and-deletes) lists its columns in the order you pass them. The table is unaffected: it lists its columns in name order, as the `CREATE TABLE` above shows.
 
 The mixin subclasses `BaseModel` so that a type checker accepts `Feedback(created_at=...)`; with a plain class it reports an unknown argument. A mixin holds columns, validators and methods. A relation is declared on each model that uses the mixin, as [Relations are not inherited](#relations-are-not-inherited) explains.
 
