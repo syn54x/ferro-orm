@@ -383,7 +383,9 @@ def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
     def __setattr__(self: BaseModel, name: str, value: Any) -> None:
         # A subclass inherits this hook and none of `cls`'s relations: a name
         # its own body gives another meaning is assigned as that.
-        if name in relations and name in type(self).__ferro_relation_specs__:
+        if name in relations and isinstance(
+            type(self).__ferro_relations__.get(name), ForwardRelation
+        ):
             _assign_relation(self, name, value)
             return
         inherited(self, name, value)
