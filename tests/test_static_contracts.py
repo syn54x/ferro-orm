@@ -303,6 +303,17 @@ def test_constructions_the_runtime_accepts_pass_the_type_checker():
     )
 
 
+def test_a_pydantic_mixins_column_is_a_constructor_keyword():
+    """A column a model takes from a `pydantic.BaseModel` mixin is a keyword
+    of the model's constructor to `ty`, which is why the Models and fields
+    guide teaches that mixin and not a plain class (#1028)."""
+    result = _run_ty(FIXTURES / "good_mixin_columns.py")
+    assert result.returncode == 0, (
+        f"a mixin's column must type-check as a constructor keyword:\n"
+        f"{result.stdout}\n{result.stderr}"
+    )
+
+
 @pytest.mark.parametrize(
     "declare",
     [
