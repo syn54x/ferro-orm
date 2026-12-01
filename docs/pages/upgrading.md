@@ -191,6 +191,7 @@ Here are the relations of this section as they were declared before `0.28`. Each
 class Account(Model):
     notes: Relation[list["Note"]] = BackRef()
 
+
 class Note(Model):
     account: Annotated[Account, ForeignKey(related_name="notes", index=True)]
     reply_to: Annotated[
@@ -201,8 +202,10 @@ class Note(Model):
     pin: "Pin" = BackRef()
     tags: Relation[list["Tag"]] = BackRef()
 
+
 class Pin(Model):
     note: Annotated[Note, ForeignKey(related_name="pin", unique=True)]
+
 
 class Tag(Model):
     notes: Relation[list[Note]] = ManyToMany(related_name="tags")
@@ -703,10 +706,12 @@ Also new, and opt-in: [`Field(retired=True)`](guide/schema/renames-and-retiremen
 
     from ferro import transaction
 
+
     async def work():
         async with transaction():
             await Account.create(name="Ghost", email="ghost@example.com", age=1)
             await asyncio.sleep(10)
+
 
     task = asyncio.ensure_future(work())
     await asyncio.sleep(0.3)
