@@ -48,6 +48,9 @@ def test_after_the_floors_install_nothing_syncs_back_to_the_lock():
         for line in run.splitlines():
             if "uv run" in line:
                 assert "uv run --no-sync" in line, line
+    # A test that spawns `uv run` would sync too, so pytest runs with UV_NO_SYNC.
+    [pytest_step] = [step for step in job["steps"] if "pytest" in step.get("run", "")]
+    assert pytest_step["env"]["UV_NO_SYNC"] == "1"
     last = later[-1]
     assert "floors.txt" in last
     assert "uv pip freeze" in last

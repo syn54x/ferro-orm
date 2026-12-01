@@ -317,8 +317,11 @@ jobs:
           uv pip install -r floors.txt
 
       # From here on every `uv run` passes --no-sync: a bare one puts the
-      # locked versions back.
+      # locked versions back. UV_NO_SYNC covers the `uv run` a test spawns
+      # (tests/test_static_contracts.py runs `uv run ty`).
       - name: Run pytest
+        env:
+          UV_NO_SYNC: "1"
         run: |
           uv run --no-sync pytest -n logical --no-cov
 
