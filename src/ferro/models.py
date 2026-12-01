@@ -426,7 +426,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     else:
 
         def __class_getitem__(cls, key: Any) -> _Keyed:
-            return _Keyed(cls, key)
+            return _Keyed(cls, key if isinstance(key, tuple) else (key,))
 
     @classmethod
     def _reregister_ferro(cls) -> None:
@@ -479,6 +479,10 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             # Only a miss reaches here: a column an unloaded instance does not
             # hold (ADR-0063), or a retired field (ADR-0053), which is no
             # attribute, and the error says it is gone on purpose.
+            if item == "pk":
+                # The accessor refuses with an AttributeError, which lands
+                # here: read it again, so its own message is the one raised.
+                return Model.__dict__["pk"].__get__(self, type(self))
             if item in type(self).model_fields:
                 _unloaded.require_loaded(self)
             if item in type(self).__ferro_retired_names__:

@@ -181,7 +181,7 @@ The key is a plain `varchar` primary key, and you pass it on create: `Category.c
 --8<-- "docs/examples/models_and_fields.py:category-pk"
 ```
 
-A key named `id` needs no statement: `pk` takes its type from the `id` field. If the key has another name and you state nothing, `pk` returns the same value and a type checker reads it as `Any`. A stated type that differs from the key's declaration is a `TypeError` when the class is defined.
+A key named `id` needs no statement: `pk` takes its type from the `id` field. If the key has another name and you state nothing, `pk` returns the same value and a type checker reads it as `Any`. A stated type that differs from the key's declaration is a `TypeError` when the class is defined. So is a model that states nothing while its key has another name and a second field is named `id`, since a type checker would read `pk` as that field's type.
 
 ### UUID primary keys
 

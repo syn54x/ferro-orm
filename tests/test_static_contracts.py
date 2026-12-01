@@ -576,7 +576,8 @@ def test_a_bare_model_annotation_passes_pyright_strict():
     result = subprocess.run(
         [
             "uvx",
-            "pyright",
+            # Pinned, so a new pyright release cannot change what this asserts.
+            "pyright@1.1.414",
             "--pythonpath",
             sys.executable,
             "--outputjson",

@@ -47,6 +47,7 @@ Sections run newest first. From version X, read every section for a release newe
 
 | You are on | Moving to | Read |
 | --- | --- | --- |
+| `0.30.x` | The release after `0.30` | [After 0.30](#after-030) |
 | `0.29.x` | The release after `0.29` | [After 0.29](#after-029) |
 | `0.28.x` | `0.29` | [Upgrading to 0.29](#after-028) |
 | `0.27.x` | `0.28` | [Upgrading to 0.28](#explicit-foreign-keys) |
@@ -70,6 +71,16 @@ uv run pytest -W error::DeprecationWarning
 The run catches every change a release announced with a `DeprecationWarning`. It does not catch the silent behaviour changes in `0.14` (`create()` and `save()` stop upserting, and `limit()` or `offset()` on a mutation raise), the `NULL` ordering change in `0.21`, or the Postgres timeouts of `0.22`: those emit no warning, so read their sections.
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
+
+## After 0.30 {#after-030}
+
+### `pk` is the primary-key accessor
+
+Every model now has [`pk`][ferro.Model.pk], which returns a saved instance's key typed without `None`. Two declarations that `0.30` accepted are refused when Python defines the class, because each would make `pk` read wrong.
+
+A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary-key accessor and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="pk"` so that your next migration renames the column and keeps its values.
+
+A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
 
 ## After 0.29 {#after-029}
 
