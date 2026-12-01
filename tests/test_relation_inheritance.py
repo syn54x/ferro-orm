@@ -870,8 +870,17 @@ _BASE_RELATION = {
     "many-to-many": 'link: Relation[list[Tag]] = ManyToMany(through="base_links")',
 }
 _ENTRY_HEAD = f"""\
+from typing import ClassVar
+
 import ferro
 from ferro import Field, Forward, ManyToMany, Model, Relation, Reverse
+
+class Slot:
+    def __get__(self, instance, owner):
+        return self if instance is None else instance.__dict__.get("_link", "x")
+
+    def __set__(self, instance, value):
+        instance.__dict__["_link"] = value
 
 class Team(Model):
     {_PK}
@@ -894,7 +903,7 @@ _ENTRY_TAIL = f"""\
 class Control(Model):
     {_PK}
     team_id: int = Field(foreign_key=Team)
-    link: str = "x"
+DECLARED
 
 class RequiredControl(Model):
     {_PK}
@@ -913,19 +922,34 @@ class Holder(Model):
     control: Relation[Control] = Forward("control_id")
 """
 _SUBJECT = {
-    "the class": 'class Subject(Base):\n    link: str = "x"\n\n',
-    "one level up": (
-        'class Mid(Base):\n    link: str = "x"\n\nclass Subject(Mid):\n    pass\n\n'
-    ),
+    "the class": "class Subject(Base):\nDECLARED\n\n",
+    "one level up": ("class Mid(Base):\nDECLARED\n\nclass Subject(Mid):\n    pass\n\n"),
+}
+# What the subclass declares under the relation's name.
+_DECLARED = {
+    "column": '    link: str = "x"',
+    "property": """\
+    @property
+    def link(self):
+        return self.__dict__.get("_link", "x")
+
+    @link.setter
+    def link(self, value):
+        self.__dict__["_link"] = value""",
+    # A descriptor Pydantic accepts in a model body is annotated ClassVar.
+    "descriptor": "    link: ClassVar[Slot] = Slot()",
 }
 
 
-def _entry_source(relation: str, declared_on: str, resolved: bool) -> str:
+def _entry_source(
+    relation: str, declared_on: str, resolved: bool, declares: str = "column"
+) -> str:
     """Base with `link` a relation, then Subject, Control and Holder, defined
     before relations resolve or after."""
     resolve = "ferro.ensure_resolved_modelset()\n\n" if resolved else ""
     head = _ENTRY_HEAD.replace("RELATION", _BASE_RELATION[relation])
-    return head + resolve + _SUBJECT[declared_on] + _ENTRY_TAIL
+    source = head + resolve + _SUBJECT[declared_on] + _ENTRY_TAIL
+    return source.replace("DECLARED", _DECLARED[declares])
 
 
 def _same(text: str) -> str:
@@ -1066,4 +1090,54 @@ async def test_a_column_over_a_bases_relation_is_a_column_at_every_entry(
             .all()
         )
         assert holder.subject.link == "y"
+        assert _on_instance(holder.subject) == _on_instance(holder.control)
+
+
+_ATTRIBUTE_CELLS = [
+    (relation, declares, declared_on)
+    for relation in _BASE_RELATION
+    for declares in ("property", "descriptor")
+    for declared_on in _SUBJECT
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+@pytest.mark.parametrize(("relation", "declares", "declared_on"), _ATTRIBUTE_CELLS)
+async def test_an_attribute_over_a_bases_relation_is_its_own_at_every_entry(
+    db_url, tmp_path, relation, declares, declared_on
+):
+    source = _entry_source(relation, declared_on, False, declares)
+    cell = _load(tmp_path, source)
+    Subject, Control, Holder = cell.Subject, cell.Control, cell.Holder
+
+    # No relation, no column, and Pydantic's own mark for the name and no other.
+    assert Subject.__ferro_relations__ == {}
+    assert "link" not in Subject.__ferro_columns__
+    assert ("link" in Subject.__class_vars__) is ("link" in Control.__class_vars__)
+    assert _on_instance(Subject(team_id=1)) == _on_instance(Control(team_id=1))
+    if declares == "property":
+        # Assigned through its setter, as on a model with no such base.
+        subject = Subject(team_id=1)
+        subject.link = "z"
+        assert subject.link == "z"
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await cell.Team.create()
+        await cell.Team.create()
+        await Subject.create(team_id=1)
+        await Control.create(team_id=1)
+        await Holder.create(subject_id=1, control_id=1)
+
+    async with engines.session():
+        assert await _through_queries(Subject) == await _through_queries(Control)
+        fetched = await Subject.get(1), await Control.get(1)
+        assert _on_instance(fetched[0]) == _on_instance(fetched[1])
+
+    async with engines.session():
+        holder = await Holder.get(1)
+        assert _on_instance(holder.subject) == _on_instance(holder.control)
+        await holder.subject.load()
+        await holder.control.load()
         assert _on_instance(holder.subject) == _on_instance(holder.control)

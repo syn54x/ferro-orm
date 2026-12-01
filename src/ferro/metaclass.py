@@ -1,6 +1,7 @@
 """The metaclass that turns a model class declaration into a registered table."""
 
 import __future__
+import re
 import sys
 from collections.abc import Iterable
 from dataclasses import replace
@@ -13,6 +14,7 @@ from typing import (
     ClassVar,
     ForwardRef,
     dataclass_transform,
+    get_origin,
     get_type_hints,
 )
 
@@ -49,6 +51,7 @@ from .relations import (
     inherited_relation_refusal,
     is_table_name,
     none_assignment_refusal,
+    own_annotations,
     read_relations,
 )
 from .relations.fixes import DeclarationRefusal, Edit
@@ -374,6 +377,46 @@ def prune_cached_relations(instance: BaseModel) -> None:
         prune_stale_relations(instance)
 
 
+def _is_class_var(annotation: Any) -> bool:
+    """Whether an annotation, evaluated or as text, is `ClassVar`."""
+    if isinstance(annotation, str):
+        return re.match(r"\s*(?:\w+\.)*ClassVar\b", annotation) is not None
+    return annotation is ClassVar or get_origin(annotation) is ClassVar
+
+
+def _lift_inherited_relation_marks(cls: type) -> None:
+    """Drop the ClassVar mark a class inherits from a relation it does not inherit.
+
+    A relation is hidden from Pydantic as a ClassVar, and Pydantic hands that
+    mark to every subclass, though the relation itself stops at the class
+    that declares it. A name belongs to the nearest class in the resolution
+    order that declares it: where that declaration is a column, a property or
+    any other attribute, with the relation's mark further up, the name is
+    assigned as what it is, not refused as a ClassVar. A mark the nearest
+    declaration writes itself (a relation, a `ClassVar` annotation) stays.
+    """
+    marked = {
+        name
+        for name in cls.__class_vars__
+        if own_relation(cls, name) is None
+        and any(own_relation(klass, name) is not None for klass in cls.__mro__[1:])
+    }
+    if not marked:
+        return
+    lifted = set()
+    for name in marked:
+        nearer = False
+        for klass in cls.__mro__:
+            annotations = own_annotations(klass)
+            if name in annotations and _is_class_var(annotations[name]):
+                # The nearest mark: a relation's is lifted for a nearer owner.
+                if nearer and own_relation(klass, name) is not None:
+                    lifted.add(name)
+                break
+            nearer = nearer or name in annotations or name in vars(klass)
+    cls.__class_vars__ = cls.__class_vars__ - lifted
+
+
 def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
     """Assign a forward relation through its key column; drop a stale one when the key changes.
 
@@ -447,12 +490,7 @@ class ModelMetaclass(type(BaseModel)):
 
         # Phase 2: Class Creation
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
-        # A relation is hidden from Pydantic as a ClassVar, and a subclass
-        # inherits that mark with none of the relation: a field its body
-        # declares under the name is a field, assignable like any other.
-        shadowed = cls.__class_vars__ & cls.__pydantic_fields__.keys()
-        if shadowed:
-            cls.__class_vars__ = cls.__class_vars__ - shadowed
+        _lift_inherited_relation_marks(cls)
 
         # Verify weakref support for identity mapping (FF-D D1)
         _assert_weakref_support(cls)

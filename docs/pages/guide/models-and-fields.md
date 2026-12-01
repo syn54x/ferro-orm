@@ -621,7 +621,12 @@ The relation's name is free in the subclass. If `Crate` declares `shelf` as a co
 
 A class made with `pydantic.create_model("Crate", __base__=Stocked)` is a subclass like any other and is refused the same way. Pass the relation as a field: `shelf=(Relation[Shelf], Forward("shelf_id"))`.
 
-A reverse relation cannot be declared again. A `Reverse(...)` on a base reads the rows whose column points at the base's table. No column points at the subclass's table, so Ferro refuses a subclass of a model that holds a reverse relation. Declare that model from `Model` alone and share behaviour through a plain class. [Relationships](relationships.md) covers each kind of relation.
+A base's reverse relation cannot be reused by a subclass. A `Reverse(...)` on a base reads the rows whose column points at the base's table, and no column points at the subclass's table. So Ferro refuses a subclass that leaves the name undeclared, and this refusal has no line to add. There are two ways on:
+
+- Declare a reverse relation of the subclass's own under the name, over a column that points at the subclass. With `ProTeam(Team)`, where `Team` declares `players`, that is `players: Relation[list["Player"]] = Reverse("pro_team_id")` on `ProTeam`, and a `pro_team_id` column on `Player` whose `foreign_key` is `ProTeam`. [One-to-many](relationships.md#one-to-many) shows a reverse relation and the column it reads.
+- Declare the model from `Model` alone and share behaviour through a plain class.
+
+[Relationships](relationships.md) covers each kind of relation.
 
 ## Field options
 

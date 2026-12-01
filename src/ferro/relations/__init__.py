@@ -1781,7 +1781,7 @@ def read_relations(
     return relations
 
 
-def _own_annotations(klass: type) -> dict[str, Any]:
+def own_annotations(klass: type) -> dict[str, Any]:
     """The annotations ``klass``'s own body writes, a name not defined yet
     left as a ``ForwardRef``."""
     try:
@@ -1850,7 +1850,7 @@ def _inherited_relations(
     for klass in _resolution_order(bases):
         if klass in (object, BaseModel):
             continue
-        annotations = _own_annotations(klass)
+        annotations = own_annotations(klass)
         relations = vars(klass).get("__ferro_relations__")
         from_model = relations is not None
         if relations is None:
@@ -1883,8 +1883,8 @@ def inherited_relation_refusal(
     its base's columns and declares each relation again. A name the body
     declares as anything, a relation or a column, is not inherited. The fix adds each
     missing relation to the class, a many-to-many with a join table of its
-    own. A reverse relation of a model base cannot be declared again, since
-    no column points at the subclass, and a relation that names no model
+    own. A reverse relation of a model base cannot be declared again as it is
+    written, since no column points at the subclass, and a relation that names no model
     gives no line to write; either is refused in words, ahead of any line.
 
     Args:
