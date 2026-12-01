@@ -75,3 +75,463 @@ async def test_a_subclass_that_inherits_a_forward_relation_is_refused_with_the_l
         'hand: (1) on Veteran, add `team: Relation[Team] = Forward("team_id")`'
     )
     assert _model_names() == {"Team", "Player"}
+
+
+def _league(*relations: str):
+    """Team, Tag and a Player declaring those of ``team`` and ``tags`` named."""
+
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class Tag(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        label: str = ""
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+
+        if "team" in relations:
+            team: Relation[Team] = Forward("team_id")
+        if "tags" in relations:
+            tags: Relation[list[Tag]] = ManyToMany(through="player_tags")
+
+    return Team, Tag, Player
+
+
+_TEAM_LINE = '`team: Relation[Team] = Forward("team_id")`'
+_TAGS_LINE = '`tags: Relation[list[Tag]] = ManyToMany(through="veteran_tags")`'
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_many_to_many_is_refused_with_a_join_table_of_its_own(
+    db_url,
+):
+    Team, Tag, Player = _league("tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Veteran(Player):
+            pass
+
+    assert str(refused.value) == (
+        f"Veteran.tags: Player.tags is not inherited, {_NOT_INHERITED}. Fix it by "
+        f"hand: (1) on Veteran, add {_TAGS_LINE}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_several_inherited_relations_are_one_refusal_with_a_step_each(db_url):
+    Team, Tag, Player = _league("team", "tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Veteran(Player):
+            pass
+
+    assert str(refused.value) == (
+        f"Veteran.team: Player.team and Player.tags are not inherited, "
+        f"{_NOT_INHERITED}. Fix it by hand: (1) on Veteran, add {_TEAM_LINE}; "
+        f"(2) on Veteran, add {_TAGS_LINE}"
+    )
+    assert [(edit.model, edit.action) for edit in refused.value.edits] == [
+        ("Veteran", "add"),
+        ("Veteran", "add"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_subclass_that_redeclares_one_relation_is_refused_for_the_rest(db_url):
+    Team, Tag, Player = _league("team", "tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Veteran(Player):
+            team: Relation[Team] = Forward("team_id")
+
+    assert str(refused.value) == (
+        f"Veteran.tags: Player.tags is not inherited, {_NOT_INHERITED}. Fix it by "
+        f"hand: (1) on Veteran, add {_TAGS_LINE}"
+    )
+
+
+_PRO_TEAM = (
+    "ProTeam.players: Team.players is not inherited, and Player.team_id points at "
+    "Team, not ProTeam, so ProTeam has no rows for it to read. Declare ProTeam's "
+    "columns on a class that subclasses Model alone, sharing behaviour through a "
+    "plain class, or declare players on ProTeam over a column that points at it"
+)
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_reverse_relation_is_refused_in_words(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        players: Relation[list["Player"]] = Reverse("team_id")
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class ProTeam(Team):
+            pass
+
+    assert str(refused.value) == _PRO_TEAM
+    assert refused.value.alternatives == ()
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_reverse_relation_is_refused_ahead_of_any_line(db_url):
+    class League(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        league_id: int = Field(foreign_key=League)
+
+        league: Relation[League] = Forward("league_id")
+        players: Relation[list["Player"]] = Reverse("team_id")  # noqa: F821
+
+    with pytest.raises(DeclarationRefusal) as refused:
+        # Before Player is defined: the words are the same.
+        class ProTeam(Team):
+            pass
+
+    assert str(refused.value) == _PRO_TEAM
+    assert refused.value.alternatives == ()
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_reverse_over_a_many_to_many_says_what_it_links(db_url):
+    class Tag(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        players: Relation[list["Player"]] = Reverse("tags")
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        tags: Relation[list[Tag]] = ManyToMany(through="player_tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class SpecialTag(Tag):
+            pass
+
+    assert str(refused.value) == (
+        "SpecialTag.players: Tag.players is not inherited, and Player.tags links "
+        "Tag, not SpecialTag, so SpecialTag has no rows for it to read. Declare "
+        "SpecialTag's columns on a class that subclasses Model alone, sharing "
+        "behaviour through a plain class, or declare players on SpecialTag over a "
+        "column that points at it"
+    )
+
+
+def _plain_mixin(Team):
+    class OnTeam:
+        team_id: int = Field(foreign_key=Team)
+
+        team: Relation[Team] = Forward("team_id")
+
+    return OnTeam
+
+
+def _pydantic_mixin(Team):
+    class OnTeam(BaseModel):
+        team_id: int = Field(foreign_key=Team)
+
+        team: Relation[Team] = Forward("team_id")
+
+    return OnTeam
+
+
+def _annotated_mixin(Team):
+    class OnTeam:
+        team_id: Annotated[int, Field(foreign_key=Team)]
+
+        team: Annotated[Relation[Team], Forward("team_id")]
+
+    return OnTeam
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixin", [_plain_mixin, _pydantic_mixin, _annotated_mixin])
+async def test_a_relation_inherited_from_a_mixin_is_refused_with_the_line_to_add(
+    db_url, mixin
+):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    OnTeam = mixin(Team)
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Member(OnTeam, Model):
+            id: int | None = Field(default=None, primary_key=True)
+
+    assert str(refused.value) == (
+        f"Member.team: OnTeam.team is not inherited, {_NOT_INHERITED}. Fix it by "
+        f"hand: (1) on Member, add {_TEAM_LINE}"
+    )
+    assert _model_names() == {"Team"}
+
+
+@pytest.mark.asyncio
+async def test_a_subclass_that_redeclares_its_relations_reads_and_writes_its_own_rows(
+    db_url,
+):
+    Team, Tag, Player = _league("team", "tags")
+
+    class Veteran(Player):
+        team: Relation[Team] = Forward("team_id")
+        tags: Relation[list[Tag]] = ManyToMany(through="veteran_tags")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        team_one = await Team.create(name="Rustaceans")
+        await Team.create(name="Crabs")
+        player = await Player.create(team_id=1)
+        veteran = await Veteran.create(team_id=1)
+        tag = await Tag.create(label="captain")
+
+        assert veteran.team.id == 1
+        veteran.team_id = 2
+        assert veteran.team.id == 2
+        veteran.team = team_one
+        assert veteran.team_id == 1
+
+        (loaded,) = await Veteran.select().include(lambda veteran: veteran.team).all()
+        assert loaded.id == veteran.id
+        assert loaded.team.name == "Rustaceans"
+
+        await veteran.tags.add(tag)
+        assert [linked.id for linked in await veteran.tags.all()] == [tag.id]
+        assert await player.tags.all() == []
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_redeclares_its_mixins_relation_reads_it(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    OnTeam = _plain_mixin(Team)
+
+    class Member(OnTeam, Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        team: Relation[Team] = Forward("team_id")
+
+    assert "team" not in Member.__ferro_columns__
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        member = await Member.create(team_id=1)
+
+        assert member.team.id == 1
+
+
+# -- beyond the five refusals ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_refused_class_leaves_the_registry_as_it_was_and_loads_once_fixed(
+    db_url,
+):
+    Team, Tag, Player = _league("team")
+    before = REGISTRY.snapshot()
+
+    with pytest.raises(DeclarationRefusal):
+
+        class Veteran(Player):
+            pass
+
+    # No model, table or queued relation of the refused class.
+    assert REGISTRY.snapshot() == before
+
+    # The notebook cell, fixed and run again under the same name.
+    class Veteran(Player):  # noqa: F811
+        team: Relation[Team] = Forward("team_id")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        veteran = await Veteran.create(team_id=1)
+
+        assert veteran.team.id == 1
+
+
+@pytest.mark.asyncio
+async def test_a_subclass_levels_down_redeclares_and_is_told_the_nearest_base(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Veteran(Player):
+        team: Relation[Team] = Forward("team_id")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Legend(Veteran):
+            pass
+
+    assert str(refused.value) == (
+        f"Legend.team: Veteran.team is not inherited, {_NOT_INHERITED}. Fix it by "
+        f"hand: (1) on Legend, add {_TEAM_LINE}"
+    )
+
+    class Legend(Veteran):  # noqa: F811
+        team: Relation[Team] = Forward("team_id")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        legend = await Legend.create(team_id=1)
+
+        assert legend.team.id == 1
+
+
+@pytest.mark.asyncio
+async def test_a_subclass_of_two_models_redeclares_the_relations_of_both(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Coach(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        club_id: int = Field(foreign_key=Team)
+
+        club: Relation[Team] = Forward("club_id")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class PlayerCoach(Player, Coach):
+            pass
+
+    assert str(refused.value) == (
+        "PlayerCoach.team: Player.team and Coach.club are not inherited, "
+        f"{_NOT_INHERITED}. Fix it by hand: (1) on PlayerCoach, add {_TEAM_LINE}; "
+        '(2) on PlayerCoach, add `club: Relation[Team] = Forward("club_id")`'
+    )
+
+    class PlayerCoach(Player, Coach):  # noqa: F811
+        team: Relation[Team] = Forward("team_id")
+        club: Relation[Team] = Forward("club_id")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        await Team.create(name="Crabs")
+        both = await PlayerCoach.create(team_id=1, club_id=2)
+
+        assert (both.team.id, both.club.id) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_three_inherited_relations_are_listed_and_keep_their_options(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Tag(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Roster(Model):
+        __ferro_table__ = "veteran_tags"
+
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+        mentor_id: int | None = Field(
+            default=None, foreign_key="Player", on_delete="SET NULL"
+        )
+
+        team: Relation[Team] = Forward("team_id")
+        mentor: Relation["Player | None"] = Forward("mentor_id")
+        tags: Relation[list[Tag]] = ManyToMany(
+            through="player_tags", renamed_from="player_labels", reverse_index=False
+        )
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Veteran(Player):
+            pass
+
+    assert str(refused.value) == (
+        "Veteran.team: Player.team, Player.mentor and Player.tags are not "
+        f"inherited, {_NOT_INHERITED}. Fix it by hand: (1) on Veteran, add "
+        f"{_TEAM_LINE}; (2) on Veteran, add "
+        '`mentor: Relation[Player | None] = Forward("mentor_id")`; (3) on Veteran, '
+        "add `tags: Relation[list[Tag]] = "
+        'ManyToMany(through="veteran_tags_2", reverse_index=False)`'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_mixins_many_to_many_keeps_its_join_table_until_it_is_taken(db_url):
+    class Tag(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    class Tagged:
+        tags: Relation[list[Tag]] = ManyToMany(through="member_tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Member(Tagged, Model):
+            id: int | None = Field(default=None, primary_key=True)
+
+    assert refused.value.edits[0].lines == (
+        'tags: Relation[list[Tag]] = ManyToMany(through="member_tags")',
+    )
+
+    class Member(Tagged, Model):  # noqa: F811
+        id: int | None = Field(default=None, primary_key=True)
+
+        tags: Relation[list[Tag]] = ManyToMany(through="member_tags")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Guest(Tagged, Model):
+            id: int | None = Field(default=None, primary_key=True)
+
+    assert refused.value.edits[0].lines == (
+        'tags: Relation[list[Tag]] = ManyToMany(through="guest_tags")',
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_mixins_reverse_relation_is_written_as_the_mixin_wrote_it(db_url):
+    class Rostered:
+        players: Relation[list["Player"]] = Reverse("team_id")  # noqa: F821
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Team(Rostered, Model):
+            id: int | None = Field(default=None, primary_key=True)
+
+    assert str(refused.value) == (
+        f"Team.players: Rostered.players is not inherited, {_NOT_INHERITED}. Fix "
+        "it by hand: (1) on Team, add "
+        '`players: Relation[list["Player"]] = Reverse("team_id")`'
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_inherited_relation_that_names_no_model_is_refused_in_words(db_url):
+    class OnTeam:
+        team_id: int
+
+        team: Relation = Forward("team_id")
+
+    with pytest.raises(DeclarationRefusal) as refused:
+
+        class Member(OnTeam, Model):
+            id: int | None = Field(default=None, primary_key=True)
+
+    assert str(refused.value) == (
+        "Member.team: OnTeam.team is not inherited, and it names no model, so no "
+        "line can be written for Member. Annotate OnTeam.team as Relation[...] of "
+        "the model it reads, then declare team on Member the same way"
+    )
+    assert refused.value.alternatives == ()

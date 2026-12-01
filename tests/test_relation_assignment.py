@@ -58,7 +58,8 @@ def _declare() -> SimpleNamespace:
         players: Relation[list["Player"]] = Reverse("team_id")
 
     class ProTeam(Team):
-        pass
+        # A relation is never inherited, so its players are declared again.
+        players: Relation[list["Player"]] = Reverse("pro_team_id")
 
     class Coach(Model):
         id: int | None = Field(default=None, primary_key=True)
@@ -69,6 +70,7 @@ def _declare() -> SimpleNamespace:
         name: str
         team_id: int = Field(foreign_key=Team)
         team: Relation[Team] = Forward("team_id")
+        pro_team_id: int | None = Field(default=None, foreign_key=ProTeam)
         mentor_id: int | None = Field(
             default=None, foreign_key="Player", on_delete="SET NULL"
         )
