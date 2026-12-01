@@ -268,6 +268,20 @@ LIMIT ?;
 
 The second `SELECT` is the one `.load()` sent, by the key the unloaded instance held. Inside one session the unloaded instance is the row's one object, so any later fetch of that team fills it too; [Identity map](../concepts/identity-map.md#the-unloaded-instance) shows it.
 
+A model that nests an unloaded instance dumps only its key, because Pydantic serializes a nested model without calling its `model_dump()`, so nothing refuses. Only the instance's own `model_dump()` and `model_dump_json()` raise `InstanceNotLoaded`. Load the relation with `include()` before the dump and the whole row comes out:
+
+```python
+--8<-- "docs/examples/relationships.py:nested-dump"
+```
+
+It prints:
+
+<!-- prints: relationships.py:nested-dump -->
+```text
+{'id': 1}
+{'id': 1, 'name': 'Rustaceans'}
+```
+
 The [`Field`][ferro.Field], [`Forward`][ferro.Forward], [`Reverse`][ferro.Reverse], [`ManyToMany`][ferro.ManyToMany] and [`Relation`][ferro.Relation] reference lists every parameter.
 
 ## One-to-one

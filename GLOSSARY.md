@@ -88,7 +88,7 @@ A model instance is complete or unloaded, never anything between. A complete ins
 _Avoid_: Partial instance, deferred field, lightweight model, .only()
 
 **Unloaded instance**:
-The instance a forward relation reads as before anything loads it: a real instance of the target model holding only its primary key, shared with the session's identity map, filled in place by `include()`, `.load()` or any later fetch of its row. An include that finds no row leaves it unloaded. Reading another column, assigning one, saving or dumping it is refused with the fix.
+The instance a forward relation reads as before anything loads it: a real instance of the target model holding only its primary key, shared with the session's identity map, filled in place by `include()`, `.load()` or any later fetch of its row. An include that finds no row leaves it unloaded. Reading another column, assigning one, saving it or calling its own `model_dump()` is refused with the fix. A dump that nests it lists only its key.
 _Avoid_: Stub, proxy, placeholder, lazy reference, partial instance
 
 **Projected record**:

@@ -10,6 +10,7 @@ import asyncio
 from typing import Any
 
 import ferro
+from pydantic import BaseModel
 from ferro import Field, Forward, ManyToMany, Model, Relation, Reverse
 
 
@@ -143,6 +144,24 @@ async def main() -> None:
             print(team is fetched.team, team.name)
         # --8<-- [end:unloaded]
         assert team.name == "Rustaceans"
+
+        # --8<-- [start:nested-dump]
+        class Card(BaseModel):
+            player: Player
+            team: Team
+
+        async with engines.session():  # a new session, holding no team yet
+            fetched = await Player.get(ferris.id)
+            print(Card(player=fetched, team=fetched.team).model_dump()["team"])
+
+        async with engines.session():
+            fetched = (
+                await Player.where(lambda player: player.id == ferris.id)
+                .include(lambda player: player.team)
+                .first()
+            )
+            print(Card(player=fetched, team=fetched.team).model_dump()["team"])
+        # --8<-- [end:nested-dump]
 
         # --8<-- [start:one-to-one]
         await Profile.create(bio="Plays in the front row", player_id=ferris.id)

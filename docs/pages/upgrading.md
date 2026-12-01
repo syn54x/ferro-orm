@@ -47,6 +47,7 @@ Sections run newest first. From version X, read every section for a release newe
 
 | You are on | Moving to | Read |
 | --- | --- | --- |
+| `0.30.x` | The release after `0.30` | [After 0.30](#after-030) |
 | `0.29.x` | The release after `0.29` | [After 0.29](#after-029) |
 | `0.28.x` | `0.29` | [Upgrading to 0.29](#after-028) |
 | `0.27.x` | `0.28` | [Upgrading to 0.28](#explicit-foreign-keys) |
@@ -70,6 +71,14 @@ uv run pytest -W error::DeprecationWarning
 The run catches every change a release announced with a `DeprecationWarning`. It does not catch the silent behaviour changes in `0.14` (`create()` and `save()` stop upserting, and `limit()` or `offset()` on a mutation raise), the `NULL` ordering change in `0.21`, or the Postgres timeouts of `0.22`: those emit no warning, so read their sections.
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
+
+## After 0.30 {#after-030}
+
+### A nested dump of an unloaded instance lists its key
+
+Through `0.30`, a model that nested an unloaded instance (a forward relation nothing loaded), or a `TypeAdapter` or response model that dumped one, raised `PydanticSerializationError`. It now returns the key alone, `{'id': 1}`, and raises nothing. The instance's own `model_dump()` and `model_dump_json()` still raise `InstanceNotLoaded`.
+
+Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
 
 ## After 0.29 {#after-029}
 
