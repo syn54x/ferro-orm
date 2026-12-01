@@ -9,24 +9,26 @@ way sort together by ``updated_at`` and read back as aware datetimes
 import asyncio
 import re
 
-from ferro import fetch_all
-
 # --8<-- [start:model]
 from datetime import UTC, datetime
 
-from ferro import Field, Model, connect, engines
+from pydantic import BaseModel
+
+from ferro import Field, Model, connect, engines, fetch_all
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-class TimestampMixin:
-    """Set ``updated_at`` on every save.
+class TimestampMixin(BaseModel):
+    """Declare both stamps, and set ``updated_at`` again on every save.
 
-    A plain class, not a ``Model`` subclass: each model that uses it
-    declares ``created_at`` and ``updated_at`` itself.
+    A ``BaseModel``, not a ``Model`` subclass, so it gets no table of its own.
     """
+
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
 
     async def save(self, *, only=None, **kwargs) -> None:
         self.updated_at = utcnow()
@@ -38,8 +40,6 @@ class TimestampMixin:
 class Note(TimestampMixin, Model):
     id: int | None = Field(default=None, primary_key=True)
     text: str
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
 
 
 # --8<-- [end:model]
