@@ -62,7 +62,7 @@ class PkrAuthor(Model):
 SHAPES = {
     # The key moved to another column.
     "moved": """
-class PkrAuthor(Model):
+class PkrAuthor(Model[str]):
     id: int | None = None
     name: Annotated[str, FerroField(primary_key=True)]
 """,

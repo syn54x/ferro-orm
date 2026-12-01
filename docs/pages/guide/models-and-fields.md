@@ -175,6 +175,14 @@ A column that already identifies the row, such as a category code, can be the pr
 
 The key is a plain `varchar` primary key, and you pass it on create: `Category.create(code="lighting", title="Lighting")`. `__ferro_table__` names the table; see [Custom table names](#custom-table-names).
 
+`Model[str]` states the key's type once, because a type checker cannot see which field `primary_key=True` marks. With it stated, [`pk`][ferro.Model.pk] is typed `str`:
+
+```python
+--8<-- "docs/examples/models_and_fields.py:category-pk"
+```
+
+A key named `id` needs no statement: `pk` takes its type from the `id` field. If the key has another name and you state nothing, `pk` returns the same value and a type checker reads it as `Any`. A stated type that differs from the key's declaration is a `TypeError` when the class is defined. So is a model that states nothing while its key has another name and a second field is named `id`, since a type checker would read `pk` as that field's type.
+
 ### UUID primary keys
 
 A `UUID` key is generated in Python, by a `default_factory`, before the row is written. `Order` uses `uuid.uuid4`:

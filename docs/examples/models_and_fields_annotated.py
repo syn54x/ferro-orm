@@ -96,7 +96,7 @@ from ferro import Forward, Relation, UniqueViolationError, fetch_one  # noqa: E4
 
 
 # --8<-- [start:category]
-class Category(Model):
+class Category(Model[str]):
     # --8<-- [start:table-name]
     __ferro_table__: ClassVar[str] = "categories"
     # --8<-- [end:table-name]
@@ -221,7 +221,10 @@ async def tour(lamp: Product) -> None:
     assert row == {"status": "active"}
     # --8<-- [end:enum-value]
 
-    await Category.create(code="lighting", title="Lighting")
+    # --8<-- [start:category-pk]
+    lighting = await Category.create(code="lighting", title="Lighting")
+    assert lighting.pk == "lighting"  # typed str, as Model[str] states
+    # --8<-- [end:category-pk]
     assert (await Category.get("lighting")).title == "Lighting"
 
     # --8<-- [start:uuid-value]

@@ -74,6 +74,14 @@ If you are moving from `0.12` or earlier straight past `0.14`, the deprecated AP
 
 ## After 0.30 {#after-030}
 
+### `pk` is the primary-key accessor
+
+Every model now has [`pk`][ferro.Model.pk], which returns a saved instance's key typed without `None`. Two declarations that `0.30` accepted are refused when Python defines the class, because each would make `pk` read wrong.
+
+A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary-key accessor and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="pk"` so that your next migration renames the column and keeps its values.
+
+A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
+
 ### A nested dump of an unloaded instance lists its key
 
 Through `0.30`, a model that nested an unloaded instance (a forward relation nothing loaded), or a `TypeAdapter` or response model that dumped one, raised `PydanticSerializationError`. It now returns the key alone, `{'id': 1}`, and raises nothing. The instance's own `model_dump()` and `model_dump_json()` still raise `InstanceNotLoaded`.
@@ -279,12 +287,12 @@ assert note.account_id == ada.id
 
 The refusal also offers `note.account = ada` when the key column is optional; a required key cannot be left out of the constructor, so it names the column alone.
 
-`create()` takes `account_id=ada.id` as it is, since a type checker does not check its arguments. In a constructor it does: `ada.id` is declared `int | None`, because the id is `None` until the row is saved, and the column wants `int`. Narrow it first, and the converted call type-checks:
+`create()` takes `account_id=ada.id` as it is, since a type checker does not check its arguments. In a constructor it does: `ada.id` is declared `int | None`, because the id is `None` until the row is saved, and the column wants `int`. Pass `ada.pk`, the saved key typed `int`, and the converted call type-checks:
 
 ```python {test=run prelude=upgrade}
 ada = await Account.where(lambda account: account.name == "Ada Lovelace").first()
-assert ada is not None and ada.id is not None
-note = Note(body="Third draft", account_id=ada.id)
+assert ada is not None
+note = Note(body="Third draft", account_id=ada.pk)
 await note.save()
 ```
 
@@ -547,9 +555,9 @@ Two changes plan a statement, and you review and record each as a migration. One
          `await note.account.load()`.
        - `Note(account=ada)` is refused: pass `account_id=ada.id`. On an
          instance that exists, `note.account = ada` sets the key. In a
-         constructor a type checker reads `ada.id` as `int | None`; narrow
-         it first with `assert ada.id is not None`. `Note.create(...)`
-         takes it as it is.
+         constructor a type checker reads `ada.id` as `int | None`; pass
+         `account_id=ada.pk`, the saved key typed `int`. `Note.create(...)`
+         takes `ada.id` as it is.
        - A one-to-one reverse side is a query: `await note.pin` becomes
          `await note.pin.first()`.
        - `refresh()` on a row that is gone raises ModelDoesNotExist, not

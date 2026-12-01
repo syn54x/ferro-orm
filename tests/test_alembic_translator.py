@@ -978,7 +978,7 @@ async def test_a_primary_key_change_is_refused_with_the_recipe(
     await connect(db_url, auto_migrate=True)
     _rewind_registry()
 
-    class Tr533Card(Model):  # type: ignore[no-redef]  # noqa: F811
+    class Tr533Card(Model[str]):  # type: ignore[no-redef]  # noqa: F811
         id: int
         code: str = Field(primary_key=True)
 

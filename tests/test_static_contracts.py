@@ -522,3 +522,71 @@ def test_up_and_require_applied_take_no_target():
     for call in (up, require_applied):
         with pytest.raises(TypeError, match="target"):
             _ = call(target="0002")  # ty: ignore[unknown-argument]
+
+
+def test_pk_reads_as_the_keys_own_type():
+    """`instance.pk` is `int` or `UUID` from a field named `id`, the stated
+    type on `Article(Model[str])`, its subclass, a mixin-first model and a
+    stated model with a non-key `id`, and `Any` on an unstated key under
+    another name; `Note(account_id=ada.pk)` needs no `assert` (#906)."""
+    fixture = FIXTURES / "good_pk.py"
+    source = fixture.read_text(encoding="utf-8")
+    for read in (
+        "assert_type(ada.pk, int)",
+        "assert_type(Token().pk, uuid.UUID)",
+        'assert_type(Article(title="t").pk, str)',
+        'assert_type(Sub(title="t").pk, str)',
+        "assert_type(Clash().pk, str)",
+        "Note(account_id=ada.pk)",
+        "class Entry(Stamped, Model[str]):",
+        'describe(Article(title="t"))',
+        "names([Account, Article])",
+    ):
+        assert read in source
+    assert "ignore" not in source and "assert ada" not in source
+
+    result = _run_ty(fixture)
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    revealed = [line for line in result.stdout.splitlines() if "revealed-type" in line]
+    assert len(revealed) == 1 and revealed[0].endswith("`Any`"), result.stdout
+    assert "Found 1 diagnostic" in result.stdout, result.stdout
+
+
+def test_a_str_pk_fails_the_type_checker_as_an_int_foreign_key():
+    """`Note(account_id=article.pk)` with a `str` key is an
+    `invalid-argument-type` (#906)."""
+    result = _run_ty(FIXTURES / "bad_pk.py")
+    assert result.returncode != 0, "bad_pk.py must fail ty"
+    assert "error[invalid-argument-type]" in result.stdout, result.stdout
+    assert "bad_pk.py:24:" in result.stdout
+    assert "Found 1 diagnostic" in result.stdout, result.stdout
+
+
+def test_a_bare_model_annotation_passes_pyright_strict():
+    """A bare `Model` and `list[type[Model]]` are no
+    `reportMissingTypeArgument` in pyright's strict mode, and take a model
+    that states its key type (#906)."""
+    fixture = FIXTURES / "good_pk_pyright_strict.py"
+    source = fixture.read_text(encoding="utf-8")
+    assert source.startswith("# pyright: strict\n")
+    assert "instance: Model)" in source and "list[type[Model]]" in source
+    assert "describe(Article())" in source and "names([Article])" in source
+
+    root = Path(__file__).parent.parent
+    result = subprocess.run(
+        [
+            "uvx",
+            # Pinned, so a new pyright release cannot change what this asserts.
+            "pyright@1.1.414",
+            "--pythonpath",
+            sys.executable,
+            "--outputjson",
+            str(fixture),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=root,
+    )
+    assert '"generalDiagnostics"' in result.stdout, result.stderr
+    assert "reportMissingTypeArgument" not in result.stdout, result.stdout
+    assert "reportArgumentType" not in result.stdout, result.stdout

@@ -434,12 +434,15 @@ def test_field_refuses_reverse_index_in_both_lists() -> None:
     assert "through and reverse_index" in " ".join(_prompt(section).split())
 
 
-def test_the_constructor_paragraph_names_the_narrowing() -> None:
+def test_the_constructor_paragraph_passes_the_saved_key_as_pk() -> None:
     section = _section()
     start = section.index("**A relation keyword in a constructor.**")
     end = section.index("**Assigning a relation.**")
-    assert "assert ada is not None and ada.id is not None" in section[start:end]
-    assert "narrow" in " ".join(_prompt(section).split())
+    paragraph = section[start:end]
+    assert 'note = Note(body="Third draft", account_id=ada.pk)' in paragraph
+    assert "assert ada is not None\n" in paragraph
+    assert "ada.id is not None" not in section
+    assert "pass `account_id=ada.pk`" in " ".join(_prompt(section).split())
 
 
 # Before the old form was removed,
