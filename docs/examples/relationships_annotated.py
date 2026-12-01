@@ -252,8 +252,7 @@ async def main() -> None:
         winter.winner = gophers  # the key is optional, so set it after building
         await winter.save()
 
-        assert rustaceans.id is not None  # saved, so it has its id
-        oxide = Player(name="Oxide", team_id=rustaceans.id)
+        oxide = Player(name="Oxide", team_id=rustaceans.pk)  # the saved key, as int
         await oxide.save()
         # --8<-- [end:build]
         assert (rusty.team_id, oxide.team_id) == (rustaceans.id, rustaceans.id)

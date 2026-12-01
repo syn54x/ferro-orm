@@ -594,7 +594,7 @@ Each `UPDATE` writes `team_id` with the rest of the row. Assigning sent nothing 
 
 ## Building with a related instance
 
-A new row takes the related instance's key. A primary key declared `id: int | None = Field(default=None, primary_key=True)` is `None` until the row is saved, and a type checker reads the declared type, not the saved state. So in a constructor it reports `team_id=rustaceans.id` as `int | None` where `int` is required. There are three ways to write it that type-check clean:
+A new row takes the related instance's key. A primary key declared `id: int | None = Field(default=None, primary_key=True)` is `None` until the row is saved, and a type checker reads the declared type, not the saved state. So in a constructor it reports `team_id=rustaceans.id` as `int | None` where `int` is required. `rustaceans.pk` is the same key typed `int`. There are three ways to write it that type-check clean:
 
 ```python
 --8<-- "docs/examples/relationships.py:build"
@@ -604,7 +604,7 @@ Rusty, the Winter Cup and Oxide are each saved a different way:
 
 - `await Player.create(name="Rusty", team_id=rustaceans.id)` passes the key as it is. A type checker does not check `create()`'s arguments today, so it reports nothing here, right or wrong.
 - `winter.winner = gophers` builds the row first and assigns the relation. It suits an optional key, which the constructor can leave out; a required key cannot be left out.
-- `assert rustaceans.id is not None` narrows the id to `int`, after which the constructor `Player(name="Oxide", team_id=rustaceans.id)` type-checks.
+- `Player(name="Oxide", team_id=rustaceans.pk)` passes [`pk`][ferro.Model.pk], the saved key typed without `None`, so the constructor type-checks with no `assert` before it. On an instance that is not saved yet, `pk` raises a `RuntimeError` that says to save it first.
 
 The three writes send these statements; on PostgreSQL only the placeholders differ:
 

@@ -155,6 +155,14 @@ _Avoid_: Column alias, AS label, join alias
 The single cached answer to "which column is this model's primary key" — derived once at the compile choke point alongside column specs, stored as `__ferro_pk__` (`None` for a PK-less model). At most one `primary_key=True` column may be declared; a violation raises at class definition time. Operations that need a PK read the cached fact and raise clearly when it is `None` — never guess.
 _Avoid_: PK lookup, PK scan, first primary-key column
 
+**Primary-key accessor**:
+`instance.pk`: the value of a saved instance's primary key, typed as the key's own type and never `None`. It is an accessor, not a field. It raises on an instance whose key is still `None` and on a model with no key. A checker types it from a field named `id`, or from the **stated key type**.
+_Avoid_: key accessor, `.key`, id accessor
+
+**Stated key type**:
+The key's type written once on the class, `class Article(Model[str])`, for a model whose key is not named `id`. It is read by type checkers and checked against the key's declaration at class definition; it creates no class and no table. Unstated, the **primary-key accessor** of such a model is typed `Any`.
+_Avoid_: generic model, parametrized model, key parameter
+
 **Registry**:
 The single owner of Python-side registration state (`ferro.registry.REGISTRY`): model classes, per-model SchemaIR envelopes + fingerprints, join-table bundles, pending relations, the modelset artifact, and the generation counters. Its stores are private; the agreement invariants (fingerprint pairs its envelope, join-table eviction clears envelopes, one-call test reset) live inside the interface, not in caller convention. Routing/session state is not the Registry — that is `ferro.state`.
 _Avoid_: state module, global dicts, model cache

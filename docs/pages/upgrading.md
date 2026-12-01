@@ -270,12 +270,12 @@ assert note.account_id == ada.id
 
 The refusal also offers `note.account = ada` when the key column is optional; a required key cannot be left out of the constructor, so it names the column alone.
 
-`create()` takes `account_id=ada.id` as it is, since a type checker does not check its arguments. In a constructor it does: `ada.id` is declared `int | None`, because the id is `None` until the row is saved, and the column wants `int`. Narrow it first, and the converted call type-checks:
+`create()` takes `account_id=ada.id` as it is, since a type checker does not check its arguments. In a constructor it does: `ada.id` is declared `int | None`, because the id is `None` until the row is saved, and the column wants `int`. Pass `ada.pk`, the saved key typed `int`, and the converted call type-checks:
 
 ```python {test=run prelude=upgrade}
 ada = await Account.where(lambda account: account.name == "Ada Lovelace").first()
-assert ada is not None and ada.id is not None
-note = Note(body="Third draft", account_id=ada.id)
+assert ada is not None
+note = Note(body="Third draft", account_id=ada.pk)
 await note.save()
 ```
 
@@ -538,9 +538,9 @@ Two changes plan a statement, and you review and record each as a migration. One
          `await note.account.load()`.
        - `Note(account=ada)` is refused: pass `account_id=ada.id`. On an
          instance that exists, `note.account = ada` sets the key. In a
-         constructor a type checker reads `ada.id` as `int | None`; narrow
-         it first with `assert ada.id is not None`. `Note.create(...)`
-         takes it as it is.
+         constructor a type checker reads `ada.id` as `int | None`; pass
+         `account_id=ada.pk`, the saved key typed `int`. `Note.create(...)`
+         takes `ada.id` as it is.
        - A one-to-one reverse side is a query: `await note.pin` becomes
          `await note.pin.first()`.
        - `refresh()` on a row that is gone raises ModelDoesNotExist, not
