@@ -40,7 +40,7 @@ Change a field and save, and the mixin moves `updated_at` forward:
 
 ## Partial saves
 
-A save with `only=` writes the columns you name and no others, so the mixin adds `updated_at` to that set, and `save(only={"text"})` writes both columns:
+A save with `only=` writes the columns you name and no others, so the mixin adds `updated_at` to the columns you name, and `save(only={"text"})` writes both columns:
 
 ```python
 --8<-- "docs/examples/timestamps.py:partial"

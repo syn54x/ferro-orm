@@ -32,7 +32,7 @@ class TimestampMixin:
     async def save(self, *, only=None, **kwargs) -> None:
         self.updated_at = utcnow()
         if only and isinstance(only, (set, frozenset, list, tuple)):
-            only = {*only, "updated_at"}
+            only = [*only, "updated_at"]
         await super().save(only=only, **kwargs)
 
 
