@@ -269,6 +269,64 @@ jobs:
           flags: python-${{ matrix.python-version }}
           name: python-${{ matrix.python-version }}
 
+  test-python-floors:
+    name: Python tests (dependency floors)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install UV
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache compiled Rust crates
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1
+          shared-key: maturin-develop-py3.13
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Install dependencies
+        run: |
+          uv sync --only-group ci-test --only-group docs --no-install-project
+
+      - name: Build Rust extension
+        run: |
+          uv run maturin develop
+
+      # The floors are read from pyproject.toml, the one place that states them.
+      # `uv pip install --resolution lowest-direct` would keep a newer installed
+      # version, so the resolution is written out and installed as pins.
+      - name: Install the dependency floors
+        run: |
+          uv pip compile --resolution lowest-direct pyproject.toml -o floors.txt
+          uv pip install -r floors.txt
+
+      # From here on every `uv run` passes --no-sync: a bare one puts the
+      # locked versions back.
+      - name: Run pytest
+        run: |
+          uv run --no-sync pytest -n logical --no-cov
+
+      - name: Check the floors are what ran
+        run: |
+          uv pip freeze | grep -iE '^pydantic(-settings)?=='
+          if grep -v '^ *#' floors.txt | grep -Fxv -f <(uv pip freeze); then exit 1; fi
+
   test-python-backend-matrix:
     name: Python backend matrix (Postgres ${{ matrix.postgres }}, shard ${{ matrix.shard }}/2)
     # A slice PR into an integration branch skips the matrix; the open PR
@@ -385,7 +443,7 @@ jobs:
 
   all-checks:
     name: All Checks Passed
-    needs: [lint-and-format, docs, test-python-pr, test-python-main, test-python-backend-matrix, test-rust]
+    needs: [lint-and-format, docs, test-python-pr, test-python-main, test-python-floors, test-python-backend-matrix, test-rust]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -397,6 +455,7 @@ jobs:
           if ! ok "${{ needs.lint-and-format.result }}"; then exit 1; fi
           if ! ok "${{ needs.test-python-pr.result }}"; then exit 1; fi
           if ! ok "${{ needs.test-python-main.result }}"; then exit 1; fi
+          if ! ok "${{ needs.test-python-floors.result }}"; then exit 1; fi
           if ! ok "${{ needs.test-python-backend-matrix.result }}"; then exit 1; fi
           if ! ok "${{ needs.test-rust.result }}"; then exit 1; fi
           if ! ok "${{ needs.docs.result }}"; then exit 1; fi
