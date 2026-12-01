@@ -190,10 +190,9 @@ class InstanceNotLoaded(FerroError):
     missing column for an absent one. See
     [Loaded relations](../guide/queries.md#loading-relations-with-include).
 
-    Serializing the instance any other way, nested in another model, through
-    a `TypeAdapter` or as a response model, raises Pydantic's
-    `PydanticSerializationError` instead, with this error's message inside
-    it; in Python mode this error is its `__cause__`. See
+    A dump that reaches the instance through Pydantic alone (nested in another
+    model, through a `TypeAdapter`, or as a response model) never calls its
+    `model_dump()`, raises nothing and lists only its key. See
     [The unloaded instance](../concepts/identity-map.md#the-unloaded-instance).
 
     Examples:

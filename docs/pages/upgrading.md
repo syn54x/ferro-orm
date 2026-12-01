@@ -82,6 +82,12 @@ A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary
 
 A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
 
+### A nested dump of an unloaded instance lists its key
+
+Through `0.30`, a model that nested an unloaded instance (a forward relation nothing loaded), or a `TypeAdapter` or response model that dumped one, raised `PydanticSerializationError`. It now returns the key alone, `{'id': 1}`, and raises nothing. The instance's own `model_dump()` and `model_dump_json()` still raise `InstanceNotLoaded`.
+
+Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
+
 ## After 0.29 {#after-029}
 
 ### Dependency floors
@@ -185,7 +191,6 @@ Here are the relations of this section as they were declared before `0.28`. Each
 class Account(Model):
     notes: Relation[list["Note"]] = BackRef()
 
-
 class Note(Model):
     account: Annotated[Account, ForeignKey(related_name="notes", index=True)]
     reply_to: Annotated[
@@ -196,10 +201,8 @@ class Note(Model):
     pin: "Pin" = BackRef()
     tags: Relation[list["Tag"]] = BackRef()
 
-
 class Pin(Model):
     note: Annotated[Note, ForeignKey(related_name="pin", unique=True)]
-
 
 class Tag(Model):
     notes: Relation[list[Note]] = ManyToMany(related_name="tags")
@@ -700,12 +703,10 @@ Also new, and opt-in: [`Field(retired=True)`](guide/schema/renames-and-retiremen
 
     from ferro import transaction
 
-
     async def work():
         async with transaction():
             await Account.create(name="Ghost", email="ghost@example.com", age=1)
             await asyncio.sleep(10)
-
 
     task = asyncio.ensure_future(work())
     await asyncio.sleep(0.3)

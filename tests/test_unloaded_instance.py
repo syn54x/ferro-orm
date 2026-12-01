@@ -13,6 +13,7 @@ refusals (`Team`, `lambda player: player.team`) read as a user's would.
 """
 
 import re
+import warnings
 from contextlib import closing
 from enum import Enum
 from pathlib import Path
@@ -27,9 +28,9 @@ from pydantic import (
     ConfigDict,
     TypeAdapter,
     ValidationError,
+    computed_field,
     model_serializer,
 )
-from pydantic_core import PydanticSerializationError
 
 import ferro
 from ferro import (
@@ -252,13 +253,48 @@ async def test_load_on_a_complete_instance_sends_no_statement(
         assert _statements(statement_records) == []
 
 
+def _rich(instance):
+    """The rich repr, its unnamed values shown as their `repr`."""
+    return [x if isinstance(x, tuple) else repr(x) for x in instance.__rich_repr__()]
+
+
 @pytest.mark.asyncio
 async def test_an_unloaded_instance_reprs_as_its_key_and_unloaded(db_url):
     m = await _seed(db_url)
     async with engines.session():
         player = await m.Player.get(1)
 
-        assert repr(player.team) == "Team(id=1, unloaded)"
+        team = player.team
+        assert repr(team) == "Team(id=1, unloaded)"
+        assert str(team) == f"{team}" == "id=1 unloaded"
+        assert _rich(team) == [("id", 1), "unloaded"]
+
+
+@pytest.mark.asyncio
+async def test_printing_an_unloaded_instance_never_reads_a_computed_field(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str
+
+        @computed_field
+        @property
+        def shout(self) -> str:
+            return self.name.upper()
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+        team: Relation[Team] = Forward("team_id")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await ferro.raw.execute("INSERT INTO team (id, name) VALUES (1, 'Rustaceans')")
+        await Player.create(id=1, team_id=1)
+    async with engines.session():
+        team = (await Player.get(1)).team
+        assert repr(team) == "Team(id=1, unloaded)"
+        assert str(team) == f"{team}" == "id=1 unloaded"
+        assert _rich(team) == [("id", 1), "unloaded"]
 
 
 @pytest.mark.asyncio
@@ -663,11 +699,10 @@ def test_one_module_owns_the_unloaded_marker():
 
 
 @pytest.mark.asyncio
-async def test_every_pydantic_serializer_refuses_an_unloaded_instance(db_url):
+async def test_a_nested_dump_of_an_unloaded_instance_lists_only_its_key(db_url):
     """A nested model, a `TypeAdapter` and a response model serialize through
-    pydantic-core, never through the instance's own `model_dump()`.
-    pydantic-core wraps whatever a serializer raises in its own error, so the
-    refusal arrives as a `PydanticSerializationError` carrying its message."""
+    pydantic-core, never through the instance's own `model_dump()`, so they
+    list the key and raise nothing."""
     m = await _seed(db_url)
     async with engines.session():
         player = await m.Player.get(1)
@@ -677,17 +712,14 @@ async def test_every_pydantic_serializer_refuses_an_unloaded_instance(db_url):
             team: m.Team
 
         nested = PlayerOut(team=team)
-        for use, call in {
-            "nested model_dump()": nested.model_dump,
-            "nested model_dump_json()": nested.model_dump_json,
-            "TypeAdapter.dump_python": lambda: TypeAdapter(m.Team).dump_python(team),
-            "TypeAdapter.dump_json": lambda: TypeAdapter(list[m.Team]).dump_json(
-                [team]
-            ),
-        }.items():
-            with pytest.raises(PydanticSerializationError) as refusal:
-                call()
-            assert f"InstanceNotLoaded: {_NOT_LOADED}" in str(refusal.value), use
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert nested.model_dump() == {"team": {"id": 1}}
+            assert nested.model_dump_json() == '{"team":{"id":1}}'
+            assert TypeAdapter(m.Team).dump_python(team) == {"id": 1}
+            assert TypeAdapter(list[m.Team]).dump_json([team]) == b'[{"id":1}]'
+        with pytest.raises(InstanceNotLoaded):
+            team.model_dump()
 
         await team.load()
         assert PlayerOut(team=team).model_dump() == {
@@ -697,16 +729,14 @@ async def test_every_pydantic_serializer_refuses_an_unloaded_instance(db_url):
 
 @pytest.mark.parametrize("mode", ["wrap", "plain"])
 @pytest.mark.asyncio
-async def test_a_model_serializer_of_its_own_still_refuses_an_unloaded_instance(
-    db_url, mode
-):
-    """A model may declare its own `model_serializer`; Pydantic keeps one per
-    class, and the refusal does not depend on it being Ferro's."""
+async def test_a_model_serializer_of_its_own_is_the_one_that_runs(db_url, mode):
+    """A model may declare its own `model_serializer`; on a nested dump of an
+    unloaded instance it runs as on any Pydantic model."""
     if mode == "wrap":
 
         class Badge(Model):
             id: int | None = Field(default=None, primary_key=True)
-            label: str
+            label: str | None = None
 
             @model_serializer(mode="wrap")
             def _shouted(self, handler):
@@ -719,7 +749,7 @@ async def test_a_model_serializer_of_its_own_still_refuses_an_unloaded_instance(
 
         class Badge(Model):
             id: int | None = Field(default=None, primary_key=True)
-            label: str
+            label: str | None = None
 
             @model_serializer(mode="plain")
             def _shouted(self):
@@ -746,20 +776,42 @@ async def test_a_model_serializer_of_its_own_still_refuses_an_unloaded_instance(
     async with engines.session():
         badge = (await Holder.get(1)).badge
 
-        for use, call in {
-            "nested model_dump()": lambda: HolderOut(badge=badge).model_dump(),
-            "TypeAdapter.dump_json": lambda: TypeAdapter(Badge).dump_json(badge),
-        }.items():
-            with pytest.raises(PydanticSerializationError) as refusal:
-                call()
-            assert "InstanceNotLoaded: Badge(id=1) is not loaded" in str(
-                refusal.value
-            ), use
+        expected = {"id": 1} if mode == "wrap" else {"id": 1, "label": None}
+        assert HolderOut(badge=badge).model_dump() == {"badge": expected}
+        with pytest.raises(InstanceNotLoaded):
+            badge.model_dump()
 
         await badge.load()
         assert HolderOut(badge=badge).model_dump() == {
             "badge": {"id": 1, "label": "FOUNDER"}
         }
+
+
+def test_a_model_serializer_return_annotation_is_the_serialization_schema():
+    class Tags(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        @model_serializer
+        def _flat(self) -> dict[str, str]:
+            return {"id": str(self.id)}
+
+    assert Tags.model_json_schema(mode="serialization") == {
+        "additionalProperties": {"type": "string"},
+        "type": "object",
+    }
+
+
+def test_a_non_instance_in_a_model_field_warns_as_pydantic_does():
+    class Badge(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        label: str
+
+    class HolderOut(BaseModel):
+        badge: Badge
+
+    held = HolderOut.model_construct(badge={"id": 1, "label": "x"})
+    with pytest.warns(UserWarning):
+        assert held.model_dump() == {"badge": {"id": 1, "label": "x"}}
 
 
 @pytest.mark.asyncio
