@@ -556,9 +556,41 @@ A negative price raises Pydantic's `ValidationError` before Ferro writes the row
 
 The error names the field and the rule it broke. `@field_validator`, `@model_validator` and `model_config` settings such as `validate_assignment=True` work as they do in Pydantic.
 
-## Fields on a model base class
+## Sharing columns between models
 
-A class that subclasses `Model` is a model, with a table of its own, even when you meant it only as a base for others. Here `Timestamped` declares `created_at` for `Review` to inherit:
+To give several models the same columns, declare them once on a mixin: a class that subclasses `pydantic.BaseModel`, not `Model`, listed before `Model` among a model's bases. `Stamped` gives `Feedback` a `created_at` column with a default and an index:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields.py:mixin"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields_annotated.py:mixin"
+    ```
+
+`create_tables()` creates no table for `Stamped`. The `feedback` table holds `created_at`, and the index the mixin's `Field()` asks for is named after that table:
+
+```sql
+--8<-- "docs/examples/models_and_fields.py:mixin-ddl"
+```
+
+Each model that lists the mixin gets its columns in its own table, and a `Field()` option on a mixin field reaches each of those tables under the table's own name, such as `idx_feedback_created_at`. A new feedback row takes the mixin's default:
+
+```python
+--8<-- "docs/examples/models_and_fields.py:mixin-rows"
+```
+
+`created_at` is an aware datetime in UTC, and `model_dump()` lists it first. A model's mixin columns come before its own, `id` included, in `model_dump()` and in the column list of the statement that `create()`, `save()` or `bulk_create()` sends. A [batch update](mutations.md#batch-updates-and-deletes) lists its columns in the order you pass them. The table is unaffected: it lists its columns in name order, as the `CREATE TABLE` above shows.
+
+The mixin subclasses `BaseModel` so that a type checker accepts `Feedback(created_at=...)`; with a plain class it reports an unknown argument. A mixin holds columns, validators and methods. A relation is declared on each model that uses the mixin, as [Relations are not inherited](#relations-are-not-inherited) explains.
+
+### A model base class
+
+Subclassing a model is allowed too. A class that subclasses `Model` is a model, with a table of its own, even when you meant it only as a base for others. Here `Timestamped` declares `created_at` for `Review` to inherit:
 
 === "Assignment"
 
@@ -584,7 +616,7 @@ The subclass works: its rows go to `review`, and the inherited default fills `cr
 --8<-- "docs/examples/models_and_fields.py:base-class-rows"
 ```
 
-The `timestamped` table is the cost. Every migration strategy treats `Timestamped` as a model, so auto-migrate, a migration and the Alembic bridge all create its table, though no code stores a row there. To share fields without that table, declare the fields on each model and share behaviour through a plain class that does not subclass `Model`; [Timestamps](../howto/timestamps.md) and [Soft deletes](../howto/soft-deletes.md) show the pattern.
+The `timestamped` table is the cost. Every migration strategy treats `Timestamped` as a model, so auto-migrate, a migration and the Alembic bridge all create its table, though no code stores a row there. To share columns without that table, declare them on a [mixin](#sharing-columns-between-models).
 
 ### Relations are not inherited
 
@@ -615,7 +647,7 @@ The crate's shelf is the shelf it was created on. If you leave the `shelf` line 
 TypeError: Crate.shelf: Stocked.shelf is not inherited, since a relation belongs to the class that declares it. Fix it by hand: (1) on Crate, add `shelf: Relation[Shelf] = Forward("shelf_id")`
 ```
 
-A many-to-many is declared again the same way, with a `through=` of its own, so each model keeps its links in its own join table. A relation declared on a plain class that models share follows the same rule: each model built from that class declares the relation again.
+A many-to-many is declared again the same way, with a `through=` of its own, so each model keeps its links in its own join table. A relation declared on a mixin follows the same rule: each model that uses the mixin declares the relation again.
 
 The relation's name is free in the subclass. If `Crate` declares `shelf` as a column, such as `shelf: str`, it has inherited nothing: Ferro defines the class, and `crate.shelf` is that column. A subclass of that `Crate` inherits the column, like any other.
 
@@ -624,7 +656,7 @@ A class made with `pydantic.create_model("Crate", __base__=Stocked)` is a subcla
 A base's reverse relation cannot be reused by a subclass. A `Reverse(...)` on a base reads the rows whose column points at the base's table, and no column points at the subclass's table. So Ferro refuses a subclass that leaves the name undeclared, and this refusal has no line to add. There are two ways on:
 
 - Declare a reverse relation of the subclass's own under the name, over a column that points at the subclass. With `ProTeam(Team)`, where `Team` declares `players`, that is `players: Relation[list["Player"]] = Reverse("pro_team_id")` on `ProTeam`, and a `pro_team_id` column on `Player` whose `foreign_key` is `ProTeam`. [One-to-many](relationships.md#one-to-many) shows a reverse relation and the column it reads.
-- Declare the model from `Model` alone and share behaviour through a plain class.
+- Declare the model from `Model` alone and share columns and behaviour through a [mixin](#sharing-columns-between-models).
 
 [Relationships](relationships.md) covers each kind of relation.
 

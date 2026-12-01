@@ -6,16 +6,20 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Annotated
 
+from pydantic import BaseModel
+
 from ferro import Field, Model, connect, engines
 from ferro.query import Query
 
 
-class SoftDeleteMixin:
-    """Soft-delete behaviour as a plain class.
+class SoftDeleteMixin(BaseModel):
+    """Declare ``is_deleted`` and ``deleted_at``, and the methods that set them.
 
-    Each model that uses it declares ``is_deleted`` and ``deleted_at``
-    itself; the mixin supplies the methods.
+    A ``BaseModel``, not a ``Model`` subclass, so it gets no table of its own.
     """
+
+    is_deleted: bool = False
+    deleted_at: datetime | None = None
 
     async def soft_delete(self) -> None:
         self.is_deleted = True
@@ -35,8 +39,6 @@ class SoftDeleteMixin:
 class Invoice(SoftDeleteMixin, Model):
     id: Annotated[int | None, Field(primary_key=True)] = None
     number: Annotated[str, Field(unique=True)]
-    is_deleted: bool = False
-    deleted_at: datetime | None = None
 
 
 # --8<-- [end:model]

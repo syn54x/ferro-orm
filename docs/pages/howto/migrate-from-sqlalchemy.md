@@ -89,7 +89,7 @@ The two declare the same tables; the later sections reuse these models. What cha
 - The auto-increment primary key is `int | None` with `default=None`: it is `None` until the row is inserted.
 - Validation and serialization come from Pydantic, so the model doubles as your API schema.
 - `author_id` is declared with `Field(foreign_key=User)`, where SQLAlchemy passes `mapped_column()` a `ForeignKey`, and `Forward("author_id")` names it where `relationship()` would. `User.posts` is `Reverse("author_id")`, naming the same column.
-- Declare fields on each concrete model. A `Model` base class does not pass its fields on; shared behavior goes in plain mixins, as in the [Timestamps how-to](timestamps.md).
+- Share columns through a Pydantic mixin, a class that subclasses `pydantic.BaseModel`, as the [Timestamps how-to](timestamps.md) does. A `Model` base class passes its fields on too, and gets a table of its own; see [Sharing columns between models](../guide/models-and-fields.md#sharing-columns-between-models).
 
 See the [Models and fields guide](../guide/models-and-fields.md) for every field option.
 

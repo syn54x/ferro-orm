@@ -4,11 +4,11 @@ description: "Mark rows as deleted instead of removing them, and restore or filt
 
 # How to soft-delete rows
 
-This page marks rows as deleted instead of removing them, so they can be audited or restored later: two fields on the model hold the mark, and a mixin supplies `soft_delete()`, `restore()` and `active()`.
+This page marks rows as deleted instead of removing them, so they can be audited or restored later: a mixin declares the two columns that hold the mark, and supplies `soft_delete()`, `restore()` and `active()`.
 
 ## The `SoftDeleteMixin`
 
-Declare `is_deleted` and `deleted_at` on the model, and put the mixin first among its bases:
+The mixin declares `is_deleted` and `deleted_at` above its methods. Put it first among the model's bases:
 
 === "Assignment"
 
@@ -28,7 +28,7 @@ The table now holds three live invoices. The blocks below run inside this sessio
 
 `soft_delete()` and `restore()` set the two fields and save. `active()` returns an ordinary [`Query`][ferro.query.builder.Query] filtered to rows that are not deleted, so it chains like any other query. Its lambda names its parameter `row` rather than after a model, because the mixin serves every model that uses it.
 
-The mixin is a plain class, not a `Model` subclass, so every model that uses it declares the two fields itself. A `Model` base class would get a table of its own; [Fields on a model base class](../guide/models-and-fields.md#fields-on-a-model-base-class) shows that table.
+The mixin subclasses `pydantic.BaseModel`, not `Model`, so it gets no table of its own: each model that lists it gets both columns in its own table, and declares only its own. [Sharing columns between models](../guide/models-and-fields.md#sharing-columns-between-models) shows the pattern, and the table a `Model` base class would add.
 
 ## Deleting and restoring
 
@@ -78,5 +78,5 @@ The purge removes INV-001 for good and leaves the two live invoices.
 ## See also
 
 - [How to record created and updated times](timestamps.md): the same mixin pattern for timestamps.
-- [Fields on a model base class](../guide/models-and-fields.md#fields-on-a-model-base-class): why the fields go on each model.
+- [Sharing columns between models](../guide/models-and-fields.md#sharing-columns-between-models): how a mixin declares columns once for every model that uses it.
 - [Batch updates and deletes](../guide/mutations.md#batch-updates-and-deletes) and [`Query.delete()`][ferro.query.builder.Query.delete] in the API reference.

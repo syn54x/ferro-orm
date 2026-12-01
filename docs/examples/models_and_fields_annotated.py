@@ -1,9 +1,10 @@
 """Runnable companion to the Models and fields guide (docs/pages/guide/models-and-fields.md).
 
 A product catalog. ``Product`` is the running example; ``Category``,
-``Order`` and ``Review`` join it in the sections that need a model of their
-own. Each SQL block on the page is a section of ``DDL`` below, and ``main()``
-checks ``DDL`` against the statements ``create_tables()`` ran.
+``Order``, ``Feedback`` and ``Review`` join it in the sections that need a
+model of their own. Each SQL block on the page is a section of ``DDL``
+below, and ``main()`` checks ``DDL`` against the statements
+``create_tables()`` ran.
 """
 
 # --8<-- [start:program]
@@ -116,6 +117,22 @@ class Order(Model):
 
 
 # --8<-- [end:order]
+
+
+# --8<-- [start:mixin]
+class Stamped(BaseModel):
+    created_at: Annotated[datetime, Field(index=True)] = Field(
+        default_factory=lambda: datetime.now(UTC)
+    )
+
+
+class Feedback(Stamped, Model):
+    id: Annotated[int | None, Field(primary_key=True)] = None
+    product_sku: str
+    body: str
+
+
+# --8<-- [end:mixin]
 
 
 # --8<-- [start:base-class]
@@ -243,6 +260,12 @@ async def tour(lamp: Product) -> None:
     else:
         raise AssertionError("expected ValidationError")
 
+    # --8<-- [start:mixin-rows]
+    feedback = await Feedback.create(product_sku="LMP-001", body="Bright and steady.")
+    assert feedback.created_at.tzinfo is UTC
+    assert list(feedback.model_dump()) == ["created_at", "id", "product_sku", "body"]
+    # --8<-- [end:mixin-rows]
+
     # --8<-- [start:base-class-rows]
     await Review.create(product_sku="LMP-001", rating=5)
     assert await Review.select().count() == 1
@@ -299,6 +322,15 @@ CREATE TABLE IF NOT EXISTS "order" (
   "total" NUMERIC NOT NULL
 );
 # --8<-- [end:order-ddl]
+# --8<-- [start:mixin-ddl]
+CREATE TABLE IF NOT EXISTS "feedback" (
+  "body" varchar NOT NULL,
+  "created_at" DATETIME NOT NULL,
+  "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "product_sku" varchar NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "idx_feedback_created_at" ON "feedback" ("created_at");
+# --8<-- [end:mixin-ddl]
 # --8<-- [start:base-class-ddl]
 CREATE TABLE IF NOT EXISTS "timestamped" (
   "created_at" DATETIME NOT NULL

@@ -4,11 +4,11 @@ description: "Give a model created_at and updated_at fields that Ferro sets on c
 
 # How to record created and updated times
 
-This page gives a model `created_at` and `updated_at` fields: a field default sets both when the row is created, and a mixin sets `updated_at` again in every `save()`.
+This page gives a model `created_at` and `updated_at` columns from a mixin: the mixin declares both with a default of the current UTC time, and sets `updated_at` again in every `save()`.
 
 ## The `TimestampMixin`
 
-Declare both fields on the model with a default of the current UTC time, and put the mixin first among the bases so its `save()` runs before `Model.save()`:
+The mixin declares the two columns above its `save()`. Put it first among the model's bases, so its `save()` runs before `Model.save()`:
 
 === "Assignment"
 
@@ -26,7 +26,7 @@ Declare both fields on the model with a default of the current UTC time, and put
 
 The new note's `created_at` is an aware datetime in UTC. `create()` saves through `save()`, so the mixin runs for it too. The blocks below run inside this session; [Sessions](../guide/connections.md#sessions) explains why every call needs one.
 
-The mixin is a plain class, not a `Model` subclass, so every model that uses it declares the two fields itself. A `Model` base class would get a table of its own; [Fields on a model base class](../guide/models-and-fields.md#fields-on-a-model-base-class) shows that table.
+The mixin subclasses `pydantic.BaseModel`, not `Model`, so it gets no table of its own: each model that lists it gets both columns in its own table, and declares only its own. [Sharing columns between models](../guide/models-and-fields.md#sharing-columns-between-models) shows the pattern, and the table a `Model` base class would add.
 
 ## Updating a note
 
@@ -77,6 +77,6 @@ A `datetime` field is a `timestamptz` column on Postgres; SQLite stores both kin
 
 ## See also
 
-- [Fields on a model base class](../guide/models-and-fields.md#fields-on-a-model-base-class): why the fields go on each model.
+- [Sharing columns between models](../guide/models-and-fields.md#sharing-columns-between-models): how a mixin declares columns once for every model that uses it.
 - [How to soft-delete rows](soft-deletes.md): the same mixin pattern for deletion.
 - [Batch updates and deletes](../guide/mutations.md#batch-updates-and-deletes) and [`Query.update()`][ferro.query.builder.Query.update] in the API reference.
