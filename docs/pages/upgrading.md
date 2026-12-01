@@ -90,7 +90,7 @@ Each of those classes is now refused when Python defines it, and the message giv
 TypeError: Crate.shelf: Stocked.shelf is not inherited, since a relation belongs to the class that declares it. Fix it by hand: (1) on Crate, add `shelf: Relation[Shelf] = Forward("shelf_id")`
 ```
 
-Add the line and the class loads. Its columns, foreign keys and indexes are what they were, so no migration follows. A many-to-many gets a join table of its own, which your next migration creates. A subclass of a model that holds a reverse relation has no line to add, and the message says what to declare instead. [Relations are not inherited](guide/models-and-fields.md#relations-are-not-inherited) in the Models and fields guide shows a subclass that declares its relation again.
+Add the line and the class loads. Its columns, foreign keys and indexes are what they were. A many-to-many you declare again gets a join table of its own, which your next migration creates. A subclass of a model that holds a reverse relation has no line to add, and the message says what to declare instead. [Relations are not inherited](guide/models-and-fields.md#relations-are-not-inherited) in the Models and fields guide shows a subclass that declares its relation again.
 
 ## Upgrading to 0.29: SQLite column lengths {#after-028}
 
