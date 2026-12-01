@@ -133,7 +133,7 @@ REKEYED = """\
 from ferro import Field, Model
 
 
-class Author(Model):
+class Author(Model[str]):
     id: int | None = None
     name: str = Field(primary_key=True)
 """

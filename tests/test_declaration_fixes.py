@@ -678,6 +678,8 @@ def _cases(storage: str) -> dict[str, dict]:
             "team_id",
             local=False,
             no_pk=("Player",),
+            # A key beside a plain `id` states its type, so `pk` is typed.
+            bases={"Player": "Model[int]"},
             Player=["id: int = 0", primary],
             Card=[card],
         )

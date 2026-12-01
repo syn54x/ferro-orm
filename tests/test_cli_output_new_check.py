@@ -359,7 +359,7 @@ def test_a_refusal_is_the_unchanged_sentence_after_the_database_line(
     write_models(
         project,
         pkg,
-        "\nclass Keyed(Model):\n"
+        "\nclass Keyed(Model[str]):\n"
         "    id: int | None = None\n"
         "    name: Annotated[str, FerroField(primary_key=True)]\n",
     )
@@ -731,7 +731,7 @@ def rekeyed(project, pkg) -> None:
     write_models(
         project,
         pkg,
-        "\nclass Keyed(Model):\n"
+        "\nclass Keyed(Model[str]):\n"
         "    id: int | None = None\n"
         "    name: Annotated[str, FerroField(primary_key=True)]\n",
     )
