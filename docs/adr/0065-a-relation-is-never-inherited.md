@@ -20,4 +20,5 @@ Consequences:
 
 - Before this, the subclass was defined and failed on use: a forward relation raised `KeyError`, and a reverse or a many-to-many read or wrote the parent table's rows.
 - `inherited_relation_refusal` in `ferro.relations` raises every case, swept in `tests/test_declaration_fixes.py`.
+- Python inheritance still hands a subclass the attributes a base's relation is made of: its descriptor, the placeholder before relations resolve, and the assignment hook. One reading, `own_relation` in `ferro.relations.descriptors`, says whether a relation acts for a class, by that class's own relation records, and each of those attributes asks it for a class read and for an instance read. On a subclass that declares the name as a column, the read falls through to the column: its value, or `InstanceNotLoaded` on an unloaded instance. `tests/test_relation_inheritance.py` holds such a column to a control model with no relation-holding base, at every entry.
 - No DDL changes: the subclass's columns, foreign keys and indexes are what they were.

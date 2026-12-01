@@ -944,8 +944,8 @@ def _outcome(read) -> tuple[str, str]:
 
 
 def _on_instance(instance) -> dict[str, tuple[str, str]]:
-    """Every way into `link` on one instance, in order: read, dump, assign,
-    key change."""
+    """Every way into `link` on one instance, in order: read, dump, copy,
+    assign, key change."""
 
     def assign():
         instance.link = "y"
@@ -958,6 +958,7 @@ def _on_instance(instance) -> dict[str, tuple[str, str]]:
     return {
         "read": _outcome(lambda: instance.link),
         "dump": _outcome(lambda: instance.model_dump()),
+        "copy": _outcome(lambda: instance.model_copy(update={"link": "c"}).link),
         "assign": _outcome(assign),
         "key change": _outcome(change_key),
     }
@@ -1026,6 +1027,12 @@ async def test_a_column_over_a_bases_relation_is_a_column_at_every_entry(
         fetched = await Subject.get(1), await Control.get(1)
         assert fetched[0].link == "x"
         assert _on_instance(fetched[0]) == _on_instance(fetched[1])
+        # Saved by name, as a column is.
+        for row in fetched:
+            await row.save(only={"link"})
+
+    async with engines.session():
+        assert (await Subject.get(1)).link == (await Control.get(1)).link == "y"
 
     async with engines.session():
         holder = await Holder.get(1)
@@ -1041,5 +1048,22 @@ async def test_a_column_over_a_bases_relation_is_a_column_at_every_entry(
 
         await holder.subject.load()
         await holder.control.load()
-        assert holder.subject.link == "x"
+        assert holder.subject.link == "y"
+        assert _on_instance(holder.subject) == _on_instance(holder.control)
+
+    async with engines.session():
+        # An unloaded instance a later fetch of its row fills in place.
+        holder = await Holder.get(1)
+        held = holder.subject, holder.control
+        assert await Subject.get(1) is held[0] and await Control.get(1) is held[1]
+        assert _on_instance(held[0]) == _on_instance(held[1])
+
+    async with engines.session():
+        (holder,) = await (
+            Holder.select()
+            .include(lambda holder: holder.subject)
+            .include(lambda holder: holder.control)
+            .all()
+        )
+        assert holder.subject.link == "y"
         assert _on_instance(holder.subject) == _on_instance(holder.control)
