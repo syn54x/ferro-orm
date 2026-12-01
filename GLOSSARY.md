@@ -64,6 +64,9 @@ _Avoid_: Belongs-to, parent link, FK field, forward-FK, forward foreign key, for
 A query over the rows of another model whose foreign-key column points at this instance, declared `players: Relation[list["Player"]] = Reverse("team_id")`. It is always a query, at every cardinality; a one-to-one's reverse side reads with `.first()`.
 _Avoid_: BackRef, back-reference, has-many, related_name
 
+**Inherited relation**:
+A relation a model would get from a base class, a model or a mixin, without declaring it. There is none: a relation belongs to the class whose body declares it, and a subclass declares each one again (a many-to-many with a join table of its own). A class that inherits one undeclared is refused at class definition with the line to add. Columns are inherited.
+
 **Relation traversal**:
 Attribute access on a declared forward relation inside a query lambda (`lambda t: t.account.ledger_id`), reaching a related model's columns from the root. Traversal narrows the result to rows where the relation exists; keeping rows without the relation requires an explicit left join.
 _Avoid_: Join inference, nested filter, path lookup, string path

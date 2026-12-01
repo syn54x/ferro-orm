@@ -629,7 +629,8 @@ What this means in practice:
   The refusals raised this way are the ones whose check reads the declared
   models, so the fix can be computed from them: the relation, key-column and
   join-table checks in `ferro.relations` (`keyless_target_refusal`, which
-  the schema compile raises too, and `none_assignment_refusal` among them)
+  the schema compile raises too, `none_assignment_refusal` and
+  `inherited_relation_refusal` among them)
   and `_refuse_foreign_key_options` in `src/ferro/metaclass.py`. One of
   these that can name no fix, such as a bare `Forward` over a missing
   column, carries no edits and says what to do in words.

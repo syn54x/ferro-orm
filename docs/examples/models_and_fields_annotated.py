@@ -91,7 +91,7 @@ from typing import Annotated  # noqa: E402
 
 from pydantic import ValidationError  # noqa: E402
 
-from ferro import UniqueViolationError, fetch_one  # noqa: E402
+from ferro import Forward, Relation, UniqueViolationError, fetch_one  # noqa: E402
 
 
 # --8<-- [start:category]
@@ -130,6 +130,41 @@ class Review(Timestamped):
 
 
 # --8<-- [end:base-class]
+
+
+# --8<-- [start:base-class-relation]
+class Shelf(Model):
+    id: Annotated[int | None, Field(primary_key=True)] = None
+    label: str
+
+
+class Stocked(Model):
+    shelf_id: Annotated[int, Field(foreign_key=Shelf)]
+
+    shelf: Relation[Shelf] = Forward("shelf_id")
+
+
+class Crate(Stocked):
+    id: Annotated[int | None, Field(primary_key=True)] = None
+
+    shelf: Relation[Shelf] = Forward("shelf_id")
+
+
+# --8<-- [end:base-class-relation]
+
+
+def crate_without_its_relation() -> None:
+    # --8<-- [start:base-class-relation-refused]
+    try:
+
+        class Crate(Stocked):
+            id: Annotated[int | None, Field(primary_key=True)] = None
+
+    except TypeError as exc:
+        print(f"TypeError: {exc}")
+    # --8<-- [end:base-class-relation-refused]
+    else:
+        raise AssertionError("expected TypeError")
 
 
 async def tour(lamp: Product) -> None:
@@ -214,6 +249,13 @@ async def tour(lamp: Product) -> None:
     assert await Timestamped.select().count() == 0  # a table of its own
     # --8<-- [end:base-class-rows]
 
+    # --8<-- [start:base-class-relation-rows]
+    shelf = await Shelf.create(label="A3")
+    crate = await Crate.create(shelf_id=shelf.id)
+    assert crate.shelf.id == shelf.id
+    # --8<-- [end:base-class-relation-rows]
+    crate_without_its_relation()
+
 
 DDL = """
 # --8<-- [start:product-ddl]
@@ -268,6 +310,19 @@ CREATE TABLE IF NOT EXISTS "review" (
   "rating" integer NOT NULL
 );
 # --8<-- [end:base-class-ddl]
+CREATE TABLE IF NOT EXISTS "shelf" (
+  "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "label" varchar NOT NULL
+);
+CREATE TABLE IF NOT EXISTS "stocked" (
+  "shelf_id" integer NOT NULL,
+  CONSTRAINT "fk_stocked_shelf_id_shelf" FOREIGN KEY ("shelf_id") REFERENCES "shelf" ("id") ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS "crate" (
+  "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
+  "shelf_id" integer NOT NULL,
+  CONSTRAINT "fk_crate_shelf_id_shelf" FOREIGN KEY ("shelf_id") REFERENCES "shelf" ("id") ON DELETE CASCADE
+);
 """
 
 

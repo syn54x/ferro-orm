@@ -586,6 +586,39 @@ The subclass works: its rows go to `review`, and the inherited default fills `cr
 
 The `timestamped` table is the cost. Every migration strategy treats `Timestamped` as a model, so auto-migrate, a migration and the Alembic bridge all create its table, though no code stores a row there. To share fields without that table, declare the fields on each model and share behaviour through a plain class that does not subclass `Model`; [Timestamps](../howto/timestamps.md) and [Soft deletes](../howto/soft-deletes.md) show the pattern.
 
+### Relations are not inherited
+
+A subclass inherits its base's columns and none of its relations. A relation belongs to the class whose body declares it, so `Crate` declares `shelf` again over the `shelf_id` column it inherits from `Stocked`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields.py:base-class-relation"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields_annotated.py:base-class-relation"
+    ```
+
+The `crate` table has a `shelf_id` column and a foreign key to `shelf` of its own, and `Crate.shelf` reads that column:
+
+```python
+--8<-- "docs/examples/models_and_fields.py:base-class-relation-rows"
+```
+
+The crate's shelf is the shelf it was created on. If you leave the `shelf` line out of `Crate`, Ferro refuses the class when Python defines it, and the message gives the line to add:
+
+<!-- prints: models_and_fields.py:base-class-relation-refused -->
+```text
+TypeError: Crate.shelf: Stocked.shelf is not inherited, since a relation belongs to the class that declares it. Fix it by hand: (1) on Crate, add `shelf: Relation[Shelf] = Forward("shelf_id")`
+```
+
+A many-to-many is declared again the same way, with a `through=` of its own, so each model keeps its links in its own join table. A relation declared on a plain class that models share follows the same rule: each model built from that class declares the relation again.
+
+A reverse relation cannot be declared again. A `Reverse(...)` on a base reads the rows whose column points at the base's table. No column points at the subclass's table, so Ferro refuses a subclass of a model that holds a reverse relation. Declare that model from `Model` alone and share behaviour through a plain class. [Relationships](relationships.md) covers each kind of relation.
+
 ## Field options
 
 `Field()` takes these database options, beside every Pydantic option (`min_length`, `max_length`, `pattern`, `gt`, `ge`, `lt`, `le`, `decimal_places`, `description` and the rest):
