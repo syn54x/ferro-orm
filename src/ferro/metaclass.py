@@ -3,6 +3,7 @@
 import __future__
 import re
 import sys
+from types import UnionType
 from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
@@ -13,7 +14,9 @@ from typing import (
     Callable,
     ClassVar,
     ForwardRef,
+    Union,
     dataclass_transform,
+    get_args,
     get_origin,
     get_type_hints,
 )
@@ -24,6 +27,7 @@ from pydantic.fields import PrivateAttr
 from pydantic_core import PydanticCustomError, PydanticUndefined
 
 from ._core import prune_stale_relations
+from ._key import _Keyed
 from ._annotation_utils import (
     annotation_allows_none,
     is_closed_domain_annotation,
@@ -93,6 +97,42 @@ def _type_name(annotation: Any) -> str:
     if isinstance(annotation, str):
         return annotation
     return getattr(annotation, "__name__", None) or repr(annotation)
+
+
+def _refuse_pk_field(name: str, bases: tuple, annotations: dict) -> None:
+    """Refuse a field named `pk`, the primary-key accessor's name on every model."""
+    if "pk" in annotations or any(
+        "pk" in getattr(base, "__pydantic_fields__", ()) for base in bases
+    ):
+        raise TypeError(
+            f"{name}.pk: pk is the primary-key accessor and cannot be a field. "
+            "Rename the field."
+        )
+
+
+def _refuse_stated_key_mismatch(cls: type, namespace: dict) -> None:
+    """Refuse `class Article(Model[int])` over a key declared another type."""
+    key = cls.__ferro_pk__
+    stated = [
+        base.key
+        for base in namespace.get("__orig_bases__", ())
+        if isinstance(base, _Keyed)
+    ]
+    if not stated or key is None:
+        return
+    annotation = cls.model_fields[key].annotation
+    declared = annotation
+    if get_origin(annotation) in (Union, UnionType):
+        # The key's type with `None` removed: `str` for `str | None`.
+        declared = Union[
+            tuple(arg for arg in get_args(annotation) if arg is not type(None))
+        ]
+    if declared != stated[0]:
+        raise TypeError(
+            f"{cls.__name__} states Model[{_type_name(stated[0])}], but its primary "
+            f"key {key} is declared {_type_name(declared)}. "
+            f"Write Model[{_type_name(declared)}]."
+        )
 
 
 def _retired_not_optional(model: str, field_name: str, annotation: Any) -> TypeError:
@@ -486,6 +526,8 @@ class ModelMetaclass(type(BaseModel)):
         )
         if refusal is not None:
             raise refusal
+        if name != "Model":
+            _refuse_pk_field(name, bases, annotations)
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
@@ -528,6 +570,7 @@ class ModelMetaclass(type(BaseModel)):
             mcs._inject_relation_descriptors(cls, local_relations)
             mcs._generate_and_register_schema(cls, cls.__ferro_identity__)
             check_declared_foreign_keys(cls)
+            _refuse_stated_key_mismatch(cls, namespace)
 
             # Spec-derived runtime attributes (read specs at use time everywhere
             # else; these two bake *names only*, which are stable across epochs).

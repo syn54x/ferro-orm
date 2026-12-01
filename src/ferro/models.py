@@ -46,6 +46,7 @@ from ._core import (
     evict_instance as _core_evict_instance,
 )
 from . import _unloaded
+from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
 from .metaclass import (
@@ -333,7 +334,7 @@ def _hydrated_returning(cls: type["Model"], returned: dict[str, Any]) -> dict[st
     return converted
 
 
-class Model(BaseModel, metaclass=ModelMetaclass):
+class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     """The base class of every Ferro model: a Pydantic model backed by a table.
 
     A subclass declares its columns as annotated fields, and its table is
@@ -392,6 +393,40 @@ class Model(BaseModel, metaclass=ModelMetaclass):
     #: Field → ``(kind, convert)``: the conversion hydration applies to each
     #: non-null decoded value (an enum class, or a secret type's wrapper).
     _hydration_converters: ClassVar[dict[str, tuple[str, Callable[[Any], Any]]]] = {}
+
+    pk: ClassVar[_Pk] = _Pk()
+    """The value of a saved instance's primary key, typed as the key's own type and never `None`.
+
+    Pass it where another model wants the key, with no `assert` first. A
+    type checker reads the type from a field named `id`, or from the key
+    type stated on the class, `class Article(Model[str])`; a key under
+    another name with nothing stated reads as `Any`. See
+    [Natural keys](../guide/models-and-fields.md#natural-keys).
+
+    Raises:
+        RuntimeError: The key is still `None`, so call `await instance.save()`
+            first; or the model declares no primary key.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        mary = await Author.create(name="Mary Somerville", email="mary@example.com")
+        post = Post(title="On the Connexion of the Physical Sciences", author_id=mary.pk)
+        await post.save()
+        assert post.author_id == mary.id
+        ```
+    """
+
+    if TYPE_CHECKING:
+
+        def __ferro_key__(self) -> K:
+            # The stated key type, for the checker: it keeps the `id`
+            # overloads of `pk` off a model that states one.
+            ...
+
+    else:
+
+        def __class_getitem__(cls, key: Any) -> _Keyed:
+            return _Keyed(cls, key)
 
     @classmethod
     def _reregister_ferro(cls) -> None:
