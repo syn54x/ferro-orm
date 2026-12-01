@@ -1,6 +1,39 @@
 # CHANGELOG
 
 
+## v0.30.0 (2026-12-01)
+
+### Bug Fixes
+
+- A subclass of a model with relations inherits only half of them (#924)
+  ([#1024](https://github.com/syn54x/ferro-orm/pull/1024),
+  [`1f3be6d`](https://github.com/syn54x/ferro-orm/commit/1f3be6d8b8738eef80d9dcb62760f103a4442f70))
+
+- Error messages cite ADR and issue numbers a reader cannot follow (#989)
+  ([#1013](https://github.com/syn54x/ferro-orm/pull/1013),
+  [`a9c61f8`](https://github.com/syn54x/ferro-orm/commit/a9c61f86be51dddc298cc88fc2e61240db9f249b))
+
+- The timestamps how-to's mixin does not stamp updated_at on a partial save (#1019)
+  ([#1022](https://github.com/syn54x/ferro-orm/pull/1022),
+  [`7d7fef5`](https://github.com/syn54x/ferro-orm/commit/7d7fef57da49936a03d34c53b448a78b1c2d2f77))
+
+### Build System
+
+- Require pydantic 2.12 and pydantic-settings 2.15, and test the floors in CI
+  ([#1023](https://github.com/syn54x/ferro-orm/pull/1023),
+  [`73fbdf7`](https://github.com/syn54x/ferro-orm/commit/73fbdf7bd704a42cea182f6fa11771d62a602342))
+
+### Documentation
+
+- A no-transaction step says, where its author reads, that it re-runs from the top on a lock timeout
+  (#616) ([#1016](https://github.com/syn54x/ferro-orm/pull/1016),
+  [`6bab11a`](https://github.com/syn54x/ferro-orm/commit/6bab11aa2b66e22b0f4193e354cf8daaa136bb67))
+
+- Teach a mixin as the preferred way to share columns between models (#1028)
+  ([#1029](https://github.com/syn54x/ferro-orm/pull/1029),
+  [`ac7cf5a`](https://github.com/syn54x/ferro-orm/commit/ac7cf5ab6ac944f98cb89a917a18faf0260f76cd))
+
+
 ## v0.29.0 (2026-11-20)
 
 ### Bug Fixes
