@@ -1,6 +1,7 @@
 """The metaclass that turns a model class declaration into a registered table."""
 
 import __future__
+import re
 import sys
 from collections.abc import Iterable
 from dataclasses import replace
@@ -13,6 +14,7 @@ from typing import (
     ClassVar,
     ForwardRef,
     dataclass_transform,
+    get_origin,
     get_type_hints,
 )
 
@@ -46,12 +48,18 @@ from .registry import REGISTRY
 from .relations import (
     _a,
     check_declared_foreign_keys,
+    inherited_relation_refusal,
     is_table_name,
     none_assignment_refusal,
+    own_annotations,
     read_relations,
 )
 from .relations.fixes import DeclarationRefusal, Edit
-from .relations.descriptors import ForwardDescriptor
+from .relations.descriptors import (
+    ForwardDescriptor,
+    UnresolvedRelation,
+    own_relation,
+)
 
 if TYPE_CHECKING:
     from pydantic._internal._model_construction import NoInitField
@@ -369,22 +377,66 @@ def prune_cached_relations(instance: BaseModel) -> None:
         prune_stale_relations(instance)
 
 
+def _is_class_var(annotation: Any) -> bool:
+    """Whether an annotation, evaluated or as text, is `ClassVar`."""
+    if isinstance(annotation, str):
+        return re.match(r"\s*(?:\w+\.)*ClassVar\b", annotation) is not None
+    return annotation is ClassVar or get_origin(annotation) is ClassVar
+
+
+def _lift_inherited_relation_marks(cls: type) -> None:
+    """Drop the ClassVar mark a class inherits from a relation it does not inherit.
+
+    A relation is hidden from Pydantic as a ClassVar, and Pydantic hands that
+    mark to every subclass, though the relation itself stops at the class
+    that declares it. A name belongs to the nearest class in the resolution
+    order that declares it: where that declaration is a column, a property or
+    any other attribute, with the relation's mark further up, the name is
+    assigned as what it is, not refused as a ClassVar. A mark the nearest
+    declaration writes itself (a relation, a `ClassVar` annotation) stays.
+    """
+    marked = {
+        name
+        for name in cls.__class_vars__
+        if own_relation(cls, name) is None
+        and any(own_relation(klass, name) is not None for klass in cls.__mro__[1:])
+    }
+    if not marked:
+        return
+    lifted = set()
+    for name in marked:
+        nearer = False
+        for klass in cls.__mro__:
+            annotations = own_annotations(klass)
+            if name in annotations and _is_class_var(annotations[name]):
+                # The nearest mark: a relation's is lifted for a nearer owner.
+                if nearer and own_relation(klass, name) is not None:
+                    lifted.add(name)
+                break
+            nearer = nearer or name in annotations or name in vars(klass)
+    cls.__class_vars__ = cls.__class_vars__ - lifted
+
+
 def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
     """Assign a forward relation through its key column; drop a stale one when the key changes.
 
-    `relations` names the forward relations `cls` declares, and
-    `cls.__ferro_relation_key_columns__` holds their foreign-key columns,
-    published with their specs. Assigning one of those columns keeps a loaded
-    relation only while the key still points at it, the refresh rule of
-    ADR-0008.
+    `relations` names the forward relations `cls` declares. A subclass
+    inherits this hook and none of those relations, so the hook acts only
+    where the instance's own class declares the relation, and reads that
+    class's `__ferro_relation_key_columns__`, the foreign-key columns of its
+    forward relations, published with their specs. Assigning one of those
+    columns keeps a loaded relation only while the key still points at it,
+    the refresh rule of ADR-0008.
     """
 
     def __setattr__(self: BaseModel, name: str, value: Any) -> None:
-        if name in relations:
+        if name in relations and isinstance(
+            own_relation(type(self), name), ForwardRelation
+        ):
             _assign_relation(self, name, value)
             return
         inherited(self, name, value)
-        if name in cls.__ferro_relation_key_columns__:
+        if name in type(self).__ferro_relation_key_columns__:
             prune_cached_relations(self)
 
     return __setattr__
@@ -426,13 +478,19 @@ class ModelMetaclass(type(BaseModel)):
             and caller.f_locals is not caller.f_globals
             else None
         )
-        local_relations = read_relations(
-            name, namespace, annotations, frame_ns, _defined_names(caller)
+        scope = _defined_names(caller)
+        local_relations = read_relations(name, namespace, annotations, frame_ns, scope)
+        # Before the class exists, so a refused one reaches no registry.
+        refusal = inherited_relation_refusal(
+            name, bases, namespace, local_relations, frame_ns, scope
         )
+        if refusal is not None:
+            raise refusal
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
+        _lift_inherited_relation_marks(cls)
 
         # Verify weakref support for identity mapping (FF-D D1)
         _assert_weakref_support(cls)
@@ -866,7 +924,7 @@ class ModelMetaclass(type(BaseModel)):
                     ),
                 )
             else:
-                setattr(cls, field_name, None)
+                setattr(cls, field_name, UnresolvedRelation(field_name))
 
     @staticmethod
     def _generate_and_register_schema(cls, name: str) -> None:

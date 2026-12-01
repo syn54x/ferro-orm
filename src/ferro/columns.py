@@ -771,30 +771,31 @@ def build_reverse_specs(model_cls: type[Any]) -> dict[str, ReverseSpec]:
     from .relations.descriptors import RelationshipDescriptor
 
     specs: dict[str, ReverseSpec] = {}
-    for klass in model_cls.__mro__:
-        for name, attr in vars(klass).items():
-            if not isinstance(attr, RelationshipDescriptor) or name in specs:
-                continue
-            target = REGISTRY.resolve_reference(attr.target_model_name, default=None)
-            if target is None:
-                continue
-            if attr.is_m2m:
-                specs[name] = ReverseSpec(
-                    field_name=name,
-                    target=target,
-                    child_fk_column=None,
-                    is_m2m=True,
-                    join_table=attr.join_table,
-                    source_col=attr.source_col,
-                    target_col=attr.target_col,
-                )
-                continue
+    # The class's own descriptors only: a relation is never inherited, so a
+    # base's descriptor says nothing about a subclass's rows.
+    for name, attr in vars(model_cls).items():
+        if not isinstance(attr, RelationshipDescriptor):
+            continue
+        target = REGISTRY.resolve_reference(attr.target_model_name, default=None)
+        if target is None:
+            continue
+        if attr.is_m2m:
             specs[name] = ReverseSpec(
                 field_name=name,
                 target=target,
-                child_fk_column=attr.fk_column,
-                is_one_to_one=attr.is_one_to_one,
+                child_fk_column=None,
+                is_m2m=True,
+                join_table=attr.join_table,
+                source_col=attr.source_col,
+                target_col=attr.target_col,
             )
+            continue
+        specs[name] = ReverseSpec(
+            field_name=name,
+            target=target,
+            child_fk_column=attr.fk_column,
+            is_one_to_one=attr.is_one_to_one,
+        )
     return specs
 
 

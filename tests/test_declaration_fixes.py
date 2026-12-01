@@ -137,9 +137,9 @@ def _case(
     **models,
 ):
     """One refused modelset; ``models`` are the lines of each model, ``after``
-    the module lines run once they are defined, ``bases`` a model's base
-    model where it is not `Model`, and ``orders`` the definition orders the
-    case runs in."""
+    the module lines run once they are defined, ``bases`` a class's bases
+    where they are not `Model` (``object`` for a mixin), and ``orders`` the
+    definition orders the case runs in."""
     return {
         "kind": kind,
         "owner": owner,
@@ -719,6 +719,61 @@ def _cases(storage: str) -> dict[str, dict]:
         Card=[f"team_id: {key} = {fk('Team')}"],
         Player=['team: Relation = Forward("team_id")'],
     )
+    # A relation is never inherited: Veteran, defined after the five, adds
+    # each one Player declares, a many-to-many with a join table of its own.
+    team = [
+        f"team_id: {key} = {fk('Team')}",
+        'team: Relation["Team"] = Forward("team_id")',
+    ]
+    tags = ['tags: Relation[list["Tag"]] = ManyToMany(through="player_tags")']
+    cases["an inherited forward relation"] = _case(
+        "forward",
+        "team",
+        local=False,
+        owner="Veteran",
+        bases={"Veteran": "Player"},
+        Player=team,
+        Veteran=[],
+    )
+    cases["an inherited many-to-many"] = _case(
+        "many-to-many",
+        "tags",
+        local=False,
+        owner="Veteran",
+        bases={"Veteran": "Player"},
+        Player=tags,
+        Veteran=[],
+    )
+    cases["inherited relations"] = _case(
+        "forward",
+        "team",
+        local=False,
+        owner="Veteran",
+        bases={"Veteran": "Player"},
+        Player=team + tags,
+        Veteran=[],
+    )
+    # A base that is not a model: its relation would become a column.
+    cases["a relation inherited from a mixin"] = _case(
+        "forward",
+        "team",
+        local=False,
+        owner="Member",
+        bases={"OnTeam": "object", "Member": "OnTeam, Model"},
+        OnTeam=team,
+        Member=[pk],
+    )
+    # No column points at ProTeam, so no line can be added.
+    cases["an inherited reverse relation"] = _case(
+        "reverse",
+        "players",
+        local=None,
+        owner="ProTeam",
+        bases={"ProTeam": "Team"},
+        Team=['players: Relation[list["Player"]] = Reverse("team_id")'],
+        Player=[f"team_id: {key} = {fk('Team')}"],
+        ProTeam=[],
+    )
     return cases
 
 
@@ -837,7 +892,10 @@ async def _works(mod, case: dict) -> None:
     ]
     assert len(REGISTRY.join_tables()) == len(many_to_manys), REGISTRY.join_tables()
     field = case["field"]
-    joins = [model for model in models if model.__name__ not in _MODELS]
+    # A class the case itself writes beside the five is no join model.
+    joins = [
+        model for model in models if model.__name__ not in (*_MODELS, *case["bases"])
+    ]
     if joins:
         (join,) = joins
         await _links_rows(join, mod.Player)

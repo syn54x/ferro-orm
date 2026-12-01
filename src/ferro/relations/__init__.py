@@ -11,6 +11,7 @@ from dataclasses import replace
 from types import UnionType
 from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
 
+from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
@@ -1719,6 +1720,14 @@ def _declared_many_to_many(
     return relation
 
 
+def _declared_table(name: str, namespace: Mapping[str, Any]) -> str:
+    """The table a class body names for the model ``name``, or its default."""
+    table = namespace.get("__ferro_table__")
+    if not isinstance(table, str) or not is_table_name(table):
+        table = name.lower()
+    return table
+
+
 def read_relations(
     name: str,
     namespace: dict,
@@ -1744,9 +1753,7 @@ def read_relations(
     Returns:
         Each relation's record by field name, in declaration order.
     """
-    table = namespace.get("__ferro_table__")
-    if not isinstance(table, str) or not is_table_name(table):
-        table = name.lower()
+    table = _declared_table(name, namespace)
     bound = None if scope is None else scope | frozenset(namespace)
     relations = {}
     for field_name, hint in annotations.items():
@@ -1772,6 +1779,204 @@ def read_relations(
                 evaluated, kind, options[kind], in_metadata=in_metadata, bound=bound
             )
     return relations
+
+
+def own_annotations(klass: type) -> dict[str, Any]:
+    """The annotations ``klass``'s own body writes, a name not defined yet
+    left as a ``ForwardRef``."""
+    try:
+        from annotationlib import Format, get_annotations  # Python 3.14
+    except ImportError:
+        return dict(vars(klass).get("__annotations__") or {})
+    return get_annotations(klass, format=Format.FORWARDREF)
+
+
+_Relation = ForwardRelation | ReverseRelation | ManyToManyRelation
+
+
+def _resolution_order(bases: tuple[type, ...]) -> list[type]:
+    """The method resolution order a class with ``bases`` gets, without it.
+
+    Python's own C3 merge of the bases' orders. Bases Python cannot order
+    are given as far as they merge, and creating the class raises.
+    """
+    sequences = [list(base.__mro__) for base in bases] + [list(bases)]
+    order: list[type] = []
+    while sequences := [sequence for sequence in sequences if sequence]:
+        head = next(
+            (
+                sequence[0]
+                for sequence in sequences
+                if not any(sequence[0] in other[1:] for other in sequences)
+            ),
+            None,
+        )
+        if head is None:
+            break
+        order.append(head)
+        for sequence in sequences:
+            if sequence[0] is head:
+                del sequence[0]
+    return order
+
+
+def _inherited_relations(
+    name: str,
+    bases: tuple[type, ...],
+    namespace: dict,
+    frame_ns: dict | None,
+    scope: frozenset[str] | None,
+) -> dict[str, tuple[type, _Relation, bool]]:
+    """Every relation a class with ``bases`` would inherit, by field name.
+
+    A name belongs to the nearest class in the method resolution order whose
+    body declares it at all, the class being defined first. It is an
+    inherited relation only when that nearest declaration is a relation and
+    sits on a base: a nearer body that declares the name as a relation, a
+    column, a plain attribute or a method owns it, and nothing further up
+    reaches the class.
+
+    A model base gives the relations of its own class body, since a model
+    never inherits one. A base that is not a model (a plain class, a Pydantic
+    ``BaseModel``) gives the relations its body declares, read as
+    `read_relations` reads a model's.
+
+    Returns:
+        ``(base, record, from_model)`` per field, nearest base first.
+    """
+    table = _declared_table(name, namespace)
+    owned = set(namespace) | set(namespace.get("__annotations__") or {})
+    found: dict[str, tuple[type, _Relation, bool]] = {}
+    for klass in _resolution_order(bases):
+        if klass in (object, BaseModel):
+            continue
+        annotations = own_annotations(klass)
+        relations = vars(klass).get("__ferro_relations__")
+        from_model = relations is not None
+        if relations is None:
+            # Pydantic moves an assigned `Forward(...)` out of the class
+            # and into its fields.
+            body = {
+                **vars(klass),
+                **vars(klass).get("__pydantic_fields__", {}),
+                "__ferro_table__": table,
+            }
+            relations = read_relations(name, body, annotations, frame_ns, scope)
+        for field, relation in relations.items():
+            if field not in owned:
+                found[field] = (klass, relation, from_model)
+        owned |= vars(klass).keys() | annotations.keys() | relations.keys()
+    return found
+
+
+def inherited_relation_refusal(
+    name: str,
+    bases: tuple[type, ...],
+    namespace: dict,
+    declared: Mapping[str, Any],
+    frame_ns: dict | None,
+    scope: frozenset[str] | None,
+) -> DeclarationRefusal | None:
+    """The refusal of a class that inherits a relation it does not declare.
+
+    A relation belongs to the class whose body declares it: a subclass gets
+    its base's columns and declares each relation again. A name the body
+    declares as anything, a relation or a column, is not inherited. The fix adds each
+    missing relation to the class, a many-to-many with a join table of its
+    own. A reverse relation of a model base cannot be declared again as it is
+    written, since no column points at the subclass, and a relation that names no model
+    gives no line to write; either is refused in words, ahead of any line.
+
+    Args:
+        name: The name of the class being defined.
+        bases: Its bases.
+        namespace: Its class body.
+        declared: The relations its body declares, by field name.
+        frame_ns: The scope running the class statement, if a function.
+        scope: The names defined where the class statement runs, or ``None``
+            when the module postpones its annotations.
+
+    Returns:
+        The refusal, or ``None`` when the class declares every relation it
+        would inherit.
+    """
+    missing = [
+        (base, field, relation, from_model)
+        for field, (base, relation, from_model) in _inherited_relations(
+            name, bases, namespace, frame_ns, scope
+        ).items()
+    ]
+    if not missing:
+        return None
+    table = _declared_table(name, namespace)
+    bound = None if scope is None else scope | frozenset(namespace)
+    taken = _tables_taken(None, "") | {table}
+    taken |= {
+        relation.through
+        for relation in declared.values()
+        if isinstance(relation, ManyToManyRelation)
+    }
+    edits: list[Edit] = []
+    unreadable: list[tuple[str, str]] = []
+    unnamed: list[tuple[str, str]] = []
+    for base, field, relation, from_model in missing:
+        origin = f"{base.__name__}.{field}"
+        if relation.to is None:
+            unnamed.append(
+                (
+                    field,
+                    f"{origin} is not inherited, and it names no model, so no line "
+                    f"can be written for {name}. Annotate {origin} as Relation[...] "
+                    f"of the model it reads, then declare {field} on {name} the "
+                    "same way",
+                )
+            )
+            continue
+        target = _foreign_key_name(relation.to)
+        if isinstance(relation, ForwardRelation):
+            line = forward_line(
+                field, target, relation.fk_column, bound, nullable=relation.nullable
+            )
+        elif isinstance(relation, ManyToManyRelation):
+            through = relation.through
+            if from_model or through in taken:
+                through = _free_table_name(default_join_table(table, field), taken)
+            taken.add(through)
+            own = ManyToManyRelation(through, relation.reverse_index, _bound=bound)
+            line = _many_to_many_line(field, target, own)
+        elif not from_model:
+            line = reverse_line(field, target, relation.attribute, bound)
+        else:
+            column = relation.attribute
+            other = _resolve_target(relation.to, final=False)
+            links = other is not None and isinstance(
+                _declared_relations(other).get(column), ManyToManyRelation
+            )
+            unreadable.append(
+                (
+                    field,
+                    f"{origin} is not inherited, and {target}.{column} "
+                    f"{'links' if links else 'points at'} {base.__name__}, not "
+                    f"{name}, so {name} has no rows for it to read. Declare "
+                    f"{name}'s columns on a class that subclasses Model alone, "
+                    f"sharing behaviour through a plain class, or declare {field} "
+                    f"on {name} over a column that points at it",
+                )
+            )
+            continue
+        edits.append(Edit(name, field, "add", (line,)))
+    if unreadable or unnamed:
+        # No list of edits would load, so the refusal says what to do in words.
+        field, reason = (unreadable or unnamed)[0]
+        edits = []
+    else:
+        field = missing[0][1]
+        origins = _listed([f"{base.__name__}.{name_}" for base, name_, _, _ in missing])
+        reason = (
+            f"{origins} {'is' if len(missing) == 1 else 'are'} not inherited, "
+            "since a relation belongs to the class that declares it"
+        )
+    return DeclarationRefusal(name, field, reason, edits)
 
 
 def _key_target(model_cls: Any, column: str) -> tuple[str, bool] | None:

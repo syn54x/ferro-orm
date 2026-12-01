@@ -71,11 +71,26 @@ The run catches every change a release announced with a `DeprecationWarning`. It
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
 
-## After 0.29: dependency floors {#after-029}
+## After 0.29 {#after-029}
+
+### Dependency floors
 
 Ferro now requires Pydantic 2.12 or newer and pydantic-settings 2.15 or newer. `0.29` declared `>=2.0` for both, but its `Field()` already needed Pydantic 2.12 and its `FerroSettings` already needed pydantic-settings 2.15, so a project that runs `0.29` today has nothing to change.
 
 A project pinned below either floor gets a resolver error when it installs Ferro. Raise the pin to `pydantic>=2.12` and `pydantic-settings>=2.15`, and the install goes through.
+
+### Relations are not inherited
+
+A model no longer inherits a relation. Take a model `Stocked` that declares `shelf: Relation[Shelf] = Forward("shelf_id")`, and a subclass `Crate(Stocked)` that does not. In `0.29` the class was defined and failed on first use: `crate.shelf` raised `KeyError: 'shelf'`. An inherited reverse relation or many-to-many did not fail, and read or wrote the base's rows. A relation declared on a plain class that a model inherits from became a column that `connect()` could not type.
+
+Each of those classes is now refused when Python defines it, and the message gives the line to add to the class:
+
+<!-- prints: models_and_fields.py:base-class-relation-refused -->
+```text
+TypeError: Crate.shelf: Stocked.shelf is not inherited, since a relation belongs to the class that declares it. Fix it by hand: (1) on Crate, add `shelf: Relation[Shelf] = Forward("shelf_id")`
+```
+
+Add the line and the class loads. Its columns, foreign keys and indexes are what they were. A many-to-many you declare again gets a join table of its own, which your next migration creates. A subclass of a model that holds a reverse relation has no line to add, and the message says what to declare instead. [Relations are not inherited](guide/models-and-fields.md#relations-are-not-inherited) in the Models and fields guide shows a subclass that declares its relation again.
 
 ## Upgrading to 0.29: SQLite column lengths {#after-028}
 
