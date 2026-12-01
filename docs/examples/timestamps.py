@@ -28,9 +28,11 @@ class TimestampMixin:
     declares ``created_at`` and ``updated_at`` itself.
     """
 
-    async def save(self, **kwargs) -> None:
+    async def save(self, *, only=None, **kwargs) -> None:
         self.updated_at = utcnow()
-        await super().save(**kwargs)
+        if only and isinstance(only, (set, frozenset, list, tuple)):
+            only = [*only, "updated_at"]
+        await super().save(only=only, **kwargs)
 
 
 class Note(TimestampMixin, Model):
@@ -63,6 +65,18 @@ async def main() -> None:
         assert note.updated_at > edited_before
         # --8<-- [end:usage]
 
+        # --8<-- [start:partial]
+        [row] = await fetch_all('SELECT updated_at FROM "note"')
+        stamped_before = datetime.fromisoformat(row["updated_at"])
+
+        note.text = "Third draft"
+        await note.save(only={"text"})
+
+        [row] = await fetch_all('SELECT text, updated_at FROM "note"')
+        assert row["text"] == "Third draft"
+        assert datetime.fromisoformat(row["updated_at"]) > stamped_before
+        # --8<-- [end:partial]
+
         # --8<-- [start:batch]
         archived = await Note.create(text="Old idea")
         await Note.create(text="Shopping list")
@@ -87,7 +101,7 @@ async def main() -> None:
         assert len(shapes) == 1, shapes
         rows = await Note.select().order_by(lambda note: note.updated_at).all()
         assert [row.text for row in rows] == [
-            "Second draft",
+            "Third draft",
             "Shopping list",
             "Old idea (archived)",
         ]

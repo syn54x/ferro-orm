@@ -38,6 +38,16 @@ Change a field and save, and the mixin moves `updated_at` forward:
 
 `created_at` keeps the time the note was created, and `updated_at` is now later than before the save.
 
+## Partial saves
+
+A save with `only=` writes only the columns it names, so the mixin adds `updated_at` to them, and `save(only={"text"})` writes both columns:
+
+```python
+--8<-- "docs/examples/timestamps.py:partial"
+```
+
+The row read back holds the new text and a later `updated_at`. A partial save that names only the primary key, `save(only={"id"})`, writes the stamp alone; without the mixin, `Model.save` refuses that call because the key leaves nothing to write. If you pass `exclude={"updated_at"}`, the row keeps its old stamp, because you named the column not to write; the instance still holds the mixin's new value until you refresh it. [Partial updates with `only=` and `exclude=`](../guide/mutations.md#partial-updates-with-only-and-exclude) gives the rules for both keywords.
+
 ## Batch updates
 
 !!! warning "Batch updates skip the mixin"
