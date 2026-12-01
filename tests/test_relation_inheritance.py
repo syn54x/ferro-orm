@@ -704,10 +704,12 @@ def _load(tmp_path, source: str):
     return module
 
 
-# A plain attribute or a method on a base that is not a model is left out:
-# Pydantic reads a value under an inherited annotation as that field's
-# default, so those cells are a field annotated `Relation[...]`, not a name
-# of the class's own.
+# A plain attribute or a method over a relation that a base which is not a
+# model declares is left out. Pydantic keeps the mixin's `Relation[...]`
+# annotation as a field whose default is the attribute or the method, so the
+# model is defined and `connect()` raises `ValueError: unresolvable type on
+# column 'team'`, as a model body's own `team: Relation[Team] = None` does.
+# That failure is not about inheritance and is as it was before this rule.
 _CELLS = [
     (base, kind, levels_up)
     for base in _ROOTS
@@ -790,9 +792,13 @@ async def test_a_column_over_a_reverse_relation_leaves_no_reverse_of_the_bases(d
         id: int | None = Field(default=None, primary_key=True)
         team_id: int = Field(foreign_key=Team)
 
+    # Defined before relations resolve, while Team.players is unresolved.
     class ProTeam(Team):
         players: str = "x"
 
+    ferro.ensure_resolved_modelset()
+
+    # Defined after, once Team.players is the resolved relation.
     class Rookies(ProTeam):
         pass
 
@@ -826,3 +832,24 @@ async def test_a_model_made_by_create_model_is_refused_like_any_subclass(db_url)
     async with engines.session():
         await Team.create(name="Rustaceans")
         assert (await Vet.create(team_id=1)).team.id == 1
+
+
+@pytest.mark.asyncio
+async def test_a_relations_attribute_reads_on_its_own_class_as_it_always_has(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+        players: Relation[list["Player"]] = Reverse("team_id")  # noqa: F821
+
+    class Player(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team_id: int = Field(foreign_key=Team)
+
+        team: Relation[Team] = Forward("team_id")
+
+    assert Team.players is None
+    assert Team(id=1).players is None
+    assert Player.team.field_name == "team"
+    ferro.ensure_resolved_modelset()
+    assert Team.players.field_name == "players"
+    assert Team.__ferro_reverse_specs__["players"].child_fk_column == "team_id"
