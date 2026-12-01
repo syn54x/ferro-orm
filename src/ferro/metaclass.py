@@ -46,6 +46,7 @@ from .registry import REGISTRY
 from .relations import (
     _a,
     check_declared_foreign_keys,
+    inherited_relation_refusal,
     is_table_name,
     none_assignment_refusal,
     read_relations,
@@ -426,9 +427,14 @@ class ModelMetaclass(type(BaseModel)):
             and caller.f_locals is not caller.f_globals
             else None
         )
-        local_relations = read_relations(
-            name, namespace, annotations, frame_ns, _defined_names(caller)
+        scope = _defined_names(caller)
+        local_relations = read_relations(name, namespace, annotations, frame_ns, scope)
+        # Before the class exists, so a refused one reaches no registry.
+        refusal = inherited_relation_refusal(
+            name, bases, namespace, local_relations, frame_ns, scope
         )
+        if refusal is not None:
+            raise refusal
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
