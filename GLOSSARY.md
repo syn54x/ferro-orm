@@ -65,7 +65,7 @@ A query over the rows of another model whose foreign-key column points at this i
 _Avoid_: BackRef, back-reference, has-many, related_name
 
 **Inherited relation**:
-A relation a model would get from a base class, a model or a mixin, without declaring it. There is none: a relation belongs to the class whose body declares it, and a subclass declares each one again (a many-to-many with a join table of its own). A class that inherits one undeclared is refused at class definition with the line to add. Columns are inherited.
+A relation a model would get from a base class, a model or a mixin, without declaring it. There is none: a relation belongs to the class whose body declares it, and a subclass declares each one again (a many-to-many with a join table of its own). A class that inherits one undeclared is refused at class definition with the line to add. The name is free in the subclass: a body that declares it, as a relation or as a column, has inherited nothing. Columns are inherited.
 
 **Relation traversal**:
 Attribute access on a declared forward relation inside a query lambda (`lambda t: t.account.ledger_id`), reaching a related model's columns from the root. Traversal narrows the result to rows where the relation exists; keeping rows without the relation requires an explicit left join.

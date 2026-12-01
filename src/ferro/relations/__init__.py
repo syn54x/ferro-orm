@@ -1847,7 +1847,8 @@ def inherited_relation_refusal(
     """The refusal of a class that inherits a relation it does not declare.
 
     A relation belongs to the class whose body declares it: a subclass gets
-    its base's columns and declares each relation again. The fix adds each
+    its base's columns and declares each relation again. A name the body
+    declares as anything, a relation or a column, is not inherited. The fix adds each
     missing relation to the class, a many-to-many with a join table of its
     own. A reverse relation of a model base cannot be declared again, since
     no column points at the subclass, and a relation that names no model
@@ -1866,12 +1867,15 @@ def inherited_relation_refusal(
         The refusal, or ``None`` when the class declares every relation it
         would inherit.
     """
+    own = namespace.get("__annotations__") or {}
     missing = [
         (base, field, relation, from_model)
         for field, (base, relation, from_model) in _inherited_relations(
             name, bases, namespace, frame_ns, scope
         ).items()
-        if field not in declared
+        # The name is free in this class: a body that declares it, as a
+        # relation or as anything else, has inherited nothing.
+        if field not in namespace and field not in own
     ]
     if not missing:
         return None

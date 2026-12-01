@@ -535,3 +535,103 @@ async def test_an_inherited_relation_that_names_no_model_is_refused_in_words(db_
         "the model it reads, then declare team on Member the same way"
     )
     assert refused.value.alternatives == ()
+
+
+# -- the name is free in the subclass ---------------------------------------------------
+#
+# A relation never reaches the subclass, so a body that declares the name as
+# something else has inherited nothing, and nothing of the base's relation
+# acts on it.
+
+
+async def _column_named_team_is_its_own(db_url, Team, Veteran) -> None:
+    """``Veteran.team`` is a text column beside ``team_id``; neither moves the other."""
+    assert Veteran.__ferro_columns__["team"].python_type is str
+    assert Veteran.__ferro_relations__ == {}
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        await Team.create(name="Crabs")
+        veteran = await Veteran.create(team_id=1, team="red")
+        veteran_id = veteran.id
+
+        veteran.team = "blue"
+        assert (veteran.team, veteran.team_id) == ("blue", 1)
+        veteran.team_id = 2
+        assert (veteran.team, veteran.team_id) == ("blue", 2)
+        await veteran.save()
+
+    async with engines.session():
+        stored = await Veteran.get(veteran_id)
+        assert (stored.team, stored.team_id) == ("blue", 2)
+        assert await Veteran.where(lambda veteran: veteran.team == "blue").count() == 1
+        row = await ferro.fetch_one(
+            f'SELECT "team", "team_id" FROM "{Veteran.__ferro_table__}"'
+        )
+        assert row == {"team": "blue", "team_id": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+async def test_a_column_under_a_model_bases_relation_name_is_the_subclasss_own(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Veteran(Player):
+        team: str = "x"
+
+    assert _model_names() == {"Team", "Tag", "Player", "Veteran"}
+    await _column_named_team_is_its_own(db_url, Team, Veteran)
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Field name .* shadows an attribute:UserWarning")
+async def test_a_column_under_a_mixins_relation_name_is_the_models_own(db_url):
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    OnTeam = _plain_mixin(Team)
+
+    class Member(OnTeam, Model):
+        id: int | None = Field(default=None, primary_key=True)
+        team: str = "x"
+
+    await _column_named_team_is_its_own(db_url, Team, Member)
+
+
+@pytest.mark.asyncio
+async def test_a_plain_attribute_under_a_relations_name_is_the_subclasss_own(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Veteran(Player):
+        team = None
+
+    assert Veteran.__ferro_relations__ == {}
+    assert "team" not in Veteran.__ferro_columns__
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        veteran = await Veteran.create(team_id=1)
+
+        assert veteran.team is None
+        veteran.team_id = 2
+        assert veteran.team is None
+
+
+@pytest.mark.asyncio
+async def test_a_method_under_a_relations_name_is_the_subclasss_own(db_url):
+    Team, Tag, Player = _league("team")
+
+    class Veteran(Player):
+        def team(self) -> str:
+            return f"team {self.team_id}"
+
+    assert Veteran.__ferro_relations__ == {}
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.create(name="Rustaceans")
+        veteran = await Veteran.create(team_id=1)
+
+        assert veteran.team() == "team 1"
+        veteran.team_id = 2
+        assert veteran.team() == "team 2"

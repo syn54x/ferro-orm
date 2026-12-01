@@ -381,7 +381,9 @@ def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
     """
 
     def __setattr__(self: BaseModel, name: str, value: Any) -> None:
-        if name in relations:
+        # A subclass inherits this hook and none of `cls`'s relations: a name
+        # its own body gives another meaning is assigned as that.
+        if name in relations and name in type(self).__ferro_relation_specs__:
             _assign_relation(self, name, value)
             return
         inherited(self, name, value)
@@ -439,6 +441,12 @@ class ModelMetaclass(type(BaseModel)):
 
         # Phase 2: Class Creation
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
+        # A relation is hidden from Pydantic as a ClassVar, and a subclass
+        # inherits that mark with none of the relation: a field its body
+        # declares under the name is a field, assignable like any other.
+        shadowed = cls.__class_vars__ & cls.__pydantic_fields__.keys()
+        if shadowed:
+            cls.__class_vars__ = cls.__class_vars__ - shadowed
 
         # Verify weakref support for identity mapping (FF-D D1)
         _assert_weakref_support(cls)
