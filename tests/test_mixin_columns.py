@@ -48,7 +48,7 @@ async def test_a_mixin_gets_no_table(db_url):
     async with ferro.engines.session():
         tables = await _columns_by_table(db_url)
 
-    assert tables == {
-        "feedback": {"created_at", "id", "body"},
-        "ticket": {"created_at", "id", "title"},
-    }
+    # Other tests' models may share this worker's registry, so read only ours.
+    assert tables["feedback"] == {"created_at", "id", "body"}
+    assert tables["ticket"] == {"created_at", "id", "title"}
+    assert "stamped" not in tables
