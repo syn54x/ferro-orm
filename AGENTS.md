@@ -507,7 +507,7 @@ its primary key in `__dict__`, plus the `__ferro_unloaded` marker, which on
 the Python side `ferro._unloaded` alone reads (the Rust side reads it in
 `src/hydration.rs`). Reading another column, assigning one,
 `save()`, `model_dump()` and `model_dump_json()` raise `InstanceNotLoaded`,
-naming `include()` and `.load()`. `.load()`, and in a session an include or
+naming `include()` and `.load()`. A dump that reaches it through pydantic-core alone (nested in another model, a `TypeAdapter`, a response model) calls none of those, raises nothing and lists only its key, `{'id': 1}`: Ferro wraps no function around a model's serializer, so a complete instance serializes at Pydantic's own cost (ADR-0063, amended 2026-12-01). `.load()`, and in a session an include or
 any later fetch of its row, fill the same object in place. The equivalence
 above binds it for
 its slots and its key only: a column an unloaded instance does not hold is
@@ -520,6 +520,7 @@ Pinned by `tests/test_hydration.py` (slots, and
 `tests/test_json_field_hydration.py` and `tests/test_unloaded_instance.py`
 (`test_an_unloaded_instance_refuses_every_use_but_its_key_naming_the_fix`,
 `test_a_later_fetch_of_the_row_fills_the_unloaded_instance_in_place`,
+`test_a_nested_dump_of_an_unloaded_instance_lists_only_its_key`,
 `test_one_module_owns_the_unloaded_marker`).
 
 If you find yourself wanting to call `__init__` from Rust to "make this easier",

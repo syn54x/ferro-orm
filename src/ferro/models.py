@@ -20,8 +20,7 @@ if TYPE_CHECKING:
     from .rowsecurity import RowSecurity
     from .session import Session
 
-from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler
-from pydantic_core import CoreSchema
+from pydantic import BaseModel, ConfigDict
 
 from ._bind_payload import (
     apply_save_exclude,
@@ -531,22 +530,10 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                 prune_cached_relations(copied)
             return copied
 
-    @classmethod
-    def __get_pydantic_core_schema__(
-        cls, source: Any, handler: GetCoreSchemaHandler
-    ) -> CoreSchema:
-        # Every serializer refuses an unloaded instance: a nested model, a
-        # TypeAdapter and a response model reach pydantic-core without calling
-        # the instance's own `model_dump()`, and a model's own
-        # `model_serializer` would replace a decorated one.
-        schema = handler(source)
-        _unloaded.guard_serialization(handler.resolve_ref_schema(schema))
-        return schema
-
-    def __repr__(self) -> str:
+    def __repr_args__(self) -> Any:
         if _unloaded.is_unloaded(self):
-            return _unloaded.repr_unloaded(self)
-        return super().__repr__()
+            return _unloaded.repr_args(self)
+        return super().__repr_args__()
 
     async def save(
         self,
