@@ -91,6 +91,31 @@ async def test_a_partial_save_sends_both_columns(script, db_url, caplog):
 
 
 @SCRIPTS
+@pytest.mark.parametrize(
+    "only",
+    [["text", "updated_at"], {"updated_at"}],
+    ids=["text-and-stamp", "stamp-alone"],
+)
+async def test_a_named_stamp_is_written_once(script, only, db_url, caplog):
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        before = await _row()
+
+        note.text = "Second draft"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            await note.save(only=only)
+
+        after = await _row()
+    [statement] = _statements(caplog)
+    assert statement.count('"updated_at"') == 1
+    assert after["text"] == ("Second draft" if "text" in only else "First draft")
+    assert _stamp(after) > _stamp(before)
+
+
+@SCRIPTS
 async def test_an_excluded_stamp_keeps_the_row_value(script, db_url):
     Note = _load_note(script)
     await connect(db_url, auto_migrate=True)
@@ -123,8 +148,26 @@ async def _refusal(instance, only) -> Exception:
         lambda: "text",
         lambda: b"text",
         set,
+        lambda: [["text"]],
+        lambda: [{"text": 1}],
+        lambda: [5],
+        lambda: {5},
+        lambda: ["text", "nope"],
     ],
-    ids=["dict", "generator", "dict-keys", "int", "string", "bytes", "empty"],
+    ids=[
+        "dict",
+        "generator",
+        "dict-keys",
+        "int",
+        "string",
+        "bytes",
+        "empty",
+        "list-item",
+        "dict-item",
+        "int-item",
+        "int-item-in-set",
+        "unknown-column",
+    ],
 )
 async def test_the_mixin_keeps_the_save_refusals(script, make_only, db_url):
     Note = _load_note(script)
