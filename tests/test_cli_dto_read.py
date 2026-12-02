@@ -571,18 +571,32 @@ class Article(Model):
     outline: Tree = Field(default_factory=dict)
 """
 
+DEFAULTED_KEY = """
+from ferro import Field, Model, Read
+
+type Maybe[T = int] = T | None
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.id,))}
+
+    id: Maybe = Field(default=None, primary_key=True)
+"""
+
 
 @pytest.mark.parametrize(
     ("body", "said"),
     [
         (TWO_SERIALIZERS, ["Article.prices", "two different serializers", "`type "]),
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
-        (DEFAULTED, ["Article.labels", "Labels", "spell"]),
+        (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint it holds"]),
+        (DEFAULTED_KEY, ["Article.id", "Maybe", "spell", "take None out of"]),
     ],
     ids=[
         "two-different-serializers",
         "recursive-alias-with-a-constraint",
         "defaulted-parameter-with-a-constraint",
+        "defaulted-parameter-on-the-key",
     ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
@@ -595,5 +609,7 @@ def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
     assert code == 1, out
     for words in said:
         assert words in err
+    if "take None out of" in said:
+        assert "constraint" not in err
     assert "Traceback" not in err + out
     assert not (project / "articles_dtos.py").exists()

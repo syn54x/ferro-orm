@@ -1386,7 +1386,10 @@ def _type_only(
                 f"constraint; declare `type {alias.__name__}` without it, and "
                 "check the rule in a field validator on the model"
             )
-        return _type_only(_expand(alias, args, where), where, inside, recursed)
+        expanded = _expand(
+            alias, args, where, "to leave behind the constraint it holds"
+        )
+        return _type_only(expanded, where, inside, recursed)
     origin = typing.get_origin(annotation)
     if origin is Annotated:
         inner = _type_only(annotation.__origin__, where, seen, recursed)
@@ -1415,8 +1418,12 @@ def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...
     return None, ()
 
 
-def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> Any:
+def _expand(
+    alias: typing.TypeAliasType, args: tuple[Any, ...], where: str, why: str
+) -> Any:
     """The alias's value, each of its type parameters replaced by its own argument.
+
+    `why` says what the read DTO spells the value out for, in the refusal.
 
     Raises:
         DtoRefusal: The alias's parameters are not plain type variables
@@ -1435,7 +1442,7 @@ def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> A
             f"{where}: the type alias {alias.__name__}[{names}] is given "
             f"{len(args)} argument(s), and a read DTO spells its value out only "
             "when each parameter is a plain type variable given its own "
-            "argument, to leave behind the constraint it holds; spell the type "
+            f"argument, {why}; spell the type "
             f"out on the field, as {alias.__name__}'s value with each argument "
             "in place"
         )
@@ -1452,7 +1459,7 @@ def _without_none(annotation: Any, where: str) -> Any:
     """`annotation` without `None` among its union's members, looking through aliases."""
     alias, args = _alias(annotation)
     if alias is not None:
-        expanded = _expand(alias, args, where)
+        expanded = _expand(alias, args, where, "to take None out of the key's type")
         kept = _without_none(expanded, where)
         return annotation if kept == expanded else kept
     origin = typing.get_origin(annotation)
