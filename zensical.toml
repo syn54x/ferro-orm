@@ -24,6 +24,7 @@ nav = [
     { "Aggregations and grouped queries" = "guide/aggregations.md" },
     { "Mutations" = "guide/mutations.md" },
     { "Relationships" = "guide/relationships.md" },
+    { "DTOs" = "guide/dtos.md" },
     { "Transactions" = "guide/transactions.md" },
     { "Raw SQL" = "guide/raw-sql.md" },
     { "Inspecting SQL" = "guide/inspecting-sql.md" },

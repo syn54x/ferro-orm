@@ -1,8 +1,8 @@
-"""The CLI reference lists every flag each ``ferro migrate`` verb accepts.
+"""The CLI reference lists every flag each ``ferro migrate`` and ``ferro dto`` verb accepts.
 
 For each verb, every ``--flag`` its ``--help`` prints, bar the global options
 (``--config``, ``--database``, ``--url``, ``--help``, ``--version``), appears in
-the verb's ``## `ferro migrate <verb> ...``` section of
+the verb's ``## `ferro <group> <verb> ...``` section of
 ``docs/pages/reference/cli.md``. The global options appear in its
 ``## Global options`` section. A flag added to the CLI and not to the page
 fails here, naming the verb and the flag.
@@ -22,9 +22,17 @@ GLOBAL_OPTIONS = ("--config", "--database", "--url", "--help", "--version")
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
 
 
-def _verbs() -> list[str]:
-    migrate = app._meta_parent._commands["migrate"]
-    return sorted(name for name in migrate._commands if not name.startswith("-"))
+GROUPS = ("migrate", "dto")
+"""The sub-apps whose verbs the reference documents."""
+
+
+def _verbs(group: str) -> list[str]:
+    sub_app = app._meta_parent._commands[group]
+    return sorted(name for name in sub_app._commands if not name.startswith("-"))
+
+
+def _group_verbs() -> list[tuple[str, str]]:
+    return [(group, verb) for group in GROUPS for verb in _verbs(group)]
 
 
 POSITIONAL = re.compile(
@@ -34,12 +42,12 @@ POSITIONAL = re.compile(
 ``NAME --name``."""
 
 
-def _help_flags(verb: str, capsys: pytest.CaptureFixture[str]) -> set[str]:
+def _help_flags(group: str, verb: str, capsys: pytest.CaptureFixture[str]) -> set[str]:
     """The verb's flags as ``--help`` prints them, bar the global options and
     the keyword spellings of its positional arguments (the heading names
     those, as ``ferro migrate new NAME``)."""
     try:
-        app(["migrate", verb, "--help"])
+        app([group, verb, "--help"])
     except SystemExit:
         pass
     printed = capsys.readouterr().out
@@ -56,16 +64,20 @@ def _section(heading: re.Pattern[str]) -> str:
     return found[0]
 
 
-@pytest.mark.parametrize("verb", _verbs())
+@pytest.mark.parametrize(
+    ("group", "verb"),
+    _group_verbs(),
+    ids=[f"{group}-{verb}" for group, verb in _group_verbs()],
+)
 def test_the_reference_lists_every_flag_of_the_verb(
-    verb: str, capsys: pytest.CaptureFixture[str]
+    group: str, verb: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    flags = _help_flags(verb, capsys)
-    section = _section(re.compile(rf"## `ferro migrate {verb}[` ]"))
+    flags = _help_flags(group, verb, capsys)
+    section = _section(re.compile(rf"## `ferro {group} {verb}[` ]"))
     listed = set(FLAG.findall(section))
     missing = sorted(flags - listed)
     assert not missing, (
-        f"ferro migrate {verb} --help prints {missing}, which its section of "
+        f"ferro {group} {verb} --help prints {missing}, which its section of "
         f"docs/pages/reference/cli.md does not list"
     )
 
@@ -77,7 +89,8 @@ def test_the_reference_lists_every_global_option() -> None:
 
 
 def test_every_verb_has_a_section() -> None:
-    assert _verbs() == [
+    assert _verbs("dto") == ["check", "sync"]
+    assert _verbs("migrate") == [
         "baseline",
         "check",
         "down",
