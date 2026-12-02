@@ -129,7 +129,7 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO runs the model's field validators over the fields it lists, and copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it treats input as the model does.
+A write or update DTO runs the model's field validators over the fields it lists, and copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it treats input as the model does. A field validator that takes an `info` argument may read other fields through `info.data`, which the DTO does not hold, so the DTO leaves it to the model, which runs it on the whole row; the generated class names it in a `# Leaves to Article` comment.
 
 ### Read DTOs
 
@@ -146,7 +146,7 @@ It prints:
 {"id":1,"title":"Notes on the Engine","summary":null,"author":{"id":1,"name":"Ada Lovelace"}}
 ```
 
-The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
+The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
 
 ### Update DTOs
 
@@ -175,7 +175,9 @@ title
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Because the whole row is validated, a model validator that compares two fields runs on a partial update too. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Each sent field is held to its field's rules: its type, its constraints and its field validators. A field you did not send keeps its stored value unchecked, so a row saved before you tightened `max_length` can still be patched. Every model validator sees the whole row, so one that compares two fields runs on a partial update too. When validation fails, the instance is left as it was.
+
+A field sent on an update DTO already passed its field's rules when the DTO was built, so `patch` runs only the field validators the DTO left to the model. A validator that transforms a value, such as one that hashes a password, then runs once whether the change comes as a DTO or as a mapping.
 
 `patch` takes an update DTO, whose fields that were set are the ones sent, or a plain mapping of column names to values, so a job or a command patches a row the same way a route does. It refuses a name an update may not change: a relation, the primary key, a generated column, a frozen field or a name that is no column:
 

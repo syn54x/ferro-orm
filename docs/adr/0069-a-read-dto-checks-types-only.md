@@ -29,3 +29,5 @@ Consequences:
 
 - A read DTO's JSON schema shows a column's type and no `maxLength`, `pattern` or range.
 - Bringing old rows under a new rule is a data migration, never something a read does.
+
+Amended (2026-12-02, Taylor, #1042): the sample class above is not what sync writes. A generated read class takes `model_config = config(Article, kind="read")`, which sets `from_attributes=True` and leaves out the model settings that constrain or change a value, and names its model in `__ferro_dto__ = (Article, "ArticleRead")`. A serializer the model applies to a column stays whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends the value the way the model does.

@@ -1,6 +1,6 @@
 """How `Model.patch` validates a row: field rules on what it writes, model rules on the whole row.
 
-```python
+```python {test=compile reason="a fetched row of a model the reference prelude does not declare"}
 post = await Post.get(1)        # its title was saved before max_length=5
 post.patch({"views": 1})        # the stored title is kept, not checked
 post.patch({"title": "Longer"}) # ValidationError: the sent title is checked
