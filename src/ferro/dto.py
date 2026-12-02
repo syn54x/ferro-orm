@@ -241,6 +241,8 @@ class DtoColumn:
     """The type the DTO's field has, as the generated class writes it."""
     serializers: tuple[Any, ...] = ()
     """On a read DTO, the serializers `field_type` keeps; empty on a write or update DTO."""
+    input_type: Any = None
+    """On a write or update DTO, the input type a validator declares that the field takes, else `None`."""
     field_serializer: str | None = None
     """On a read DTO, the name of the model's `@field_serializer` the field sends through."""
 
@@ -760,13 +762,13 @@ def _column(
             serializers=kept,
             field_serializer=_carried_serializer(model, name),
         )
+    written, field_node = _write_field(model, name)
     return DtoColumn(
         name=name,
         annotation=field_info.annotation,
         field=field_info,
-        field_type=_update_type(_write_type(model, name))
-        if wrapper.kind == "update"
-        else _write_type(model, name),
+        field_type=_update_type(written) if wrapper.kind == "update" else written,
+        input_type=field_node.input_type,
     )
 
 
@@ -870,7 +872,7 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
     field's own constraints apply to carries none: they were written for the
     value after that validator.
     """
-    if not _write_field(model, name)[1]:
+    if _write_field(model, name)[1].took_input:
         return []
     return [
         item
@@ -1371,13 +1373,8 @@ _INPUT = _ItemRule(
 """A field typed by a declared input type keeps none of its `Annotated` items."""
 
 
-def _write_type(model: type[Model], name: str) -> Any:
-    """Return the type a write or update DTO gives a column; see `_write_field`."""
-    return _write_field(model, name)[0]
-
-
-def _write_field(model: type[Model], name: str) -> tuple[Any, bool]:
-    """Return the type a write or update DTO gives a column, and whether it keeps the field's constraints.
+def _write_field(model: type[Model], name: str) -> tuple[Any, _FieldNode]:
+    """Return the type a write or update DTO gives a column, and the walk's report on the field's node.
 
     The one decision of what such a field checks, made by one walk over the
     column's type: every validator and serializer function is left behind,
@@ -1400,8 +1397,12 @@ def _write_field(model: type[Model], name: str) -> tuple[Any, bool]:
     where = f"{model.__name__}.{name}"
     accepted = _node_input(_field_validators(model, name))
     if accepted is not _NO_INPUT_TYPE:
-        return _type_only(accepted, where, frozenset(), set(), _INPUT), False
-    written = _type_only(declared.annotation, where, frozenset(), set(), _WRITE)
+        written = _type_only(accepted, where, frozenset(), set(), _INPUT)
+        return written, _FieldNode(took_input=True, input_type=accepted)
+    field_node = _FieldNode()
+    written = _type_only(
+        declared.annotation, where, frozenset(), set(), _WRITE, field_node
+    )
     if written != declared.annotation and _annotated_items(written):
         raise DtoRefusal(
             f"{where}: the field's type {declared.annotation!r} holds a validator "
@@ -1411,33 +1412,7 @@ def _write_field(model: type[Model], name: str) -> tuple[Any, bool]:
             "StringConstraints(max_length=120)]`, and put the function on the "
             "model's field, as `title: Annotated[Title, AfterValidator(<function>)]`"
         )
-    return written, not _input_at_top(declared.annotation)
-
-
-def _input_at_top(annotation: Any) -> bool:
-    """Whether the node a field's own constraints apply to takes a declared input type.
-
-    Pydantic applies a field's constraints to its type, through a union
-    with `None` and through a `type` alias, so that is the node looked at.
-    """
-    seen: set[Any] = set()
-    while True:
-        alias, args = _alias(annotation)
-        if alias is not None and not args and alias not in seen:
-            seen.add(alias)
-            annotation = alias.__value__
-            continue
-        members = typing.get_args(annotation)
-        if typing.get_origin(annotation) in (typing.Union, types.UnionType):
-            rest = [member for member in members if member is not type(None)]
-            if len(rest) == 1 and len(rest) < len(members):
-                annotation = rest[0]
-                continue
-            return False
-        if typing.get_origin(annotation) is Annotated:
-            items = _validator_items(annotation.__metadata__)
-            return _node_input(items) is not _NO_INPUT_TYPE
-        return False
+    return written, field_node
 
 
 def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
@@ -1457,12 +1432,11 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
-    read = _type_only(declared.annotation, where, frozenset(), set(), _READ)
+    key = _FieldNode(drop_none=field_facts(model, name).primary_key)
+    read = _type_only(declared.annotation, where, frozenset(), set(), _READ, key)
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
-    if field_facts(model, name).primary_key:
-        read = _without_none(read, where)
     found = _annotated_items(read)
     if any(serializers != found[0] for serializers in found):
         raise DtoRefusal(
@@ -1475,17 +1449,35 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     return read, found[0] if found else ()
 
 
+@dataclass
+class _FieldNode:
+    """The walk's report on the node a field's own constraints apply to."""
+
+    took_input: bool = False
+    """Whether that node took the input type its validator declares."""
+    input_type: Any = None
+    """The input type it took, as declared."""
+    drop_none: bool = False
+    """Whether the walk takes `None` out of that node's union: a read DTO's key."""
+
+
 def _type_only(
     annotation: Any,
     where: str,
     seen: frozenset[Any],
     recursed: set[Any],
     rule: _ItemRule,
+    field_node: _FieldNode | None = None,
 ) -> Any:
     """`annotation` with every `Annotated` item `rule` does not keep left behind, at any depth.
 
     A `type` alias, generic or not, is expanded with its arguments; it is
     returned by name only when nothing in the expansion was left behind.
+    `field_node`, given while the walk stands on the node a field's own
+    constraints apply to (the field's type, through a union with `None` and
+    through `type` aliases, as pydantic applies them), records whether that
+    node took a declared input type, and with `drop_none` set the walk takes
+    `None` out of that node's union, as a read DTO types its key.
     """
     alias, args = _alias(annotation)
     if alias is not None:
@@ -1498,10 +1490,24 @@ def _type_only(
             for param in alias.__type_params__[len(args) :]
             if param.has_default()
         ]
-        if all(
+        unchanged = all(
             _type_only(part, where, inside, recursed, rule) == part
             for part in (alias.__value__, *args, *defaults)
-        ):
+        )
+        drops_none = (
+            field_node is not None
+            and field_node.drop_none
+            and _type_only(
+                alias.__value__,
+                where,
+                inside,
+                recursed,
+                rule,
+                _FieldNode(drop_none=True),
+            )
+            != alias.__value__
+        )
+        if unchanged and not drops_none:
             return annotation
         if alias in recursed:
             raise DtoRefusal(
@@ -1510,23 +1516,54 @@ def _type_only(
                 f"that; declare `type {alias.__name__}` without it, and "
                 f"{rule.fix}"
             )
-        expanded = _expand(
-            alias, args, where, rule.named, f"to leave behind {rule.left} it holds"
+        why = (
+            f"to leave behind {rule.left} it holds"
+            if not unchanged
+            else "to take None out of the key's type"
         )
-        return _type_only(expanded, where, inside, recursed, rule)
+        expanded = _expand(alias, args, where, rule.named, why)
+        return _type_only(expanded, where, inside, recursed, rule, field_node)
     origin = typing.get_origin(annotation)
     if origin is Annotated and rule.takes_input:
         accepted = _node_input(_validator_items(annotation.__metadata__))
         if accepted is not _NO_INPUT_TYPE:
+            if field_node is not None:
+                field_node.took_input = True
+                field_node.input_type = accepted
             return _type_only(accepted, where, seen, recursed, _INPUT)
     if origin is Annotated:
-        inner = _type_only(annotation.__origin__, where, seen, recursed, rule)
+        inner = _type_only(
+            annotation.__origin__, where, seen, recursed, rule, field_node
+        )
         kept = [item for item in annotation.__metadata__ if rule.keeps(item)]
         return Annotated[inner, *kept] if kept else inner
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    rebuilt = tuple(_type_only(arg, where, seen, recursed, rule) for arg in args)
+    # Through `X | None` the field's constraints apply to X; through any
+    # other union or container they stay on the field.
+    is_union = origin in (typing.Union, types.UnionType)
+    if is_union and field_node is not None and field_node.drop_none:
+        members = tuple(
+            _type_only(arg, where, seen, recursed, rule, field_node)
+            for arg in args
+            if arg is not type(None)
+        )
+        if members == args:
+            return annotation
+        return members[0] if len(members) == 1 else typing.Union[members]
+    optional = is_union and len(args) == 2 and type(None) in args
+    rebuilt = tuple(
+        _type_only(
+            arg,
+            where,
+            seen,
+            recursed,
+            rule,
+            field_node if optional and arg is not type(None) else None,
+        )
+        for arg in args
+    )
     if rebuilt == args:
         return annotation
     if origin in (typing.Union, types.UnionType):
@@ -1580,30 +1617,6 @@ def _expand(
     if not needed:
         return value
     return value[tuple(by_param[param] for param in needed)]
-
-
-def _without_none(annotation: Any, where: str) -> Any:
-    """`annotation` without `None` among its union's members, looking through aliases."""
-    alias, args = _alias(annotation)
-    if alias is not None:
-        expanded = _expand(
-            alias, args, where, _READ.named, "to take None out of the key's type"
-        )
-        kept = _without_none(expanded, where)
-        return annotation if kept == expanded else kept
-    origin = typing.get_origin(annotation)
-    if origin is Annotated:
-        return Annotated[
-            _without_none(annotation.__origin__, where), *annotation.__metadata__
-        ]
-    if origin not in (typing.Union, types.UnionType):
-        return annotation
-    members = tuple(
-        _without_none(arg, where)
-        for arg in typing.get_args(annotation)
-        if arg is not type(None)
-    )
-    return members[0] if len(members) == 1 else typing.Union[members]
 
 
 def _annotated_items(annotation: Any) -> list[tuple[Any, ...]]:

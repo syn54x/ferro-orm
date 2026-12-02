@@ -688,14 +688,32 @@ type Tags = Annotated[
     list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
 ]
 
+type TagsOf[T] = Annotated[
+    list[T], BeforeValidator(split, json_schema_input_type=str | list[str])
+]
+
 
 class Article(Model):
     __ferro_dtos__ = {
         "ArticleWrite": Write(
-            lambda article: (article.price, article.tags, article.labels, article.sizes)
+            lambda article: (
+                article.price,
+                article.tags,
+                article.labels,
+                article.sizes,
+                article.topics,
+                article.keywords,
+            )
         ),
         "ArticleUpdate": Update(
-            lambda article: (article.price, article.tags, article.labels, article.sizes)
+            lambda article: (
+                article.price,
+                article.tags,
+                article.labels,
+                article.sizes,
+                article.topics,
+                article.keywords,
+            )
         ),
     }
 
@@ -706,6 +724,8 @@ class Article(Model):
     sizes: list[Annotated[int, BeforeValidator(int, json_schema_input_type=str)]] = Field(
         default_factory=list
     )
+    topics: TagsOf[str] = Field(default_factory=list, max_length=3)
+    keywords: TagsOf[str] | None = Field(default=None, max_length=3)
 """
 
 
@@ -727,12 +747,16 @@ def test_an_input_type_inside_the_columns_type_types_the_dto_field(at_depth):
         str | list[str],
         str | list[str] | None,
         list[str],
+        str | list[str],
+        str | list[str] | None,
     ]
     assert [column.field_type for column in dtos["ArticleUpdate"].columns] == [
         str | int | None,
         str | list[str] | None,
         str | list[str] | None,
         list[str] | None,
+        str | list[str] | None,
+        str | list[str] | None,
     ]
 
 
@@ -741,7 +765,14 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
 ):
     models, dtos = at_depth
     text = (project / "articles_dtos.py").read_text()
-    sent = {"price": "2.50", "tags": "a,b", "labels": "c,d", "sizes": ["1", "2"]}
+    sent = {
+        "price": "2.50",
+        "tags": "a,b",
+        "labels": "c,d",
+        "sizes": ["1", "2"],
+        "topics": "engines,history",
+        "keywords": "e,f",
+    }
 
     created = models.Article(**dtos.ArticleWrite(**sent).model_dump())
     patched = models.Article(id=1)
@@ -756,29 +787,68 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
             ["c", "d"],
             [1, 2],
         )
+        assert (article.topics, article.keywords) == (
+            ["engines", "history"],
+            ["e", "f"],
+        )
 
 
 SIZED = """
 from typing import Annotated
 
-from ferro import Field, Model, Update
+from ferro import Field, Model, Update, Write
 
 
 class Item(Model):
-    __ferro_dtos__ = {"ItemUpdate": Update(lambda item: (item.sizes,))}
+    __ferro_dtos__ = {"ItemDto": KIND(lambda item: (item.sizes,))}
 
     id: int | None = Field(default=None, primary_key=True)
     sizes: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list)
 """
 
 
+@pytest.mark.parametrize("kind", ["Write", "Update"])
 def test_an_update_fields_refusal_quotes_the_type_as_the_model_declares_it(
-    project: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, capsys: pytest.CaptureFixture[str], kind: str
 ):
-    write_source(project / "articles.py", SIZED)
+    write_source(project / "articles.py", SIZED.replace("KIND", kind))
 
     code, out, err = sync(capsys)
 
     assert code == 1, out
     assert "Item.sizes: ferro dto sync cannot write the field's type list[" in err
+    assert "| None as source" not in err
+
+
+UNWRITABLE_INPUT = """
+from typing import Annotated, Literal
+
+from pydantic import BeforeValidator
+
+from ferro import Field, Model, KIND
+
+
+class Item(Model):
+    __ferro_dtos__ = {"ItemDto": KIND(lambda item: (item.sizes,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    sizes: Annotated[
+        list[str], BeforeValidator(list, json_schema_input_type=Literal[1.5] | list[str])
+    ] = Field(default_factory=list)
+"""
+
+
+@pytest.mark.parametrize("kind", ["Write", "Update"])
+def test_a_refusal_quotes_the_declared_input_type_it_could_not_write(
+    project: Path, capsys: pytest.CaptureFixture[str], kind: str
+):
+    write_source(project / "articles.py", UNWRITABLE_INPUT.replace("KIND", kind))
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    assert (
+        "Item.sizes: ferro dto sync cannot write the field's declared input type "
+        "Literal[1.5] | list[str] as source" in err
+    )
     assert "| None as source" not in err

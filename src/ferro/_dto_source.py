@@ -389,7 +389,15 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         if dto.kind == "read":
             lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
             continue
-        annotation = imports.type(column.field_type, where, shown=column.annotation)
+        if column.input_type is not None:
+            annotation = imports.type(
+                column.field_type,
+                where,
+                shown=column.input_type,
+                what="the field's declared input type",
+            )
+        else:
+            annotation = imports.type(column.field_type, where, shown=column.annotation)
         column_ = imports.need(
             "ferro.dto", "update_column" if dto.kind == "update" else "column"
         )
@@ -548,20 +556,21 @@ class _Imports:
         where: str,
         serializers: str | None = None,
         shown: Any = None,
+        what: str = "the field's type",
     ) -> str:
         """The source of a field's type, or a refusal that names the field and the fix.
 
         With `serializers`, the source of a read type's serializers, each
         `Annotated` form in `annotation` is written with it as its metadata.
         A refusal quotes `shown`, the type as the model declares it, when
-        given, and `annotation` otherwise.
+        given, and `annotation` otherwise, naming it as `what`.
         """
         self._serializers = serializers
         try:
             return self._type(annotation)
         except _Unwritable as unwritable:
             raise DtoRefusal(
-                f"{where}: ferro dto sync cannot write the field's type "
+                f"{where}: ferro dto sync cannot write {what} "
                 f"{_shown(annotation if shown is None else shown)} as source, "
                 f"since {unwritable.reason}; "
                 f"{unwritable.fix}"

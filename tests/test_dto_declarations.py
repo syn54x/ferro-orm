@@ -752,6 +752,11 @@ type _Tags = Annotated[
 ]
 """A `type` alias whose validator declares the input it accepts."""
 
+type _TagsOf[T] = Annotated[
+    list[T], BeforeValidator(_keep, json_schema_input_type=str | list[str])
+]
+"""The same, generic, so a field gives it its argument."""
+
 _DEPTH_CASES = {
     "input-type-under-none": Annotated[
         list[str], BeforeValidator(_keep, json_schema_input_type=_TEXT_OR_LIST)
@@ -762,6 +767,8 @@ _DEPTH_CASES = {
     "input-type-on-a-containers-item": list[
         Annotated[str, BeforeValidator(_keep, json_schema_input_type=int)]
     ],
+    "input-type-in-a-generic-alias": _TagsOf[str],
+    "input-type-in-a-generic-alias-under-none": _TagsOf[str] | None,
 }
 """Columns whose input type is declared inside the column's type, not on the field."""
 
@@ -769,6 +776,8 @@ _FIELD_CONSTRAINTS_DROPPED = {
     "input-type-under-none",
     "input-type-in-an-alias",
     "input-type-in-an-alias-under-none",
+    "input-type-in-a-generic-alias",
+    "input-type-in-a-generic-alias-under-none",
 }
 """Depth cases where the field's own constraint applies to the node whose input is taken."""
 
