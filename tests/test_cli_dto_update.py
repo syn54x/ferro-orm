@@ -101,16 +101,18 @@ def test_a_null_for_a_nullable_column_is_sent(ArticleUpdate: type):
     assert update.model_dump(exclude_unset=True) == {"summary": None}
 
 
-def test_the_models_settings_and_rules_hold_on_a_sent_field(ArticleUpdate: type):
+def test_the_models_settings_and_constraints_hold_and_no_validator_runs(
+    ArticleUpdate: type,
+):
+    checked = sys.modules["articles"].CHECKED
+
     assert ArticleUpdate(title="  x ").title == "x"
-    for value, message in (
-        ("x" * 130, "at most 120 characters"),
-        ("   ", "a title is not blank"),
-    ):
-        with pytest.raises(ValidationError) as refused:
-            ArticleUpdate(title=value)
-        assert refused.value.errors()[0]["loc"] == ("title",)
-        assert message in str(refused.value)
+    assert ArticleUpdate(title="   ").title == ""
+    with pytest.raises(ValidationError) as refused:
+        ArticleUpdate(title="x" * 130)
+    assert refused.value.errors()[0]["loc"] == ("title",)
+    assert "at most 120 characters" in str(refused.value)
+    assert checked == []
     assert ArticleUpdate.model_config["extra"] == "forbid"
     assert ArticleUpdate.model_config["str_strip_whitespace"] is True
 
@@ -198,7 +200,7 @@ def test_an_omitted_field_is_never_validated_when_the_model_validates_defaults(
 
     assert ArticleUpdate().model_dump(exclude_unset=True) == {}
     assert ArticleUpdate(title="x").model_fields_set == {"title"}
-    assert checked == ["x"]
+    assert checked == []
     with pytest.raises(ValidationError) as refused:
         ArticleUpdate(title=None)
     assert [error["loc"] for error in refused.value.errors()] == [("title",)]
@@ -221,3 +223,285 @@ def test_a_non_nullable_union_keeps_its_members_and_loses_null():
         "anyOf": [{"type": "integer"}, {"type": "string"}],
         "title": "Code",
     }
+
+
+ALIASED = """
+from ferro import Field, Model, Update
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleUpdate": Update(lambda article: (article.title,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(alias="headline", max_length=12)
+"""
+
+
+def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(textwrap.dedent(ALIASED))
+    code, _, err = sync(capsys)
+    assert code == 0, err
+
+    ArticleUpdate = importlib.import_module("articles_dtos").ArticleUpdate
+
+    assert ArticleUpdate(headline="On sorting").title == "On sorting"
+    assert ArticleUpdate().model_fields_set == set()
+    for value, kind in ((None, "null_refused"), ("x" * 13, "string_too_long")):
+        with pytest.raises(ValidationError) as refused:
+            ArticleUpdate(headline=value)
+        assert [error["loc"] for error in refused.value.errors()] == [("headline",)]
+        assert refused.value.errors()[0]["type"] == kind
+
+
+ACCOUNTS = """
+from pydantic import ValidationInfo, field_validator
+
+from ferro import Field, Model, Update, Write
+
+
+class Account(Model):
+    __ferro_dtos__ = {
+        "AccountUpdate": Update(
+            lambda account: (account.password, account.starts, account.ends)
+        ),
+        "AccountWrite": Write(
+            lambda account: (account.password, account.starts, account.ends)
+        ),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    password: str = ""
+    starts: int = Field(default=0, ge=0)
+    ends: int = Field(default=10, ge=0)
+
+    @field_validator("password")
+    @classmethod
+    def hash_password(cls, password: str) -> str:
+        return f"hash({password})"
+
+    @field_validator("ends")
+    @classmethod
+    def ends_after_starts(cls, ends: int, info: ValidationInfo) -> int:
+        if ends < info.data["starts"]:
+            raise ValueError("an account ends after it starts")
+        return ends
+"""
+
+
+@pytest.fixture
+def accounts(project: Path, capsys: pytest.CaptureFixture[str]) -> tuple[type, type]:
+    (project / "articles.py").write_text(ACCOUNTS)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    dtos = importlib.import_module("articles_dtos")
+    return sys.modules["articles"].Account, dtos.AccountUpdate
+
+
+def test_an_update_dto_runs_no_validator_of_the_model(
+    project: Path, accounts: tuple[type, type]
+):
+    _, AccountUpdate = accounts
+    text = (project / "articles_dtos.py").read_text()
+
+    assert AccountUpdate(ends=5).ends == 5
+    assert AccountUpdate(password="pw").password == "pw"
+    assert "validator" not in text
+
+
+def test_a_transforming_validator_runs_once_on_create_and_on_patch(
+    accounts: tuple[type, type],
+):
+    Account, AccountUpdate = accounts
+    AccountWrite = sys.modules["articles_dtos"].AccountWrite
+    by_dto = Account(id=1, password="old")
+    by_mapping = Account(id=2, password="old")
+
+    created = Account(**AccountWrite(password="pw").model_dump())
+    by_dto.patch(AccountUpdate(password="new"))
+    by_mapping.patch({"password": "new"})
+
+    assert created.password == "hash(pw)"
+    assert (by_dto.password, by_mapping.password) == ("hash(new)", "hash(new)")
+
+
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "mapping"])
+def test_patch_runs_a_cross_field_validator_on_an_unsent_column(
+    accounts: tuple[type, type], as_dto: bool
+):
+    Account, AccountUpdate = accounts
+    account = Account(id=1, starts=3, ends=10)
+    before = dict(account.__dict__)
+
+    with pytest.raises(ValidationError) as refused:
+        account.patch(AccountUpdate(starts=50) if as_dto else {"starts": 50})
+
+    assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
+    assert "an account ends after it starts" in str(refused.value)
+    assert account.__dict__ == before
+
+
+def test_an_unsent_column_keeps_the_value_its_validator_stored(
+    accounts: tuple[type, type],
+):
+    Account, _ = accounts
+    account = Account(id=1, password="old", starts=3)
+
+    account.patch({"starts": 4})
+
+    assert (account.password, account.starts) == ("hash(old)", 4)
+
+
+def _changed_after_validation(AccountUpdate: type) -> object:
+    update = AccountUpdate(ends=11)
+    update.ends = "abc"
+    return update
+
+
+def _built_without_validation(AccountUpdate: type) -> object:
+    return AccountUpdate.model_construct(ends=-1)
+
+
+def _subclass_retyping_the_field(AccountUpdate: type) -> object:
+    class Loose(AccountUpdate):
+        ends: str | None = None
+
+    return Loose(ends="abc")
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _changed_after_validation,
+        _built_without_validation,
+        _subclass_retyping_the_field,
+    ],
+    ids=["assigned-after-validation", "model-construct", "subclass"],
+)
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
+    accounts: tuple[type, type], build
+):
+    Account, AccountUpdate = accounts
+    account = Account(id=1, starts=3)
+
+    with pytest.raises(ValidationError) as refused:
+        account.patch(build(AccountUpdate))
+
+    assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
+    assert account.ends == 10
+
+
+INVOICES = """
+from typing import Annotated
+
+from pydantic import AfterValidator, PlainSerializer
+
+from ferro import Field, Model, Read, Update, Write
+
+CALLS: list[str] = []
+
+
+def slugify(slug: str) -> str:
+    CALLS.append(slug)
+    return slug.lower().replace(" ", "-")
+
+
+type Slug = Annotated[str, AfterValidator(slugify)]
+
+
+class Invoice(Model):
+    __ferro_dtos__ = {
+        "InvoiceWrite": Write(lambda invoice: (invoice.cents, invoice.watts, invoice.slug)),
+        "InvoiceUpdate": Update(lambda invoice: (invoice.cents, invoice.watts)),
+        "InvoiceRead": Read(lambda invoice: (invoice.cents, invoice.watts)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    cents: Annotated[int, PlainSerializer(lambda cents: cents // 100)] = 0
+    watts: Annotated[int, PlainSerializer(lambda watts: f"{watts} W")] = 0
+    slug: Slug = "draft"
+"""
+
+
+@pytest.fixture
+def invoices(project: Path, capsys: pytest.CaptureFixture[str]):
+    (project / "articles.py").write_text(INVOICES)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return sys.modules["articles"], importlib.import_module("articles_dtos")
+
+
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "mapping"])
+def test_a_column_with_a_serializer_is_patched_with_the_value_sent(invoices, as_dto):
+    models, dtos = invoices
+    invoice = models.Invoice(id=1)
+    sent = {"cents": 1999, "watts": 60}
+
+    invoice.patch(dtos.InvoiceUpdate(**sent) if as_dto else sent)
+
+    assert (invoice.cents, invoice.watts) == (1999, 60)
+
+
+def test_a_write_dto_dump_builds_the_row_the_client_sent(invoices):
+    models, dtos = invoices
+
+    invoice = models.Invoice(**dtos.InvoiceWrite(cents=1999, watts=60).model_dump())
+
+    assert (invoice.cents, invoice.watts) == (1999, 60)
+
+
+def test_a_read_dto_still_sends_the_column_through_its_serializer(invoices):
+    models, dtos = invoices
+
+    read = dtos.InvoiceRead.model_validate(models.Invoice(id=1, cents=1999, watts=60))
+
+    assert read.model_dump() == {"cents": 19, "watts": "60 W"}
+
+
+def test_a_validator_inside_a_type_alias_runs_once_on_the_model(
+    project: Path, invoices
+):
+    models, dtos = invoices
+    text = (project / "articles_dtos.py").read_text()
+
+    body = dtos.InvoiceWrite(slug="On Sorting")
+    assert models.CALLS == []
+    invoice = models.Invoice(**body.model_dump())
+
+    assert invoice.slug == "on-sorting"
+    assert models.CALLS == ["On Sorting"]
+    assert "Slug" not in text
+
+
+TITLED = """
+from typing import Annotated
+
+from pydantic import AfterValidator, StringConstraints
+
+from ferro import Field, Model, Write
+
+type Title = Annotated[str, StringConstraints(max_length=5), AfterValidator(str.strip)]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.title,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: Title = ""
+"""
+
+
+def test_an_alias_holding_a_validator_beside_a_constraint_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(TITLED)
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    assert "Article.title" in err
+    assert "its own `type` statement" in err
+    assert "Traceback" not in out + err
+    assert not (project / "articles_dtos.py").exists()

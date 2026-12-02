@@ -5,7 +5,8 @@ $ ferro dto check
 articles_dtos.py is stale: the DTOs declared in articles changed since it was written
 ```
 
-`ferro dto sync` ends each file with `require_current("articles", "<fingerprint>")`.
+`ferro dto sync` writes `require_current("articles", "<fingerprint>")` after each
+file's imports.
 The fingerprint covers what the file holds (each DTO's name and kind, its
 columns in order, their types, its nested targets and the validators it
 carries), so a change to anything else on the model, a constraint or a
@@ -150,15 +151,15 @@ def test_the_file_just_written_imports_in_a_fresh_interpreter(
 # -- edge cases --------------------------------------------------------------------
 
 
-def test_a_changed_constraint_or_default_value_needs_no_new_file(
+def test_a_changed_constraint_default_or_field_validator_needs_no_new_file(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     synced(project, capsys)
     rewrite_articles(
         project,
-        ARTICLES.replace("max_length=120", "max_length=5").replace(
-            'slug: str = "draft"', 'slug: str = "post"'
-        ),
+        ARTICLES.replace("max_length=120", "max_length=5")
+        .replace('slug: str = "draft"', 'slug: str = "post"')
+        .replace("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation"),
     )
 
     imported = fresh_import(
@@ -220,24 +221,39 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         [("(article.title, article.slug)", "(article.slug, article.title)")],
         [('slug: str = "draft"', 'slug: str | None = "draft"')],
         [('"ArticleWrite": Write(', '"ArticleWrite": Update(')],
-        [("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation")],
         [('nested={"author": "AuthorRead"}', 'nested={"author": "AuthorBrief"}')],
         [(RELATION, NULLABLE_RELATION)],
         [('slug: str = "draft"', "slug: str")],
         [(DTOS, READ_FIRST)],
         [(BRIEF_ON_AUTHOR, ""), (DTOS, DTOS + BRIEF_ON_ARTICLE)],
+        [
+            ("(article.title, article.slug)", "(article.title,)"),
+            ('    slug: str = "draft"\n', ""),
+        ],
+        [
+            ("article.title", "article.headline"),
+            ("    title: str", "    headline: str"),
+        ],
+        [
+            ('            nested={"author": "AuthorRead"},\n', ""),
+            ('    author: Relation[Author] = Forward("author_id")\n', ""),
+        ],
+        [("class Article(Model):", "class Story(Model):")],
     ],
     ids=[
         "column-added",
         "columns-reordered",
         "type-changed",
         "kind-changed",
-        "validator-added",
         "nested-target-changed",
         "relation-made-nullable",
         "default-removed",
         "dtos-reordered",
         "dto-moved-to-another-model",
+        "column-removed",
+        "column-renamed",
+        "relation-removed",
+        "model-renamed",
     ],
 )
 def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(
@@ -259,7 +275,7 @@ def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(
     assert imported.returncode == 1
     assert "ImportError" in imported.stderr
     assert "articles_dtos.py is stale" in imported.stderr
-    assert "Article" in imported.stderr
+    assert "(on " in imported.stderr and "Author" in imported.stderr
     assert "ferro dto sync" in imported.stderr
     assert code == 3
     assert "articles_dtos.py is stale" in out and "ferro dto sync" in out

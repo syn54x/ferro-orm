@@ -32,7 +32,7 @@ from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 
 import ferro
 from ferro import Field, Model
-from ferro.dto import serializers
+from ferro.dto import DtoRefusal, serializers
 from tests.test_cli_dto_sync import sync
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
@@ -173,6 +173,101 @@ def test_a_serializer_in_the_annotated_metadata_is_kept(
     assert '    price: Annotated[Decimal, serializers(Article, "price")]\n' in text
     assert "    title_length: int\n" in text
     assert ArticleRead.model_validate(row()).model_dump()["price"] == "2.50"
+
+
+FIELD_SERIALIZED = """
+from pydantic import field_serializer
+
+from ferro import Field, Model, Read
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleRead": Read(lambda article: (article.id, article.price, article.title)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    price: int
+    title: str
+"""
+
+PLAIN_SERIALIZER = """
+    @field_serializer("price")
+    @staticmethod
+    def show_price(price: int) -> str:
+        return f"${price}"
+"""
+
+WRAP_SERIALIZER = """
+    @field_serializer("price", mode="wrap")
+    @staticmethod
+    def show_price(price, handler, info):
+        return f"{handler(price)} in {info.mode}"
+"""
+
+READS_THE_INSTANCE = """
+    @field_serializer("price")
+    def show_price(self, price: int) -> str:
+        return f"${price} for {self.title}"
+"""
+
+
+@pytest.mark.parametrize(
+    "serializer", [PLAIN_SERIALIZER, WRAP_SERIALIZER], ids=["plain", "wrap"]
+)
+def test_a_models_field_serializer_sends_the_value_as_the_model_does(
+    project: Path, capsys: pytest.CaptureFixture[str], serializer: str
+):
+    (project / "articles.py").write_text(FIELD_SERIALIZED + serializer)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    Article = sys.modules["articles"].Article
+    ArticleRead = importlib.import_module("articles_dtos").ArticleRead
+    article = Article(id=1, price=3, title="Lamp")
+
+    read = ArticleRead.model_validate(article)
+
+    assert read.model_dump() == article.model_dump()
+    assert read.model_dump_json() == article.model_dump_json()
+    assert "show_price on price" in (project / "articles_dtos.py").read_text()
+
+
+def test_a_field_serializer_that_reads_the_instance_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(
+        FIELD_SERIALIZED.replace("article.price, article.title", "article.price")
+        + READS_THE_INSTANCE
+    )
+
+    code, out, err = sync(capsys)
+    Article = sys.modules["articles"].Article
+    with pytest.raises(DtoRefusal) as refused:
+        Article.dtos()
+
+    assert code == 1, out
+    for said in (err, str(refused.value)):
+        assert "article.price" in said
+        assert "show_price" in said
+        assert "PlainSerializer" in said
+    assert "Traceback" not in out + err
+    assert not (project / "articles_dtos.py").exists()
+
+
+def test_a_field_serializer_added_to_the_model_makes_the_file_stale(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+    from tests.test_cli_dto_sync import rewrite_articles
+
+    (project / "articles.py").write_text(textwrap.dedent(FIELD_SERIALIZED))
+    assert sync(capsys)[0] == 0
+    rewrite_articles(project, FIELD_SERIALIZED + PLAIN_SERIALIZER)
+
+    code, out = check(capsys)
+
+    assert code == 3
+    assert "articles_dtos.py is stale" in out
 
 
 # -- error paths -------------------------------------------------------------------
@@ -506,18 +601,32 @@ class Article(Model):
     outline: Tree = Field(default_factory=dict)
 """
 
+DEFAULTED_KEY = """
+from ferro import Field, Model, Read
+
+type Maybe[T = int] = T | None
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.id,))}
+
+    id: Maybe = Field(default=None, primary_key=True)
+"""
+
 
 @pytest.mark.parametrize(
     ("body", "said"),
     [
         (TWO_SERIALIZERS, ["Article.prices", "two different serializers", "`type "]),
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
-        (DEFAULTED, ["Article.labels", "Labels", "spell"]),
+        (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint it holds"]),
+        (DEFAULTED_KEY, ["Article.id", "Maybe", "spell", "take None out of"]),
     ],
     ids=[
         "two-different-serializers",
         "recursive-alias-with-a-constraint",
         "defaulted-parameter-with-a-constraint",
+        "defaulted-parameter-on-the-key",
     ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
@@ -530,5 +639,7 @@ def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
     assert code == 1, out
     for words in said:
         assert words in err
+    if "take None out of" in said:
+        assert "constraint" not in err
     assert "Traceback" not in err + out
     assert not (project / "articles_dtos.py").exists()

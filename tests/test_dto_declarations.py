@@ -92,14 +92,17 @@ def test_dtos_resolves_each_declaration_in_order_with_the_models_fields():
         assert isinstance(dto, Dto)
         assert (dto.name, dto.kind, dto.model) == (name, kind, Article)
         assert dto.nested == {}
-        assert dto.columns == tuple(
-            DtoColumn(
-                name=column,
-                annotation=Article.model_fields[column].annotation,
-                field=Article.model_fields[column],
+        assert all(isinstance(column, DtoColumn) for column in dto.columns)
+        assert [
+            (column.name, column.annotation, column.field) for column in dto.columns
+        ] == [
+            (
+                column,
+                Article.model_fields[column].annotation,
+                Article.model_fields[column],
             )
             for column in columns
-        )
+        ]
 
 
 def test_two_read_dtos_with_different_columns_are_both_returned():
@@ -418,6 +421,113 @@ def test_a_read_and_a_write_may_list_a_frozen_column(model_frozen):
 
     assert [c.name for c in dtos["ArticleRead"].columns] == ["id", "slug"]
     assert [c.name for c in dtos["ArticleWrite"].columns] == ["slug", "title"]
+
+
+@pytest.mark.parametrize(
+    "wrapper, column, says",
+    [
+        (Read(lambda account: (account.token,)), "token", "SecretStr"),
+        (Update(lambda account: (account.id,)), "id", "primary key"),
+    ],
+    ids=["secret-in-read", "key-in-update"],
+)
+def test_a_column_rule_holds_for_a_field_declared_with_an_alias(wrapper, column, says):
+    class Account(Model):
+        __ferro_dtos__ = {"AccountDto": wrapper}
+
+        id: int | None = Field(default=None, primary_key=True, alias="ident")
+        token: SecretStr = Field(alias="tok")
+
+    with pytest.raises(DtoRefusal) as caught:
+        Account.dtos()
+
+    assert f"account.{column}" in str(caught.value)
+    assert says in str(caught.value)
+
+
+def test_dtos_carry_what_the_resolver_decided_for_each_field():
+    from typing import Annotated
+
+    from pydantic import PlainSerializer, field_validator
+
+    class Writer(Model):
+        __ferro_dtos__ = {"WriterRead": Read(lambda writer: (writer.id,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+
+    as_text = PlainSerializer(str)
+
+    class Article(Model):
+        __ferro_dtos__ = {
+            "ArticleRead": Read(
+                lambda article: (article.id, article.title, article.price),
+                nested={"writer": "WriterRead", "editor": "WriterRead"},
+            ),
+            "ArticleWrite": Write(lambda article: (article.title, article.price)),
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = Field(max_length=120)
+        price: Annotated[int, as_text] = 0
+        writer_id: int = Field(foreign_key=Writer)
+        editor_id: int | None = Field(default=None, foreign_key=Writer)
+
+        writer: Relation[Writer] = Forward("writer_id")
+        editor: Relation[Writer | None] = Forward("editor_id")
+
+        @field_validator("title")
+        @classmethod
+        def title_is_trimmed(cls, title: str) -> str:
+            return title.strip()
+
+    read, write = Article.dtos()["ArticleRead"], Article.dtos()["ArticleWrite"]
+
+    assert [column.field_type for column in read.columns] == [
+        int,
+        str,
+        Annotated[int, as_text],
+    ]
+    assert read.columns[0].annotation == int | None
+    assert [column.serializers for column in read.columns] == [(), (), (as_text,)]
+    assert [(n.name, n.target, n.model, n.nullable) for n in read.nested_fields] == [
+        ("writer", "WriterRead", Writer, False),
+        ("editor", "WriterRead", Writer, True),
+    ]
+    assert [(column.field_type, column.serializers) for column in write.columns] == [
+        (str, ()),
+        (int, ()),
+    ]
+
+
+@pytest.mark.parametrize(
+    "first, second, refused, said",
+    [
+        ("TitleWrite", "TitleWrite", "Article", ["'TitleWrite'", "Article", "Draft"]),
+        ("ArticleWrite", "Article", "Draft", ["'Article'", "the name of the model"]),
+    ],
+    ids=["name-used-twice", "name-of-a-model"],
+)
+def test_a_dto_name_another_class_of_the_module_takes_is_refused(
+    first, second, refused, said
+):
+    class Article(Model):
+        __ferro_dtos__ = {first: Write(lambda article: (article.title,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    class Draft(Model):
+        __ferro_dtos__ = {second: Write(lambda draft: (draft.title,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    model = {"Article": Article, "Draft": Draft}[refused]
+    with pytest.raises(DtoRefusal) as caught:
+        model.dtos()
+
+    for words in said:
+        assert words in str(caught.value), caught.value
 
 
 def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():

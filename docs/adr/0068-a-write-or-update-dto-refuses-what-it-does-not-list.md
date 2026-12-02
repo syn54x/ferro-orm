@@ -30,3 +30,5 @@ Consequences:
 
 - A column that can be set at creation and never changed is one a write DTO lists and no update DTO does.
 - The whole-row validation still refuses the same null from a caller that hands `patch()` a plain mapping.
+
+Amended (2026-12-02, Taylor, #1042): a DTO carries no validator, because a validator must run once, on a whole row, so no validator is carried from the model for the null refusal to run ahead of: the DTO refuses the null as part of the request's shape, beside its type, its constraints and its unlisted fields. Every validator runs on the model, in `Article(**body.model_dump())`, `create()` or `patch()`, and `patch()` validates the whole row with the sent fields merged in.

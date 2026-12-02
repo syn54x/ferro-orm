@@ -6,15 +6,20 @@ refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
 
 A class `ferro dto sync` writes points at the model through `column` (or
-`update_column`) and `config`, so each field's rules and the model's
-settings are read from the model when the generated file is imported.
+`update_column`) and `config`, so each field's type, constraints and
+default and the model's settings are read from the model when the
+generated file is imported. A DTO checks the shape of a request and
+carries no validator; the model runs every validator once, on the whole
+row.
 """
 
 from __future__ import annotations
 
 import difflib
+import importlib
 import inspect
 import keyword
+import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
@@ -40,14 +45,20 @@ from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
 from ._unloaded import require_loaded
 from .base import FerroField, ForwardRelation, ReverseRelation
-from .columns import retired_clause
+from ._annotation_utils import annotation_allows_none
+from .columns import _derive_nullable, retired_clause, secret_class_from_annotation
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
+    from pydantic import SecretBytes, SecretStr
+
     from .models import Model
 
 FERRO_DTOS = "__ferro_dtos__"
 """The class attribute a model declares its DTOs in."""
+
+DTOS_SUFFIX = "_dtos"
+"""What a models module's name gains to name its generated module."""
 
 DtoKind = Literal["read", "write", "update"]
 """What a DTO carries: a saved row out, a new row in, or a change to a row."""
@@ -229,6 +240,34 @@ class DtoColumn:
     """The field's annotation, as `model_fields[name].annotation` gives it."""
     field: FieldInfo
     """The model's `FieldInfo` for the column."""
+    field_type: Any = None
+    """The type the DTO's field has. On a read DTO, the annotation with every
+    constraint and validator left behind, at any depth, and the key without
+    `None`. On a write or update DTO, the annotation with every validator and
+    serializer function left behind, at any depth, its constraints kept; an
+    update field adds `None`."""
+    serializers: tuple[Any, ...] = ()
+    """On a read DTO, the serializers `field_type` keeps from the column's
+    `Annotated` metadata, each where it sat. A serializer says how a value
+    is sent out, so a write or update DTO carries none: empty there."""
+    field_serializer: str | None = None
+    """On a read DTO, the model's `@field_serializer` method that sends the
+    column, by name, which the field sends its value through; `None` when
+    the model declares none, and on a write or update DTO."""
+
+
+@dataclass(frozen=True)
+class DtoNested:
+    """One forward relation a read DTO nests, and what it points at."""
+
+    name: str
+    """The relation's name on the model, which is the field's name."""
+    target: str
+    """The name of the related model's read DTO the field takes."""
+    model: type[Model]
+    """The related model, which declares `target`."""
+    nullable: bool
+    """Whether the relation may be empty, so the field may be `None`."""
 
 
 @dataclass(frozen=True)
@@ -245,6 +284,8 @@ class Dto:
     """The columns it lists, in the lambda's order."""
     nested: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     """Each nested forward relation's name, mapped to the target's read DTO name."""
+    nested_fields: tuple[DtoNested, ...] = ()
+    """Each nested forward relation with its target model, in `nested`'s order."""
 
 
 class _Listed:
@@ -333,9 +374,10 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         class body declares none.
 
     Raises:
-        DtoRefusal: The declaration is malformed, or a DTO lists a column its
-            kind may not carry. The message names the model, the DTO and the
-            column, and says what to do.
+        DtoRefusal: The declaration is malformed, a DTO lists a column its
+            kind may not carry, or a DTO takes the name of a model of its
+            module or of another model's DTO there. The message names the
+            model, the DTO and the column, and says what to do.
     """
     declared = model.__dict__.get(FERRO_DTOS)
     if declared is None:
@@ -347,6 +389,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             f"Update, not {type(declared).__name__}"
         )
     resolved: dict[str, Dto] = {}
+    neighbours = _module_models(model.__module__)
     for name, wrapper in declared.items():
         where = f"{owner}[{name!r}]"
         if (
@@ -359,6 +402,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
                 f"a Python identifier that is not a keyword, such as "
                 f"'{model.__name__}Read'"
             )
+        _refuse_clashing_name(model, name, wrapper, neighbours)
         if not isinstance(wrapper, _Wrapper):
             row = (
                 _row_name(wrapper, model)
@@ -374,22 +418,73 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             _column(model, where, wrapper, column, row)
             for column in _listed_names(where, wrapper, row)
         )
-        targets = _nested(model, where, wrapper) if isinstance(wrapper, Read) else {}
+        nested_fields = (
+            _nested(model, where, wrapper) if isinstance(wrapper, Read) else ()
+        )
         resolved[name] = Dto(
             name=name,
             kind=wrapper.kind,
             model=model,
             columns=columns,
-            nested=MappingProxyType(targets),
+            nested=MappingProxyType(
+                {nested.name: nested.target for nested in nested_fields}
+            ),
+            nested_fields=nested_fields,
         )
     return resolved
 
 
-def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
+def _module_models(module_name: str) -> dict[str, type[Model]]:
+    """Every model of a module by class name: the registered ones and those its namespace holds."""
+    from .models import Model
+    from .registry import REGISTRY
+
+    candidates = [*REGISTRY.models().values()]
+    module = sys.modules.get(module_name)
+    candidates += list(vars(module).values()) if module is not None else []
+    return {
+        value.__name__: value
+        for value in candidates
+        if isinstance(value, type)
+        and issubclass(value, Model)
+        and value.__module__ == module_name
+    }
+
+
+def _refuse_clashing_name(
+    model: type[Model], name: str, wrapper: object, neighbours: dict[str, type[Model]]
+) -> None:
+    """Refuse a DTO name another class of the model's generated module would take.
+
+    One module's DTOs are classes of one file, which also imports the
+    module's models, so a DTO may share its name with neither.
+    """
+    module_name = model.__module__
+    generated = f"{module_name}{DTOS_SUFFIX}"
+    declares = f"{model.__name__}.{FERRO_DTOS}"
+    kind = wrapper.kind if isinstance(wrapper, _Wrapper) else "read"
+    rename = f"'{model.__name__}{kind.capitalize()}'"
+    if name in neighbours:
+        raise DtoRefusal(
+            f"{declares} declares the DTO {name!r}, the name of the model "
+            f"{module_name}.{name}, and both are imported into {generated}; "
+            f"rename the DTO, as {rename}"
+        )
+    for other in neighbours.values():
+        theirs = other.__dict__.get(FERRO_DTOS)
+        if other is not model and isinstance(theirs, dict) and name in theirs:
+            raise DtoRefusal(
+                f"{declares} and {other.__name__}.{FERRO_DTOS} both declare the "
+                f"DTO {name!r}, and one module's DTOs are classes of one file, "
+                f"{generated}; rename one of them, as {rename}"
+            )
+
+
+def _nested(model: type[Model], where: str, wrapper: Read) -> tuple[DtoNested, ...]:
     """Check each relation a read DTO nests, and its target, and return them in order."""
     declared = wrapper.nested
     if declared is None:
-        return {}
+        return ()
     if not isinstance(declared, Mapping) or not all(
         isinstance(name, str) and isinstance(target, str)
         for name, target in declared.items()
@@ -399,9 +494,15 @@ def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
             'a read DTO of its model, as nested={"author": "AuthorRead"}, not '
             f"{declared!r}"
         )
+    nested_fields = []
     for name, target in declared.items():
-        _nested_target(model, name, f"{where} nests {name!r} as {target!r}", target)
-    return dict(declared)
+        to, nullable = _nested_target(
+            model, name, f"{where} nests {name!r} as {target!r}", target
+        )
+        nested_fields.append(
+            DtoNested(name=name, target=target, model=to, nullable=nullable)
+        )
+    return tuple(nested_fields)
 
 
 def _nested_target(
@@ -409,8 +510,7 @@ def _nested_target(
 ) -> tuple[type[Model], bool]:
     """Return the model a nested relation reads, and whether the relation is nullable.
 
-    The one check of a `nested=` entry: the resolver and the DTO generator
-    both read it.
+    The one check of a `nested=` entry, which the resolver runs for each.
 
     Raises:
         DtoRefusal: `name` is no forward relation of `model`, or `target` is
@@ -617,14 +717,15 @@ def _column(
             f"{listed}, but {model.__name__} has no column {name!r}.{hint} "
             f"List one of its columns: {', '.join(columns)}"
         )
-    if wrapper.kind != "read" and name in model.__ferro_generated__:
-        inputs = ", ".join(sorted(model.__ferro_generated__[name]))
+    facts = _column_facts(model, name)
+    if wrapper.kind != "read" and facts.generated_from is not None:
+        inputs = ", ".join(sorted(facts.generated_from))
         raise DtoRefusal(
             f"{listed}, a generated column the database computes from {inputs}, "
             f"which a client cannot set: {drop}, and list it in a Read DTO to "
             "send it out"
         )
-    if wrapper.kind == "update" and name == model.__ferro_pk__:
+    if wrapper.kind == "update" and facts.primary_key:
         raise DtoRefusal(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
@@ -641,14 +742,79 @@ def _column(
             f"drop frozen=True from {model.__name__}'s model_config to update "
             "its rows"
         )
-    spec = model.__ferro_columns__.get(name)
-    secret = getattr(spec, "secret_class", None)
+    secret = facts.secret_class
     if wrapper.kind == "read" and secret is not None:
         raise DtoRefusal(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
             f"as stars in place of its value: {drop}"
         )
-    return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
+    if wrapper.kind == "read":
+        sent_by = _carried_serializer(model, name)
+        serializer = (
+            model.__pydantic_decorators__.field_serializers[sent_by]
+            if sent_by
+            else None
+        )
+        if serializer is not None and _takes_instance(serializer):
+            raise DtoRefusal(
+                f"{listed}, but {_instance_serializer_refusal(model, name, sent_by)}"
+            )
+        read_type, kept = _read_type(model, name)
+        return DtoColumn(
+            name=name,
+            annotation=field_info.annotation,
+            field=field_info,
+            field_type=read_type,
+            serializers=kept,
+            field_serializer=_carried_serializer(model, name),
+        )
+    return DtoColumn(
+        name=name,
+        annotation=field_info.annotation,
+        field=field_info,
+        field_type=_write_type(model, name),
+    )
+
+
+@dataclass(frozen=True)
+class _ColumnFacts:
+    """What the model says of one field's column, for every per-column DTO rule."""
+
+    primary_key: bool
+    """Whether the column is the model's primary key."""
+    secret_class: type[SecretStr] | type[SecretBytes] | None
+    """The secret type the column holds, or `None`."""
+    nullable: bool
+    """Whether the column may hold `NULL`."""
+    generated_from: frozenset[str] | None
+    """The columns a generated column reads; `None` for a column a client sets."""
+
+
+def _column_facts(model: type[Model], name: str) -> _ColumnFacts:
+    """Return the column facts of the field `name`, the one lookup every rule reads.
+
+    Each fact is derived from the field and its `Field()` options by the
+    functions the schema compile derives it with, keyed by the field's name.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+    """
+    field_info = model.model_fields[name]
+    # Not read from __ferro_columns__: it is keyed by a field's alias, and built
+    # without an aliased field's options, until #1056 keys it by field name.
+    declared = model.__ferro_fields__.get(name)
+    primary_key = bool(getattr(declared, "primary_key", False))
+    explicit = getattr(declared, "nullable", None)
+    return _ColumnFacts(
+        primary_key=primary_key,
+        secret_class=secret_class_from_annotation(field_info.annotation),
+        nullable=_derive_nullable(
+            explicit=explicit if isinstance(explicit, bool) else None,
+            primary_key=primary_key,
+            allows_none=annotation_allows_none(field_info.annotation),
+        ),
+        generated_from=model.__ferro_generated__.get(name),
+    )
 
 
 def _relation_fix(
@@ -676,24 +842,22 @@ def _relation_fix(
     return f"list its foreign-key column {foreign_key} instead"
 
 
-_INPUT_VALIDATOR_MODES: dict[
-    str, type[BeforeValidator] | type[PlainValidator] | type[WrapValidator]
-] = {
-    "before": BeforeValidator,
-    "plain": PlainValidator,
-    "wrap": WrapValidator,
-}
-
-
 def column(model: type[Model], name: str) -> Any:
     """Return a model field's definition with its database options left behind.
 
     A generated DTO class points each field at the model through this call,
-    so a constraint, a default, an `Annotated` validator or serializer, or a
-    `@field_validator` the model has over the field (one from a mixin
-    included) is read from the model when the generated file is imported.
-    A required field uses it inside `Annotated`, a defaulted one as the
-    default. A model validator is never carried.
+    so the field's type checks, its constraints (`max_length=120`, an
+    `annotated_types` bound, `StringConstraints`) and its default are read
+    from the model when the generated file is imported. A DTO checks the
+    shape of a request and the model checks the rules of a row, so no
+    function that validates, transforms or serializes a value is carried:
+    not a `@field_validator`, `@model_validator` or `@field_serializer`,
+    and not an `AfterValidator`, `BeforeValidator`, `WrapValidator`,
+    `PlainValidator`, `PlainSerializer` or `WrapSerializer` in the column's
+    `Annotated` metadata or inside a `type` alias it names. Each validator
+    runs once, on the model, when the row is built or patched, and a
+    serializer is carried by a read DTO alone. A required field uses this call inside `Annotated`, a
+    defaulted one as the default.
 
     Args:
         model: The model that declares the field.
@@ -701,8 +865,8 @@ def column(model: type[Model], name: str) -> Any:
 
     Returns:
         A new `FieldInfo` built from the model's field, without the
-            options `Field()` keeps for the database, and with the model's
-            field validators over it appended.
+            options `Field()` keeps for the database and without its
+            validator and serializer functions.
 
     Raises:
         KeyError: `model` has no field called `name`.
@@ -738,43 +902,22 @@ def column(model: type[Model], name: str) -> Any:
 
 
 def _carried_metadata(model: type[Model], name: str) -> list[Any]:
-    """The field's metadata without its database options, then the model's validators over it."""
-    metadata = [
+    """The field's metadata a write or update DTO field carries: its constraints alone."""
+    return [
         item
         for item in model.model_fields[name].metadata
-        if not isinstance(item, FerroField)
+        if not isinstance(item, FerroField) and _WRITE.keeps(item)
     ]
-    for validator in _carried_validators(model, name).values():
-        info = validator.info
-        if info.mode == "after":
-            metadata.append(AfterValidator(validator.func))
-        else:
-            metadata.append(
-                _INPUT_VALIDATOR_MODES[info.mode](
-                    validator.func,
-                    json_schema_input_type=info.json_schema_input_type,
-                )
-            )
-    return metadata
-
-
-def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
-    """The model's `@field_validator`s over the field, by method name, as a write or update field carries them."""
-    return {
-        key: validator
-        for key, validator in model.__pydantic_decorators__.field_validators.items()
-        if name in validator.info.fields or "*" in validator.info.fields
-    }
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:
     """Return a digest of the source `ferro dto sync` writes for `dtos`.
 
-    The digest is taken over the generated file's text apart from its last
-    line, which holds the digest. So it changes exactly when a line of the
+    The digest is taken over the generated file's text apart from the
+    `require_current` call that holds it and the comment above that call. So it changes exactly when a line of the
     file would: a DTO's name, kind, model, order or columns, a field's type,
     whether it is required, a nested target and whether it may be `None`,
-    or the field validators the file says it runs. A constraint or a default
+    or the field serializer a read field says it sends through. A constraint or a default
     value is read from the model at import, so changing one changes no line
     and needs no new file.
 
@@ -789,12 +932,12 @@ def fingerprint(dtos: Iterable[Dto]) -> str:
         DtoRefusal: A DTO cannot be written as source; the message names
             the fix.
     """
-    from ._dto_source import _source_digest
+    from ._dto_source import source_digest
 
-    return _source_digest(list(dtos))
+    return source_digest(list(dtos))
 
 
-def _module_dtos(module_name: str) -> list[Dto]:
+def module_dtos(module_name: str) -> list[Dto]:
     """Return the DTOs a models module's models declare, in the order its file lists them.
 
     Args:
@@ -820,8 +963,10 @@ def _module_dtos(module_name: str) -> list[Dto]:
 def require_current(module_name: str, fingerprint: str) -> None:
     """Refuse a generated file whose models' DTOs no longer give its fingerprint.
 
-    `ferro dto sync` ends each generated file with this call, so a class
-    written from an older declaration never serves a request.
+    `ferro dto sync` writes this call right after each generated file's
+    header, ahead of its imports, so a file written from an older
+    declaration is refused before it imports a model or builds a class, and
+    never serves a request. It imports the models module itself.
 
     Args:
         module_name: The models module the file was written from.
@@ -833,12 +978,13 @@ def require_current(module_name: str, fingerprint: str) -> None:
             or it declares none any more; the message names the file and
             `ferro dto sync`.
     """
-    from ._dto_source import _dtos_path
+    from ._dto_source import dtos_path
 
-    dtos = _module_dtos(module_name)
+    importlib.import_module(module_name)
+    dtos = module_dtos(module_name)
     if dtos and _fingerprint_of(dtos) == fingerprint:
         return
-    generated = _dtos_path(module_name)
+    generated = dtos_path(module_name)
     if not dtos:
         raise ImportError(
             f"{generated} was written from the DTOs declared in {module_name}, "
@@ -887,8 +1033,8 @@ def update_column(model: type[Model], name: str) -> Any:
     A generated update class types each field `<type> | None` and points it
     at the model through this call, so a field the client leaves out is
     unset. A null clears a nullable column. For a column the model declares
-    non-nullable, the field refuses a null before any validator carried from
-    the model sees it, and its JSON schema has no `null`.
+    non-nullable, the field refuses a null, and its JSON schema has no
+    `null`.
 
     Args:
         model: The model that declares the field.
@@ -932,7 +1078,7 @@ def update_column(model: type[Model], name: str) -> Any:
         ```
     """
     metadata = _carried_metadata(model, name)
-    if not model.__ferro_columns__[name].nullable:
+    if not _column_facts(model, name).nullable:
         # Last in the metadata, so the outermost validator: it runs first.
         metadata.append(_NotNull())
     return _rebuilt(
@@ -1036,7 +1182,161 @@ def serializers(model: type[Model], name: str) -> Any:
     return FieldInfo.from_annotation(annotated)
 
 
+def _carried_serializer(model: type[Model], name: str) -> str | None:
+    """The name of the model's `@field_serializer` that sends the field, if any.
+
+    Pydantic sends a field through the last field serializer declared over
+    it, by name or by `"*"`, so a read field carries that one.
+    """
+    names = [
+        key
+        for key, serializer in model.__pydantic_decorators__.field_serializers.items()
+        if name in serializer.info.fields or "*" in serializer.info.fields
+    ]
+    return names[-1] if names else None
+
+
+def serializer_of(model: type[Model], name: str) -> Any:
+    """Return the model's `@field_serializer` over a field, for a read DTO's field.
+
+    A generated read class types a field the model sends through a field
+    serializer `Annotated[<type>, serializer_of(Model, "name")]`, so the DTO
+    sends the value the way the model does. A serializer that takes `self`
+    may read columns the DTO does not hold, so it is refused.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        An `Annotated` item that sends the field through the model's field
+            serializer.
+
+    Raises:
+        KeyError: The model declares no field serializer over `name`.
+        DtoRefusal: The serializer takes `self`; the message names the fix.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from typing import Annotated
+
+        from pydantic import BaseModel, field_serializer
+
+        from ferro import Field, Model
+        from ferro.dto import serializer_of
+
+
+        class Lamp(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            watts: int
+
+            @field_serializer("watts")
+            @staticmethod
+            def show_watts(watts: int) -> str:
+                return f"{watts} W"
+
+
+        class LampRead(BaseModel):
+            watts: Annotated[int, serializer_of(Lamp, "watts")]
+
+
+        assert LampRead(watts=40).model_dump() == {"watts": "40 W"}
+        ```
+    """
+    carried = _carried_serializer(model, name)
+    if carried is None:
+        raise KeyError(f"{model.__name__} declares no field serializer over {name}")
+    serializer = model.__pydantic_decorators__.field_serializers[carried]
+    if _takes_instance(serializer):
+        raise DtoRefusal(_instance_serializer_refusal(model, name, carried))
+    info = serializer.info
+    kind = WrapSerializer if info.mode == "wrap" else PlainSerializer
+    return kind(serializer.func, return_type=info.return_type, when_used=info.when_used)
+
+
+def _takes_instance(serializer: Any) -> bool:
+    """Whether a field serializer receives the instance, as pydantic reads it: a first parameter named `self`."""
+    try:
+        parameters = list(inspect.signature(serializer.func).parameters)
+    except (TypeError, ValueError):
+        return False
+    return bool(parameters) and parameters[0] == "self"
+
+
+def _instance_serializer_refusal(model: type[Model], name: str, method: str) -> str:
+    """Why a read DTO cannot carry a field serializer that receives the instance, and the fix."""
+    return (
+        f"{model.__name__}.{method} sends {name} and receives the instance as "
+        "self, so it may read a column the read DTO does not list; write it "
+        "without self, as a @staticmethod taking the value, or put the "
+        f"serializer in the column's type, as `{name}: Annotated[<type>, "
+        "PlainSerializer(<function>)]`"
+    )
+
+
 _SERIALIZERS = (PlainSerializer, WrapSerializer)
+
+_VALIDATORS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """What a DTO kind keeps of a column's `Annotated` items, and how its refusals say so."""
+
+    keeps: Callable[[Any], bool]
+    """Whether a field of this kind keeps an `Annotated` item."""
+    left: str
+    """What the kind leaves behind, as a refusal names it."""
+    dto: str
+    """The kind, as a refusal names it."""
+    fix: str
+    """Where the left-behind item goes instead, as a refusal says it."""
+
+
+_READ = _Kind(
+    keeps=lambda item: isinstance(item, _SERIALIZERS),
+    left="a constraint",
+    dto="a read DTO",
+    fix="check the rule in a field validator on the model",
+)
+"""A read field checks types only and keeps the serializers, which say how a value is sent."""
+
+_WRITE = _Kind(
+    keeps=lambda item: not isinstance(item, (*_VALIDATORS, *_SERIALIZERS)),
+    left="a validator or serializer",
+    dto="a write or update DTO",
+    fix="put the function on the model's field, as `Annotated[<alias>, "
+    "AfterValidator(<function>)]`",
+)
+"""A write or update field checks a request's shape: its constraints, no user function."""
+
+
+def _write_type(model: type[Model], name: str) -> Any:
+    """Return the type a write or update DTO gives a column.
+
+    The one decision of what such a field checks: the column's type with
+    every validator and serializer function left behind, at any depth, its
+    constraints kept. A `type` alias keeps its name when it holds no such
+    function.
+
+    Raises:
+        DtoRefusal: Leaving the function behind leaves a constraint inside
+            the type, which the generated file cannot spell; the message
+            names the fix.
+    """
+    declared = model.model_fields[name]
+    where = f"{model.__name__}.{name}"
+    written = _type_only(declared.annotation, where, frozenset(), set(), _WRITE)
+    if written != declared.annotation and _serializer_sets(written):
+        raise DtoRefusal(
+            f"{where}: the field's type {declared.annotation!r} holds a validator "
+            "or serializer beside a constraint, and a write or update DTO keeps "
+            "the constraint without the function; give the constraint its own "
+            "`type` statement, as `type Title = Annotated[str, "
+            "StringConstraints(max_length=120)]`, and put the function on the "
+            "model's field, as `title: Annotated[Title, AfterValidator(<function>)]`"
+        )
+    return written
 
 
 def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
@@ -1056,11 +1356,11 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
-    read = _type_only(declared.annotation, where, frozenset(), set())
+    read = _type_only(declared.annotation, where, frozenset(), set(), _READ)
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
-    if name == model.__ferro_pk__:
+    if _column_facts(model, name).primary_key:
         read = _without_none(read, where)
     found = _serializer_sets(read)
     if any(serializers != found[0] for serializers in found):
@@ -1075,9 +1375,9 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
 
 
 def _type_only(
-    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any]
+    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any], kind: _Kind
 ) -> Any:
-    """`annotation` with every `Annotated` item but a serializer left behind, at any depth.
+    """`annotation` with every `Annotated` item `kind` does not keep left behind, at any depth.
 
     A `type` alias, generic or not, is expanded with its arguments; it is
     returned by name only when nothing in the expansion was left behind.
@@ -1094,29 +1394,28 @@ def _type_only(
             if param.has_default()
         ]
         if all(
-            _type_only(part, where, inside, recursed) == part
+            _type_only(part, where, inside, recursed, kind) == part
             for part in (alias.__value__, *args, *defaults)
         ):
             return annotation
         if alias in recursed:
             raise DtoRefusal(
                 f"{where}: the type alias {alias.__name__} refers to itself and "
-                "holds a constraint, so a read DTO cannot write it without that "
-                f"constraint; declare `type {alias.__name__}` without it, and "
-                "check the rule in a field validator on the model"
+                f"holds {kind.left}, so {kind.dto} cannot write it without "
+                f"that; declare `type {alias.__name__}` without it, and "
+                f"{kind.fix}"
             )
-        return _type_only(_expand(alias, args, where), where, inside, recursed)
+        expanded = _expand(alias, args, where, f"to leave behind {kind.left} it holds")
+        return _type_only(expanded, where, inside, recursed, kind)
     origin = typing.get_origin(annotation)
     if origin is Annotated:
-        inner = _type_only(annotation.__origin__, where, seen, recursed)
-        kept = [
-            item for item in annotation.__metadata__ if isinstance(item, _SERIALIZERS)
-        ]
+        inner = _type_only(annotation.__origin__, where, seen, recursed, kind)
+        kept = [item for item in annotation.__metadata__ if kind.keeps(item)]
         return Annotated[inner, *kept] if kept else inner
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    rebuilt = tuple(_type_only(arg, where, seen, recursed) for arg in args)
+    rebuilt = tuple(_type_only(arg, where, seen, recursed, kind) for arg in args)
     if rebuilt == args:
         return annotation
     if origin in (typing.Union, types.UnionType):
@@ -1134,8 +1433,12 @@ def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...
     return None, ()
 
 
-def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> Any:
+def _expand(
+    alias: typing.TypeAliasType, args: tuple[Any, ...], where: str, why: str
+) -> Any:
     """The alias's value, each of its type parameters replaced by its own argument.
+
+    `why` says what the read DTO spells the value out for, in the refusal.
 
     Raises:
         DtoRefusal: The alias's parameters are not plain type variables
@@ -1154,7 +1457,7 @@ def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> A
             f"{where}: the type alias {alias.__name__}[{names}] is given "
             f"{len(args)} argument(s), and a read DTO spells its value out only "
             "when each parameter is a plain type variable given its own "
-            "argument, to leave behind the constraint it holds; spell the type "
+            f"argument, {why}; spell the type "
             f"out on the field, as {alias.__name__}'s value with each argument "
             "in place"
         )
@@ -1171,7 +1474,7 @@ def _without_none(annotation: Any, where: str) -> Any:
     """`annotation` without `None` among its union's members, looking through aliases."""
     alias, args = _alias(annotation)
     if alias is not None:
-        expanded = _expand(alias, args, where)
+        expanded = _expand(alias, args, where, "to take None out of the key's type")
         kept = _without_none(expanded, where)
         return annotation if kept == expanded else kept
     origin = typing.get_origin(annotation)

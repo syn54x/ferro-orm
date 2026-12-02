@@ -3,8 +3,14 @@
 # fmt: off
 # ruff: noqa
 
+from ferro.dto import require_current
+
+# Refuses this file, before it imports a model or builds a class, once sync
+# would write any other line of it differently.
+require_current("articles", "cf3667334447dc54")
+
 from articles import Article
-from ferro.dto import column, config, require_current, update_column
+from ferro.dto import column, config, update_column
 from pydantic import BaseModel, SecretStr
 from typing import Annotated
 
@@ -12,7 +18,6 @@ from typing import Annotated
 class ArticleWrite(BaseModel):
     model_config = config(Article, extra="forbid")
     __ferro_dto__ = (Article, "ArticleWrite")
-    # Runs Article's field validators: title_is_not_shouted on title
 
     title: Annotated[str, column(Article, "title")]
     token: Annotated[SecretStr, column(Article, "token")]
@@ -23,11 +28,6 @@ class ArticleWrite(BaseModel):
 class ArticleUpdate(BaseModel):
     model_config = config(Article, extra="forbid")
     __ferro_dto__ = (Article, "ArticleUpdate")
-    # Runs Article's field validators: title_is_not_shouted on title
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
-
-
-# Refuses this file once sync would write any line above differently.
-require_current("articles", "7cfa726d337785f1")

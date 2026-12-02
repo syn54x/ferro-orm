@@ -167,6 +167,80 @@ def test_a_two_field_model_validator_sees_the_whole_row():
     assert "low" in article.model_fields_set
 
 
+def _post_saved_before_a_rule_tightened() -> Model:
+    class Post(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = Field(max_length=5)
+        views: int = 0
+
+        @model_validator(mode="after")
+        def _views_need_a_title(self):
+            if self.views and not self.title:
+                raise ValueError("a post with views has a title")
+            return self
+
+    return Post.model_construct(id=1, title="Longer than five", views=0)
+
+
+def test_a_row_breaking_a_tightened_rule_is_refused_naming_the_column():
+    post = _post_saved_before_a_rule_tightened()
+
+    with pytest.raises(ValidationError) as refused:
+        post.patch({"views": 1})
+
+    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
+    assert (post.title, post.views) == ("Longer than five", 0)
+
+
+def test_a_row_breaking_a_tightened_rule_is_repaired_in_the_same_patch():
+    post = _post_saved_before_a_rule_tightened()
+
+    assert post.patch({"views": 1, "title": "Short"}) == {"views", "title"}
+    assert (post.title, post.views) == ("Short", 1)
+
+
+def test_a_sent_column_is_held_to_the_tightened_rule():
+    post = _post_saved_before_a_rule_tightened()
+
+    with pytest.raises(ValidationError) as refused:
+        post.patch({"title": "Still too long", "views": 1})
+
+    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
+
+
+def test_a_model_validator_reads_the_unsent_column():
+    post = _post_saved_before_a_rule_tightened()
+    post.__dict__["title"] = ""
+
+    with pytest.raises(ValidationError, match="a post with views has a title"):
+        post.patch({"views": 1})
+
+
+@pytest.mark.parametrize(
+    ("field", "what"),
+    [
+        ("patch", "the method that applies a partial update"),
+        ("dtos", "the method that returns the model's DTOs"),
+    ],
+)
+def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, what):
+    with pytest.raises(TypeError) as refusal:
+        type(
+            "Release",
+            (Model,),
+            {
+                "__module__": __name__,
+                "__annotations__": {"id": int | None, field: int},
+                "id": Field(default=None, primary_key=True),
+                field: 0,
+            },
+        )
+
+    assert str(refusal.value) == (
+        f"Release.{field}: {field} is {what} and cannot be a field. Rename the field."
+    )
+
+
 def test_an_empty_patch_changes_nothing():
     m = _declare()
     article = _unsaved(m)
@@ -376,3 +450,17 @@ async def test_a_sent_retired_label_is_refused(db_url, label):
             "retired_enum_label"
         ]
         assert _state(ticket) == before
+
+
+def test_a_model_with_a_retired_label_validates_under_any_context():
+    class Ticket(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        status: TicketStatus = TicketStatus.OPEN
+
+    request_state = SimpleNamespace(user="ada")
+
+    ticket = Ticket.model_validate({"id": 1, "status": "open"}, context=request_state)
+
+    assert ticket.status is TicketStatus.OPEN
+    with pytest.raises(ValidationError, match="retired"):
+        Ticket.model_validate({"id": 2, "status": "canceled"}, context=[1])

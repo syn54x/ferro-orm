@@ -109,8 +109,14 @@ GENERATED = """\
 # fmt: off
 # ruff: noqa
 
+from ferro.dto import require_current
+
+# Refuses this file, before it imports a model or builds a class, once sync
+# would write any other line of it differently.
+require_current("blog.models", "0e2dd598843c5518")
+
 from blog.models import Article, Author
-from ferro.dto import column, config, nested, require_current, update_column
+from ferro.dto import column, config, nested, update_column
 from pydantic import BaseModel
 from typing import Annotated
 
@@ -148,10 +154,6 @@ class ArticleUpdate(BaseModel):
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
-
-
-# Refuses this file once sync would write any line above differently.
-require_current("blog.models", "6369d88c83d931dd")
 # --8<-- [end:generated]
 """
 GENERATED = "".join(GENERATED.splitlines(keepends=True)[1:-1])

@@ -11,9 +11,11 @@ class ArticleWrite(BaseModel):
 ```
 
 The file holds what a type checker reads: each class's name, its fields in
-the lambda's order, their types, and which are required. Every rule is read
-from the model at import, through `ferro.dto.column` (`ferro.dto.update_column`
-in an update class) and `ferro.dto.config`. A read class checks types only:
+the lambda's order, their types, and which are required. Each field's type
+checks and constraints are read from the model at import, through
+`ferro.dto.column` (`ferro.dto.update_column` in an update class) and
+`ferro.dto.config`; no validator function is carried, since the model runs
+every validator once, on the whole row. A read class checks types only:
 `config(Article, kind="read")` leaves out every setting that constrains or
 changes a value, and each field is required, typed as `ferro.dto` decides
 (no constraint at any depth, the key without `None`), with a serializer on
@@ -25,31 +27,32 @@ bytes.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import enum
 import hashlib
+import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import re
 import sys
 import types
 import typing
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .dto import (
-    FERRO_DTOS,
+    DTOS_SUFFIX,
     Dto,
     DtoColumn,
+    DtoNested,
     DtoRefusal,
-    _carried_validators,
-    _module_dtos,
-    _nested_target,
-    _read_type,
+    module_dtos,
 )
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
-
-DTOS_SUFFIX = "_dtos"
-"""What a models module's name gains to name its generated module."""
 
 _HEADER = """\
 # Written by `ferro dto sync` from the DTOs declared in {module}. Do not edit
@@ -77,14 +80,22 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        DtoRefusal: A declaration is refused, or two DTOs of one module would
-            share a class name; the message names the fix.
+        DtoRefusal: A declaration is refused, or a file sync did not write
+            stands where a module's DTOs go; the message names the fix.
     """
-    return {
-        _dtos_path(module): render_module(module, dtos)
+    planned = {
+        dtos_path(module): render_module(module, dtos)
         for module, dtos in _declared(settings).items()
         if dtos
     }
+    for path in planned:
+        if path.exists() and not _is_generated(path):
+            raise DtoRefusal(
+                f"{path} was not written by `ferro dto sync`, and sync writes the "
+                f"DTOs its models module declares there; move or rename it, so "
+                f"sync can write that file without losing yours"
+            )
+    return planned
 
 
 def leftover_files(settings: FerroSettings) -> list[Path]:
@@ -106,7 +117,7 @@ def leftover_files(settings: FerroSettings) -> list[Path]:
         DtoRefusal: A declaration is refused; the message names the fix.
     """
     paths = (
-        _dtos_path(module)
+        dtos_path(module)
         for module, dtos in _declared(settings).items()
         if not dtos and getattr(sys.modules.get(module), "__file__", None)
     )
@@ -149,7 +160,7 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
 
 
 _FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
-"""The call that ends a generated file, holding the fingerprint it was written from."""
+"""The call after a generated file's header, holding the fingerprint it was written from."""
 
 
 def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
@@ -157,11 +168,75 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
     if not settings.databases:
         settings.database()  # raises the refusal that says where it searched
     modules: dict[str, None] = {}
-    for database in settings.databases.values():
-        models = database.import_models()
-        modules.update(dict.fromkeys(database.models))
-        modules.update(dict.fromkeys(model.__module__ for model in models))
-    return {module: _module_dtos(module) for module in modules}
+    with _current_dtos():
+        for database in settings.databases.values():
+            models = database.import_models()
+            modules.update(dict.fromkeys(database.models))
+            modules.update(dict.fromkeys(model.__module__ for model in models))
+    return {module: module_dtos(module) for module in modules}
+
+
+@contextlib.contextmanager
+def _current_dtos() -> Iterator[None]:
+    """While the models are imported, a generated module is what sync would write now.
+
+    The application the models live in may import its generated files on
+    the way to the models (a package `__init__` that imports its routes,
+    which import `app.models_dtos`). The file on disk may be stale, which
+    refuses its import, or not written yet, so sync and check could not
+    run. Within this block an import of a generated file, or of a missing
+    `<module>_dtos` beside a models module, runs the source sync would
+    write from the current declarations instead, so code that reads the
+    classes at import sees the classes sync is about to write. The modules
+    it ran are removed after the block, so a later import reads the disk.
+    """
+    finder = _CurrentDtosFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in finder.made:
+            sys.modules.pop(name, None)
+
+
+class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Finds a generated module and runs the source sync would write for it."""
+
+    def __init__(self) -> None:
+        self.made: list[str] = []
+        """Each module this finder ran, to remove when the import is done."""
+
+    def find_spec(
+        self, fullname: str, path: Any, target: Any = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if not fullname.endswith(DTOS_SUFFIX):
+            return None
+        on_disk = importlib.machinery.PathFinder.find_spec(fullname, path)
+        origin = on_disk.origin if on_disk is not None else None
+        if origin is not None and not _is_generated(Path(origin)):
+            return None
+        models = fullname.removesuffix(DTOS_SUFFIX)
+        if origin is None and importlib.util.find_spec(models) is None:
+            return None
+        return importlib.util.spec_from_loader(fullname, self, origin=origin)
+
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> None:
+        return None
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        name = module.__name__
+        models = name.removesuffix(DTOS_SUFFIX)
+        importlib.import_module(models)
+        dtos = module_dtos(models)
+        if not dtos:
+            raise ModuleNotFoundError(
+                f"No module named {name!r}: {models} declares no DTO", name=name
+            )
+        self.made.append(name)
+        source = render_module(models, dtos)
+        where = module.__spec__.origin if module.__spec__ else None
+        exec(compile(source, where or f"<{name}>", "exec"), module.__dict__)
 
 
 def _is_generated(path: Path) -> bool:
@@ -183,28 +258,33 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         The text of `<module_name>_dtos.py`.
 
     Raises:
-        DtoRefusal: Two DTOs share a class name, a DTO is named as a model,
-            or a field's type cannot be written as source; the message names
-            the fix.
+        DtoRefusal: A field's type cannot be written as source; the message
+            names the fix.
     """
-    body, require = _source(module_name, dtos)
-    digest = _digest(body)
-    return f'{body}\n\n{_CURRENT_NOTE}{require}("{module_name}", "{digest}")\n'
+    header, imports, rest = _source(module_name, dtos)
+    digest = _digest(header + imports + rest)
+    check = f'{_CURRENT_NOTE}require_current("{module_name}", "{digest}")'
+    return f"{header}\n{_CHECK_IMPORT}\n{check}\n\n{imports}\n\n{rest}"
 
 
-def _source_digest(dtos: list[Dto]) -> str:
-    """The digest of the file `dtos` give, as its last line holds it."""
+def source_digest(dtos: list[Dto]) -> str:
+    """The digest of the file `dtos` give, as its `require_current` call holds it."""
     module_name = dtos[0].model.__module__ if dtos else ""
-    return _digest(_source(module_name, dtos)[0])
+    header, imports, rest = _source(module_name, dtos)
+    return _digest(header + imports + rest)
 
 
 def _digest(body: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
-def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
-    """The file's text but its last line, and how it spells `require_current`."""
-    _refuse_clashing_names(module_name, dtos)
+def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str, str]:
+    """The file's header, its imports, and its classes.
+
+    The `require_current` call stands after the header, ahead of the
+    imports, so a stale file is refused before it imports a model the
+    module no longer has or a class body reads a column that left it.
+    """
     imports = _Imports(
         {dto.name for dto in dtos}
         | {
@@ -217,20 +297,17 @@ def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
-    require = imports.need("ferro.dto", "require_current")
     late = imports.render_late()
-    body = "\n\n".join(
-        [
-            _HEADER.format(module=module_name) + "\n" + imports.render(),
-            *classes,
-            *([_LATE_NOTE + late] if late else []),
-        ]
-    )
-    return body, require
+    rest = "\n\n".join([*classes, *([_LATE_NOTE + late] if late else [])])
+    return _HEADER.format(module=module_name), imports.render(), rest
 
+
+_CHECK_IMPORT = "from ferro.dto import require_current\n"
+"""The import the staleness check runs on, ahead of every other import."""
 
 _CURRENT_NOTE = """\
-# Refuses this file once sync would write any line above differently.
+# Refuses this file, before it imports a model or builds a class, once sync
+# would write any other line of it differently.
 """
 
 _LATE_NOTE = """\
@@ -248,7 +325,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
-        *_validators_note(dto),
+        *_serializers_note(dto),
         "",
     ]
     for column in dto.columns:
@@ -256,13 +333,13 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         if dto.kind == "read":
             lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
             continue
-        annotation = imports.type(column.annotation, where)
+        annotation = imports.type(column.field_type, where)
         column_ = imports.need(
             "ferro.dto", "update_column" if dto.kind == "update" else "column"
         )
         reference = f'{column_}({model}, "{column.name}")'
         if dto.kind == "update":
-            if not _admits_none(column.annotation):
+            if not _admits_none(column.field_type):
                 annotation += " | None"
             lines.append(f"    {column.name}: {annotation} = {reference}")
         elif column.field.is_required():
@@ -270,54 +347,59 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
             lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
-    for relation, target in dto.nested.items():
-        lines.append(f"    {relation}: {_nested_field(dto, relation, target, imports)}")
+    for nested in dto.nested_fields:
+        lines.append(f"    {nested.name}: {_nested_field(dto, nested, imports)}")
     return "\n".join(lines) + "\n"
 
 
-def _validators_note(dto: Dto) -> list[str]:
-    """The comment naming the model's field validators a write or update class runs."""
-    if dto.kind == "read":
-        return []
-    carried = [
-        f"{validator} on {column.name}"
+def _serializers_note(dto: Dto) -> list[str]:
+    """The comment naming the model's field serializers a read class sends values through."""
+    sent = [
+        f"{column.field_serializer} on {column.name}"
         for column in dto.columns
-        for validator in _carried_validators(dto.model, column.name)
+        if column.field_serializer is not None
     ]
-    if not carried:
+    if not sent:
         return []
-    return [f"    # Runs {dto.model.__name__}'s field validators: {', '.join(carried)}"]
+    return [
+        f"    # Sends values through {dto.model.__name__}'s field serializers: "
+        + ", ".join(sent)
+    ]
 
 
-def _nested_field(dto: Dto, relation: str, target: str, imports: _Imports) -> str:
+def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
     """A nested field's source: the target's read DTO, quoted, as it may be defined later.
 
     A target in this module is a class of this file; one in another module
     is imported from that module's generated file at the end of this one.
     """
-    nests = f"{dto.model.__name__}.{FERRO_DTOS}[{dto.name!r}] nests {relation!r}"
-    to, nullable = _nested_target(dto.model, relation, nests, target)
     spelled = (
-        target
-        if to.__module__ == dto.model.__module__
-        else imports.late(to.__module__ + DTOS_SUFFIX, target)
+        nested.target
+        if nested.model.__module__ == dto.model.__module__
+        else imports.late(nested.model.__module__ + DTOS_SUFFIX, nested.target)
     )
     annotated = imports.need("typing", "Annotated")
     helper = imports.need("ferro.dto", "nested")
-    optional = " | None" if nullable else ""
-    reference = f'{helper}({imports.name(dto.model)}, "{relation}")'
+    optional = " | None" if nested.nullable else ""
+    reference = f'{helper}({imports.name(dto.model)}, "{nested.name}")'
     return f'{annotated}["{spelled}{optional}", {reference}]'
 
 
 def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     """A read field's source, as `ferro.dto` decides its type and serializers."""
-    annotation, kept = _read_type(dto.model, column.name)
+    annotation = column.field_type
     serializers = None
-    if kept:
+    if column.serializers:
         helper = imports.need("ferro.dto", "serializers")
         serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
     where = f"{dto.model.__name__}.{column.name}"
-    return imports.type(annotation, where, serializers=serializers)
+    written = imports.type(annotation, where, serializers=serializers)
+    if column.field_serializer is None:
+        return written
+    annotated = imports.need("typing", "Annotated")
+    helper = imports.need("ferro.dto", "serializer_of")
+    model = imports.name(dto.model)
+    return f'{annotated}[{written}, {helper}({model}, "{column.name}")]'
 
 
 def _admits_none(annotation: Any) -> bool:
@@ -328,40 +410,7 @@ def _admits_none(annotation: Any) -> bool:
     )
 
 
-def _refuse_clashing_names(module_name: str, dtos: list[Dto]) -> None:
-    """Refuse a DTO name used twice in the module, or equal to one of its models' names."""
-    from .models import Model
-
-    models = {dto.model.__name__: dto.model for dto in dtos}
-    module = sys.modules.get(module_name)
-    for value in vars(module).values() if module is not None else ():
-        if (
-            isinstance(value, type)
-            and issubclass(value, Model)
-            and value.__module__ == module_name
-        ):
-            models.setdefault(value.__name__, value)
-    first: dict[str, Dto] = {}
-    for dto in dtos:
-        declares = f"{dto.model.__name__}.__ferro_dtos__"
-        if dto.name in models:
-            raise DtoRefusal(
-                f"{declares} declares the DTO {dto.name!r}, the name of the model "
-                f"{module_name}.{dto.name}, and both are imported into "
-                f"{module_name}{DTOS_SUFFIX}; rename the DTO, as "
-                f"'{dto.model.__name__}{dto.kind.capitalize()}'"
-            )
-        earlier = first.setdefault(dto.name, dto)
-        if earlier is not dto:
-            raise DtoRefusal(
-                f"{declares} and {earlier.model.__name__}.__ferro_dtos__ both "
-                f"declare the DTO {dto.name!r}, and one module's DTOs are classes "
-                f"of one file, {module_name}{DTOS_SUFFIX}; rename one of them, as "
-                f"'{dto.model.__name__}{dto.kind.capitalize()}'"
-            )
-
-
-def _dtos_path(module_name: str) -> Path:
+def dtos_path(module_name: str) -> Path:
     """Where `<module_name>_dtos` imports from: beside the module, or beside its package."""
     source = Path(sys.modules[module_name].__file__ or "")
     if source.name == "__init__.py":

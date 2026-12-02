@@ -46,6 +46,7 @@ What a lambda may list depends on the kind:
 | a `SecretStr` or `SecretBytes` column | refused: it would read as stars | listed | listed |
 | a relation | refused: nest it with `nested=` | refused | refused |
 | a frozen field (`Field(frozen=True)`), or a column of a model whose `model_config` sets `frozen=True` | listed | listed | refused: an update never changes it |
+| a column the model sends through a `@field_serializer` that takes `self` | refused: the serializer may read a column the DTO does not list | listed, without the serializer | listed, without the serializer |
 
 A model `Invoice` whose `number` is declared `Field(frozen=True)`, and whose `InvoiceUpdate` lists `invoice.number`, is refused when its DTOs are read:
 
@@ -79,7 +80,7 @@ This is `blog/models_dtos.py` as sync writes it:
 --8<-- "docs/examples/dtos.py:generated"
 ```
 
-The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which are required. Every rule a field has is read from the model when the file is imported, through `column(Article, "title")`, `update_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title` and changing it needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
+The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which a write DTO requires. A read field is always present, and holds `None` only where the model's column is nullable. Every rule a field has is read from the model when the file is imported, through `column(Article, "title")`, `update_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title` and changing it needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
 
 `ferro dto check` writes nothing and exits 3 when sync would change a file, so CI catches a file someone forgot to regenerate. With every file current it prints:
 
@@ -95,7 +96,7 @@ If you take `summary` out of `ArticleUpdate` and do not run sync, check names th
 blog/models_dtos.py is stale: its models' DTOs changed since it was written; run `ferro dto sync`
 ```
 
-The file's last line, `require_current(...)`, holds a fingerprint of the declarations it was written from. Importing the stale file is refused too, so an old class never serves a request:
+The `require_current(...)` call ahead of the file's imports holds a fingerprint of the declarations it was written from. Importing the stale file is refused there, before it imports a model or builds a class, so an old class never serves a request, even after its model or one of its columns was renamed:
 
 <!-- prints: dtos.py:stale-import -->
 ```text
@@ -129,7 +130,7 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO runs the model's field validators over the fields it lists, and copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it treats input as the model does.
+A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it reads input as the model does. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type or inside a `type` alias it names. It carries no serializer either, since a serializer says how a value is sent out, so `body.model_dump()` holds the values the client sent. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
 
 ### Read DTOs
 
@@ -146,7 +147,7 @@ It prints:
 {"id":1,"title":"Notes on the Engine","summary":null,"author":{"id":1,"name":"Ada Lovelace"}}
 ```
 
-The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
+The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. A `@field_serializer` that takes `self` may read a column the DTO does not list, so such a column is refused in a read DTO: write the serializer as a `@staticmethod` that takes the value, or put a `PlainSerializer` in the column's `Annotated` type. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
 
 ### Update DTOs
 
@@ -175,7 +176,9 @@ title
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Because the whole row is validated, a model validator that compares two fields runs on a partial update too. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
+
+A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 
 `patch` takes an update DTO, whose fields that were set are the ones sent, or a plain mapping of column names to values, so a job or a command patches a row the same way a route does. It refuses a name an update may not change: a relation, the primary key, a generated column, a frozen field or a name that is no column:
 
@@ -188,6 +191,21 @@ It prints:
 <!-- prints: dtos.py:patch-refused -->
 ```text
 TypeError: patch() cannot write Article.id, the primary key: patch never changes a row's key. Drop 'id' from the sent fields.
+```
+
+A validator's refusal is raised by the constructor, `create()` or `patch()` inside your route, after the framework has accepted the body, as a `pydantic.ValidationError`. Map it to a 422 response in one exception handler, so a rule the model holds answers the client the way a malformed body does:
+
+```python {test=compile reason="needs FastAPI"}
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+app = FastAPI()
+
+
+@app.exception_handler(ValidationError)
+async def unprocessable(request: Request, error: ValidationError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": error.errors(include_url=False)})
 ```
 
 ## A DTO in a hand-written route

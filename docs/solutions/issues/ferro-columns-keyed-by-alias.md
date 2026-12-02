@@ -1,0 +1,50 @@
+---
+title: __ferro_columns__ is keyed by a field's alias, which hides the field
+type: issue
+tags: [python, pydantic, schema, gotcha, dto]
+related_files:
+  - src/ferro/columns.py
+  - src/ferro/dto.py
+related_issues: [1034, 1042, 1056]
+related_prs: [1055]
+captured: 2026-12-02
+---
+
+# `__ferro_columns__` is keyed by a field's alias, which hides the field
+
+**Problem:** `Model.__ferro_columns__[name]` looked up by a field's name misses
+a field declared with an alias, and the spec it holds for that field has
+lost the field's `Field()` options.
+
+**Takeaway:** a column is named after its field. Until #1056 makes the table
+say so, never read a per-field fact from `__ferro_columns__` by field name;
+derive it from the field and its options, as `ferro.dto._column_facts` does.
+
+```python
+class Account(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    token: SecretStr = Field(alias="tok")
+
+list(Account.__ferro_columns__)                     # ['id', 'tok']
+Account.__ferro_columns__["tok"].secret_class       # None: the secret is lost
+```
+
+`build_column_specs` walks `model_json_schema()["properties"]`, read with
+Pydantic's default `by_alias=True`, so each key is the field's validation
+alias, else its alias. It then reads the field's annotation and options by
+that key, finds nothing for an aliased field, and builds a spec without its
+secret class, `primary_key`, `unique` or `nullable` option. The table that
+`save()` writes names the field, so an aliased model does not save either.
+#1056 fixes the key on `main`.
+
+Within the DTO resolver every per-column rule (secret, key, nullability,
+generated column) reads `_column_facts`, which derives each fact from
+`model_fields[name]` and `__ferro_fields__[name]` with the compile's own
+functions (`secret_class_from_annotation`, `_derive_nullable`), so it is
+right whether the table is keyed by alias or by field name.
+
+## How to recognize
+
+A per-column rule that holds for `token: SecretStr` but not for
+`token: SecretStr = Field(alias="tok")`, or a bare `KeyError` naming a field
+from code that indexes `__ferro_columns__`.

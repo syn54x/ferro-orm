@@ -832,13 +832,19 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """Apply a partial update to the instance, validated as a whole row.
 
         The sent fields are merged into the instance's current values and the
-        result is validated through the model, so every field and model
-        validator sees a complete row. On success the sent fields are set and
-        the instance stays saved; on any refusal it is left as it was. Write
-        the change with `await instance.save(only=sent)`; an empty result
-        needs no save. The row is validated without calling `__init__`, as a
-        fetched row is built, so an `__init__` the model overrides does not
-        run.
+        whole row is validated through the model, so every field validator
+        and model validator runs once and sees every column. A row saved
+        before a rule was tightened is refused until the patch repairs it;
+        the error names the column. A value a validator derived, such as one
+        column computed from another, is not recomputed for a column the
+        patch does not send. An unsent column that holds a retired enum
+        label keeps it, since the patch does not write it.
+
+        On success the sent fields are set and the instance stays saved; on
+        any refusal it is left as it was. Write the change with
+        `await instance.save(only=sent)`; an empty result needs no save. The
+        row is validated without calling `__init__`, as a fetched row is
+        built, so an `__init__` the model overrides does not run.
 
         Args:
             sent: Column names mapped to their new values, or a Pydantic
@@ -855,8 +861,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a frozen field, a column of a frozen model
                 or no column of the model; the message names the field and
                 the fix.
-            ValidationError: The row with the sent fields merged in does not
-                validate.
+            ValidationError: A sent field breaks its field's rules, or the
+                row with the sent fields merged in breaks a model validator.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -887,7 +893,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             if name in self.__dict__ and name not in generated
         }
         # As `BaseModel.__init__` validates, since a custom `__init__` drops
-        # the context that says only the sent columns are written.
+        # the context that says which columns the patch writes.
         validated = model_cls.__new__(model_cls)
         model_cls.__pydantic_validator__.validate_python(
             row | values,
