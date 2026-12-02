@@ -4,7 +4,7 @@
 # ruff: noqa
 
 from articles import Article
-from ferro.dto import column, config
+from ferro.dto import column, config, update_column
 from pydantic import BaseModel, SecretStr
 from typing import Annotated
 
@@ -17,3 +17,11 @@ class ArticleWrite(BaseModel):
     token: Annotated[SecretStr, column(Article, "token")]
     tags: list[str] = column(Article, "tags")
     slug: str = column(Article, "slug")
+
+
+class ArticleUpdate(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleUpdate")
+
+    title: str | None = update_column(Article, "title")
+    summary: str | None = update_column(Article, "summary")

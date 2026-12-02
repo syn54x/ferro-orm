@@ -557,16 +557,22 @@ DTO_PROJECT = FIXTURES / "dto_project"
 
 def test_a_generated_write_dto_passes_the_type_checker():
     """A generated write DTO's field reads as its own type, and the class
-    names a hand-written route's parameter with no ignore comment (#1038)."""
+    names a hand-written route's parameter with no ignore comment (#1038).
+    An update DTO's field of a `str` column reads as `str | None`, and the
+    class takes no argument (#1039)."""
     fixture = DTO_PROJECT / "good_dtos.py"
-    assert "ignore" not in fixture.read_text(encoding="utf-8")
+    source = fixture.read_text(encoding="utf-8")
+    assert "ignore" not in source
+    assert "ArticleUpdate()" in source
 
     result = _run_ty(fixture)
 
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     revealed = [line for line in result.stdout.splitlines() if "revealed-type" in line]
-    assert len(revealed) == 1 and revealed[0].endswith("`str`"), result.stdout
-    assert "Found 1 diagnostic" in result.stdout, result.stdout
+    assert len(revealed) == 2, result.stdout
+    assert revealed[0].endswith("`str`"), result.stdout
+    assert revealed[1].endswith("`str | None`"), result.stdout
+    assert "Found 2 diagnostics" in result.stdout, result.stdout
 
 
 def test_a_generated_write_dto_refuses_a_missing_field_and_an_unknown_keyword():

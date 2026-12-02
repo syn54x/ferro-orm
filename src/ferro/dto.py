@@ -5,29 +5,34 @@ lambda. `resolve` turns that declaration into `Dto` values and raises every
 refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
 
-A class `ferro dto sync` writes points at the model through `column` and
-`config`, so each field's rules and the model's settings are read from the
-model when the generated file is imported.
+A class `ferro dto sync` writes points at the model through `column` (or
+`update_column`) and `config`, so each field's rules and the model's
+settings are read from the model when the generated file is imported.
 """
 
 from __future__ import annotations
 
-import copy
 import difflib
+import inspect
 import keyword
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import (
     AfterValidator,
     BeforeValidator,
     ConfigDict,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
     PlainValidator,
     WrapValidator,
 )
+from pydantic import Field as PydanticField
 from pydantic.fields import FieldInfo
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
 from .base import FerroField, ForwardRelation
 from .columns import retired_clause
@@ -436,7 +441,7 @@ def column(model: type[Model], name: str) -> Any:
         name: The field's name on the model.
 
     Returns:
-        A copy of the model's `FieldInfo` for the field, without the
+        A new `FieldInfo` built from the model's field, without the
             options `Field()` keeps for the database, and with the model's
             field validators over it appended.
 
@@ -470,24 +475,157 @@ def column(model: type[Model], name: str) -> Any:
         ```
     """
     declared = model.model_fields[name]
-    carried = copy.copy(declared)
-    carried.metadata = [
-        item for item in declared.metadata if not isinstance(item, FerroField)
+    return _rebuilt(declared, _carried_metadata(model, name))
+
+
+def _carried_metadata(model: type[Model], name: str) -> list[Any]:
+    """The field's metadata without its database options, then the model's validators over it."""
+    metadata = [
+        item
+        for item in model.model_fields[name].metadata
+        if not isinstance(item, FerroField)
     ]
     for validator in model.__pydantic_decorators__.field_validators.values():
         info = validator.info
         if name not in info.fields and "*" not in info.fields:
             continue
         if info.mode == "after":
-            carried.metadata.append(AfterValidator(validator.func))
+            metadata.append(AfterValidator(validator.func))
         else:
-            carried.metadata.append(
+            metadata.append(
                 _INPUT_VALIDATOR_MODES[info.mode](
                     validator.func,
                     json_schema_input_type=info.json_schema_input_type,
                 )
             )
-    return carried
+    return metadata
+
+
+_FIELD_ATTRIBUTES = tuple(
+    name
+    for name in inspect.signature(PydanticField).parameters
+    if name in FieldInfo.__slots__
+)
+"""Every `Field()` argument a `FieldInfo` keeps as an attribute: its default, alias, title and the rest."""
+
+
+def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> FieldInfo:
+    """A new `FieldInfo` with `declared`'s attributes, `settings` over them, and `metadata`.
+
+    It is built through `Field()` and `FieldInfo.from_annotation`, never by
+    assigning onto a copy: a copy's assigned default is lost on some
+    Pydantic versions when the DTO class is built.
+    """
+    attributes = {name: getattr(declared, name) for name in _FIELD_ATTRIBUTES}
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[
+        Any, *metadata, PydanticField(**{**attributes, **settings})
+    ]
+    return FieldInfo.from_annotation(annotated)
+
+
+def update_column(model: type[Model], name: str) -> Any:
+    """Return a model field's definition for an update DTO, with no value by default.
+
+    A generated update class types each field `<type> | None` and points it
+    at the model through this call, so a field the client leaves out is
+    unset. A null clears a nullable column. For a column the model declares
+    non-nullable, the field refuses a null before any validator carried from
+    the model sees it, and its JSON schema has no `null`.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        What [`column`][ferro.dto.column] returns for the field, with no
+            default value, and refusing a null where the column is not
+            nullable.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from pydantic import BaseModel, ValidationError
+
+        from ferro import Field, Model
+        from ferro.dto import update_column
+
+
+        class Article(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            title: str
+            summary: str | None = None
+
+
+        class ArticleUpdate(BaseModel):
+            title: str | None = update_column(Article, "title")
+            summary: str | None = update_column(Article, "summary")
+
+
+        assert ArticleUpdate().model_dump(exclude_unset=True) == {}
+        assert ArticleUpdate(summary=None).model_fields_set == {"summary"}
+        try:
+            ArticleUpdate(title=None)
+        except ValidationError as refused:
+            assert refused.errors()[0]["loc"] == ("title",)
+        else:
+            raise AssertionError("a null title is refused")
+        ```
+    """
+    metadata = _carried_metadata(model, name)
+    if not model.__ferro_columns__[name].nullable:
+        # Last in the metadata, so the outermost validator: it runs first.
+        metadata.append(_NotNull())
+    return _rebuilt(
+        model.model_fields[name],
+        metadata,
+        default=PydanticUndefined,
+        # A factory, not `default=None`: the JSON schema then shows no
+        # default, since leaving a field out leaves the column as it was.
+        default_factory=_unset,
+        # The None an omitted field gets means "not sent", so no rule checks
+        # it, whatever the model says about validating defaults.
+        validate_default=False,
+    )
+
+
+def _unset() -> None:
+    """The value of an update field the client left out."""
+    return None
+
+
+class _NotNull:
+    """An update field's refusal of a null, for a column that is not nullable."""
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        return core_schema.no_info_before_validator_function(
+            _refuse_null, handler(source)
+        )
+
+    def __get_pydantic_json_schema__(
+        self, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        shown = handler(schema)
+        if {"type": "null"} not in shown.get("anyOf", ()):
+            return shown
+        kept = [item for item in shown["anyOf"] if item != {"type": "null"}]
+        rest = {key: value for key, value in shown.items() if key != "anyOf"}
+        return {**kept[0], **rest} if len(kept) == 1 else {"anyOf": kept, **rest}
+
+
+def _refuse_null(value: Any) -> Any:
+    if value is None:
+        raise PydanticCustomError(
+            "null_refused",
+            "Input should not be null: the column is not nullable, so leave the "
+            "field out to keep its value",
+        )
+    return value
 
 
 def config(model: type[Model], **settings: Any) -> ConfigDict:
