@@ -26,6 +26,7 @@ class Author(Model):
 
 
 class Article(Model):
+    # --8<-- [start:declaration]
     __ferro_dtos__ = {
         "ArticleRead": Read(
             lambda article: (article.id, article.title, article.summary),
@@ -36,6 +37,7 @@ class Article(Model):
         ),
         "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
     }
+    # --8<-- [end:declaration]
 
     id: Annotated[int | None, Field(primary_key=True)] = None
     title: Annotated[str, Field(max_length=120)]

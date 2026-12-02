@@ -24,6 +24,7 @@ class Author(Model):
 
 
 class Article(Model):
+    # --8<-- [start:declaration]
     __ferro_dtos__ = {
         "ArticleRead": Read(
             lambda article: (article.id, article.title, article.summary),
@@ -34,6 +35,7 @@ class Article(Model):
         ),
         "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
     }
+    # --8<-- [end:declaration]
 
     id: int | None = Field(default=None, primary_key=True)
     title: str = Field(max_length=120)
