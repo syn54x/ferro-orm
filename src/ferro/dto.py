@@ -933,10 +933,28 @@ def _field_validators(model: type[Model], name: str) -> dict[str, Any]:
 
 
 def _takes_info(validator: Any) -> bool:
-    """Whether a field validator takes an `info` argument, as pydantic reads its signature."""
-    from pydantic._internal._decorators import inspect_validator
+    """Whether a field validator takes an `info` argument, as pydantic reads its signature.
 
-    return inspect_validator(validator.func, mode=validator.info.mode, type="field")
+    Pydantic counts the required positional parameters, the first one always
+    (`cls` is already bound): a wrap validator takes `info` with three, any
+    other with two.
+    """
+    try:
+        parameters = inspect.signature(validator.func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        parameter
+        for parameter in parameters
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    required = [
+        parameter
+        for index, parameter in enumerate(positional)
+        if index == 0 or parameter.default is inspect.Parameter.empty
+    ]
+    return len(required) == (3 if validator.info.mode == "wrap" else 2)
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:
