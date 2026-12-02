@@ -17,7 +17,7 @@ from enum import StrEnum
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 import ferro
 from ferro import (
@@ -222,6 +222,60 @@ def test_patch_refuses_what_an_update_may_not_change(name, message):
 
     assert str(refused.value) == message
     assert _state(article) == before
+
+
+def test_patch_refuses_a_frozen_field_and_leaves_the_instance_unchanged():
+    class Article(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        slug: str = Field(frozen=True)
+        title: str = ""
+
+    article = Article(id=1, slug="old", title="Old")
+    before = _state(article)
+
+    with pytest.raises(TypeError) as refused:
+        article.patch({"title": "New", "slug": "new"})
+
+    assert str(refused.value) == (
+        "patch() cannot write Article.slug: it is a frozen field, which keeps "
+        "the value the instance was built with. Drop 'slug' from the sent fields."
+    )
+    assert _state(article) == before
+
+
+def test_patch_refuses_any_column_of_a_frozen_model_and_leaves_it_unchanged():
+    class Article(Model):
+        model_config = ConfigDict(frozen=True)
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+
+    article = Article(id=1, title="Old")
+    before = _state(article)
+
+    with pytest.raises(TypeError) as refused:
+        article.patch({"title": "New"})
+
+    assert str(refused.value) == (
+        "patch() cannot write Article.title: Article is a frozen model, whose "
+        "instances never change. Drop frozen=True from Article's model_config "
+        "to patch its rows."
+    )
+    assert _state(article) == before
+    assert article.patch({}) == frozenset()
+
+
+def test_a_frozen_field_on_a_frozen_model_is_refused_as_a_frozen_field():
+    class Article(Model):
+        model_config = ConfigDict(frozen=True)
+
+        id: int | None = Field(default=None, primary_key=True)
+        slug: str = Field(frozen=True)
+
+    article = Article(id=1, slug="old")
+
+    with pytest.raises(TypeError, match="Article.slug: it is a frozen field,"):
+        article.patch({"slug": "new"})
 
 
 def test_a_reverse_relation_is_refused_naming_the_fix():
