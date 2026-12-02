@@ -9,7 +9,7 @@ from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, field_validator
 
-from ferro import Field, Model, Write
+from ferro import Field, Model, Update, Write
 
 
 class Titled(BaseModel):
@@ -26,6 +26,7 @@ class Article(Titled, Model):
         "ArticleWrite": Write(
             lambda article: (article.title, article.token, article.tags, article.slug)
         ),
+        "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
     }
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -34,4 +35,5 @@ class Article(Titled, Model):
     title: str = Field(unique=True, max_length=120)
     tags: list[str] = Field(default_factory=list)
     token: SecretStr
+    summary: str | None = None
     featured: bool = False
