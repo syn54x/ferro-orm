@@ -572,6 +572,7 @@ from ferro import Field, Model, Read
 
 type Id[T] = T
 type Key = Id[int | None]
+type Maybe[T] = T | None
 
 
 class Article(Model):
@@ -587,8 +588,18 @@ class Article(Model):
         ("Id[int | None]", "int", "int"),
         ("Key", "int", "int"),
         ("Id[int] | None", "Id[int]", "Id[int]"),
+        ("Id[Id[int | None]]", "int", "int"),
+        ("Id[Id[int] | None]", "Id[int]", "Id[int]"),
+        ("Maybe[Maybe[int]]", "int", "int"),
     ],
-    ids=["generic-alias-given-none", "alias-of-that-alias", "generic-alias-or-none"],
+    ids=[
+        "generic-alias-given-none",
+        "alias-of-that-alias",
+        "generic-alias-or-none",
+        "alias-given-itself-given-none",
+        "alias-given-itself-or-none",
+        "optional-alias-given-itself",
+    ],
 )
 def test_a_key_through_a_generic_alias_reads_without_none(
     project: Path,
@@ -607,6 +618,37 @@ def test_a_key_through_a_generic_alias_reads_without_none(
     assert '"null"' not in json.dumps(ArticleRead.model_json_schema())
     with pytest.raises(ValidationError):
         ArticleRead.model_validate(SimpleNamespace(id=None))
+
+
+NESTED_ALIAS = """
+from typing import Annotated
+
+from annotated_types import Gt
+
+from ferro import Field, Model, Read
+
+type Id[T] = T
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.views,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    views: Id[Id[Annotated[int, Gt(0)]]] = 1
+"""
+
+
+def test_an_alias_given_itself_reads_without_the_constraint_its_argument_holds(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleRead = read_class(project, capsys, NESTED_ALIAS)
+    models = sys.modules["articles"]
+
+    (views,) = models.Article.dtos()["ArticleRead"].columns
+
+    assert views.field_type is int
+    assert "    views: int\n" in (project / "articles_dtos.py").read_text()
+    assert ArticleRead.model_validate(SimpleNamespace(views=0)).views == 0
 
 
 TWO_SERIALIZERS = """

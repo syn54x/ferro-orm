@@ -1406,9 +1406,10 @@ def _walk_write_field(model: type[Model], name: str) -> tuple[Any, _FieldNode]:
     The field's own `Annotated` items and the model's `@field_validator`s
     over it are the walk's outermost node. The field's own constraints are
     dropped when they apply to the node whose input type is taken: the field
-    itself, or its type through `None` and `type` aliases, as pydantic
-    pushes them; a node deeper inside, such as a container's item, leaves
-    them on the field.
+    itself, its type through `type` aliases, or any member of its union,
+    since pydantic checks the field's constraints after the union whichever
+    member took the value; a node deeper inside, such as a container's
+    item, leaves them on the field.
 
     Raises:
         DtoRefusal: Leaving the function behind leaves a constraint inside
@@ -1419,12 +1420,10 @@ def _walk_write_field(model: type[Model], name: str) -> tuple[Any, _FieldNode]:
     where = f"{model.__name__}.{name}"
     accepted = _node_input(_field_validators(model, name))
     if accepted is not _NO_INPUT_TYPE:
-        written = _type_only(accepted, where, frozenset(), set(), _INPUT)
+        written = _type_only(accepted, where, (), set(), _INPUT)
         return written, _FieldNode(took_input=True, input_type=accepted)
     field_node = _FieldNode()
-    written = _type_only(
-        declared.annotation, where, frozenset(), set(), _WRITE, field_node
-    )
+    written = _type_only(declared.annotation, where, (), set(), _WRITE, field_node)
     if written != declared.annotation and _annotated_items(written):
         raise DtoRefusal(
             f"{where}: the field's type {declared.annotation!r} holds a validator "
@@ -1455,7 +1454,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
     key = _FieldNode(drop_none=field_facts(model, name).primary_key)
-    read = _type_only(declared.annotation, where, frozenset(), set(), _READ, key)
+    read = _type_only(declared.annotation, where, (), set(), _READ, key)
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
@@ -1486,7 +1485,7 @@ class _FieldNode:
 def _type_only(
     annotation: Any,
     where: str,
-    seen: frozenset[Any],
+    seen: tuple[Any, ...],
     recursed: set[Any],
     rule: _ItemRule,
     field_node: _FieldNode | None = None,
@@ -1504,10 +1503,14 @@ def _type_only(
     """
     alias, args = _alias(annotation)
     if alias is not None:
-        if alias in seen:
+        # `seen` holds each alias with the arguments it was given while its
+        # value is walked, so only a value that names itself again meets
+        # itself: `Id[Id[int]]` walks `Id[int]` as a new node. Membership
+        # is by equality, since an `Annotated` item need not be hashable.
+        if annotation in seen:
             recursed.add(alias)
             return annotation
-        inside = seen | {alias}
+        inside = (*seen, annotation)
         defaults = [
             param.__default__
             for param in alias.__type_params__[len(args) :]
