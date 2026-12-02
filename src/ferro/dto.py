@@ -40,7 +40,7 @@ from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
 from ._unloaded import require_loaded
 from .base import FerroField, ForwardRelation, ReverseRelation
-from .columns import retired_clause
+from .columns import ColumnSpec, column_name, retired_clause
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
@@ -617,14 +617,15 @@ def _column(
             f"{listed}, but {model.__name__} has no column {name!r}.{hint} "
             f"List one of its columns: {', '.join(columns)}"
         )
-    if wrapper.kind != "read" and name in model.__ferro_generated__:
-        inputs = ", ".join(sorted(model.__ferro_generated__[name]))
+    facts = _column_facts(model, name)
+    if wrapper.kind != "read" and facts.generated_from is not None:
+        inputs = ", ".join(sorted(facts.generated_from))
         raise DtoRefusal(
             f"{listed}, a generated column the database computes from {inputs}, "
             f"which a client cannot set: {drop}, and list it in a Read DTO to "
             "send it out"
         )
-    if wrapper.kind == "update" and name == model.__ferro_pk__:
+    if wrapper.kind == "update" and facts.spec.primary_key:
         raise DtoRefusal(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
@@ -641,14 +642,39 @@ def _column(
             f"drop frozen=True from {model.__name__}'s model_config to update "
             "its rows"
         )
-    spec = model.__ferro_columns__.get(name)
-    secret = getattr(spec, "secret_class", None)
+    secret = facts.spec.secret_class
     if wrapper.kind == "read" and secret is not None:
         raise DtoRefusal(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
             f"as stars in place of its value: {drop}"
         )
     return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
+
+
+@dataclass(frozen=True)
+class _ColumnFacts:
+    """What the model says of one field's column, for every per-column DTO rule."""
+
+    spec: ColumnSpec
+    """The column's spec: whether it is the key, a secret, nullable."""
+    generated_from: frozenset[str] | None
+    """The columns a generated column reads; `None` for a column a client sets."""
+
+
+def _column_facts(model: type[Model], name: str) -> _ColumnFacts:
+    """Return the column facts of the field `name`, the one lookup every rule reads.
+
+    `__ferro_columns__` is keyed by column name, which for a field declared
+    with an alias is the alias, so the field's column is found through
+    `column_name`; `__ferro_generated__` is keyed by field name.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+    """
+    spec = model.__ferro_columns__[column_name(name, model.model_fields[name])]
+    return _ColumnFacts(
+        spec=spec, generated_from=model.__ferro_generated__.get(name)
+    )
 
 
 def _relation_fix(
@@ -932,7 +958,7 @@ def update_column(model: type[Model], name: str) -> Any:
         ```
     """
     metadata = _carried_metadata(model, name)
-    if not model.__ferro_columns__[name].nullable:
+    if not _column_facts(model, name).spec.nullable:
         # Last in the metadata, so the outermost validator: it runs first.
         metadata.append(_NotNull())
     return _rebuilt(
@@ -1060,7 +1086,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
-    if name == model.__ferro_pk__:
+    if _column_facts(model, name).spec.primary_key:
         read = _without_none(read, where)
     found = _serializer_sets(read)
     if any(serializers != found[0] for serializers in found):

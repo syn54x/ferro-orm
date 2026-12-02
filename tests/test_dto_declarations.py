@@ -420,6 +420,28 @@ def test_a_read_and_a_write_may_list_a_frozen_column(model_frozen):
     assert [c.name for c in dtos["ArticleWrite"].columns] == ["slug", "title"]
 
 
+@pytest.mark.parametrize(
+    "wrapper, column, says",
+    [
+        (Read(lambda account: (account.token,)), "token", "SecretStr"),
+        (Update(lambda account: (account.id,)), "id", "primary key"),
+    ],
+    ids=["secret-in-read", "key-in-update"],
+)
+def test_a_column_rule_holds_for_a_field_declared_with_an_alias(wrapper, column, says):
+    class Account(Model):
+        __ferro_dtos__ = {"AccountDto": wrapper}
+
+        id: int | None = Field(default=None, primary_key=True, alias="ident")
+        token: SecretStr = Field(alias="tok")
+
+    with pytest.raises(DtoRefusal) as caught:
+        Account.dtos()
+
+    assert f"account.{column}" in str(caught.value)
+    assert says in str(caught.value)
+
+
 def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():
     Article = _article(
         {

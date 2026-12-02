@@ -545,6 +545,51 @@ def foreign_key_ref(options: FerroField) -> ForeignKeyRef | None:
     )
 
 
+def column_name(field_name: str, field_info: Any) -> str:
+    """Return the name a field's column takes: the key Pydantic's JSON schema gives it.
+
+    `build_column_specs` keys `__ferro_columns__` by the schema's property
+    names, so a field declared with an alias (or under an alias generator)
+    has its column under that alias. Pydantic's validation-mode schema names
+    a property by the field's validation alias, else its alias: a string as
+    it is, the first one-name path of an `AliasChoices` or `AliasPath`, and
+    the field's own name otherwise.
+
+    Args:
+        field_name: The field's name on the model.
+        field_info: The model's `FieldInfo` for it.
+
+    Returns:
+        The key of the field's column in `__ferro_columns__`.
+    """
+    from pydantic import AliasChoices, AliasPath
+
+    alias = field_info.validation_alias
+    if alias is None:
+        alias = field_info.alias
+    if isinstance(alias, str):
+        return alias
+    paths = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    for path in paths:
+        if isinstance(path, str):
+            return path
+        if (
+            isinstance(path, AliasPath)
+            and len(path.path) == 1
+            and isinstance(path.path[0], str)
+        ):
+            return path.path[0]
+    return field_name
+
+
+def field_names_by_column(model_cls: type[Any]) -> dict[str, str]:
+    """Return each field's name keyed by its column's name, as `column_name` gives it."""
+    return {
+        column_name(name, info): name
+        for name, info in getattr(model_cls, "model_fields", {}).items()
+    }
+
+
 def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     """Build one `ColumnSpec` per schema property, in model-field order.
 
@@ -575,30 +620,35 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     except Exception:
         resolved_annotations = {}
 
+    # A property is named by the column; its field's facts are read by the
+    # field's own name, which differs for a field declared with an alias.
+    fields_by_column = field_names_by_column(model_cls)
+
     specs: dict[str, ColumnSpec] = {}
     for field_name, raw_prop in properties.items():
         if not isinstance(raw_prop, dict):
             continue
         prop = _resolve_nested_refs(schema, _resolve_ref(schema, raw_prop))
 
-        field_info = model_fields.get(field_name)
+        declared_name = fields_by_column.get(field_name, field_name)
+        field_info = model_fields.get(declared_name)
         extra = field_info.json_schema_extra if field_info is not None else None
         if extra is not None:
             # A dict as written; a callable by what it wrote into the schema.
             _refuse_options_in_schema_extra(
                 model_cls.__name__,
-                field_name,
+                declared_name,
                 extra if isinstance(extra, dict) else raw_prop,
             )
         ann = resolved_annotations.get(
-            field_name, field_info.annotation if field_info is not None else None
+            declared_name, field_info.annotation if field_info is not None else None
         )
         if isinstance(ann, str):
             ann = field_info.annotation if field_info is not None else None
         python_type = _scalar_part_of_annotation(ann) if ann is not None else None
 
         # The field options come from the field alone, never the JSON schema.
-        declared = declared_fields.get(field_name, _NO_FIELD_OPTIONS)
+        declared = declared_fields.get(declared_name, _NO_FIELD_OPTIONS)
 
         is_pk = bool(declared.primary_key)
         autoincrement = _derive_autoincrement(
@@ -628,7 +678,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         # the author-facing compatibility half only; the token half still runs.
         compat = not model_cls.__dict__.get("__ferro_historical__", False)
         db_type = validate_db_type_declaration(
-            field_name, declared.db_type, ann, check_compatibility=compat
+            declared_name, declared.db_type, ann, check_compatibility=compat
         )
         db_check = bool(declared.db_check)
 

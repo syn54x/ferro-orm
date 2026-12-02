@@ -27,6 +27,7 @@ from ..columns import (
     build_column_specs,
     build_relation_specs,
     build_reverse_specs,
+    field_names_by_column,
     primary_key_field_name,
     retired_column_specs,
 )
@@ -589,7 +590,10 @@ def compile_model_schema_ir(
     # Derive the PK fact (and run the at-most-one guard) before compile +
     # persist: a multi-PK model raises here, at class definition time, and
     # never persists an envelope or publishes specs.
-    pk_field = primary_key_field_name(model_name, specs)
+    pk_column = primary_key_field_name(model_name, specs)
+    # The key's field name, which a field declared with an alias does not
+    # share with its column.
+    pk_field = field_names_by_column(model_cls).get(pk_column, pk_column)
     column_names = frozenset(schema_specs)
     uniques = normalized_composite_uniques(model_cls, column_names)
     indexes = drop_overlap_with_uniques(

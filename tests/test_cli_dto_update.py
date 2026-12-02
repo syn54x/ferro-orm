@@ -221,3 +221,33 @@ def test_a_non_nullable_union_keeps_its_members_and_loses_null():
         "anyOf": [{"type": "integer"}, {"type": "string"}],
         "title": "Code",
     }
+
+
+ALIASED = """
+from ferro import Field, Model, Update
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleUpdate": Update(lambda article: (article.title,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(alias="headline", max_length=12)
+"""
+
+
+def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(textwrap.dedent(ALIASED))
+    code, _, err = sync(capsys)
+    assert code == 0, err
+
+    ArticleUpdate = importlib.import_module("articles_dtos").ArticleUpdate
+
+    assert ArticleUpdate(headline="On sorting").title == "On sorting"
+    assert ArticleUpdate().model_fields_set == set()
+    for value, kind in ((None, "null_refused"), ("x" * 13, "string_too_long")):
+        with pytest.raises(ValidationError) as refused:
+            ArticleUpdate(headline=value)
+        assert [error["loc"] for error in refused.value.errors()] == [("headline",)]
+        assert refused.value.errors()[0]["type"] == kind
