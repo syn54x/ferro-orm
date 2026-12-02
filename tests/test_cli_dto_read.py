@@ -360,6 +360,90 @@ def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
         assert setting not in ArticleRead.model_config
 
 
+GENERIC = """
+from typing import Annotated
+
+from pydantic import StringConstraints
+
+from ferro import Field, Model, Read
+
+type Title = Annotated[str, StringConstraints(max_length=120)]
+type Swap[K, V] = dict[V, K]
+type First[T, U] = list[T]
+type Const[T] = int
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleRead": Read(
+            lambda article: (
+                article.counts,
+                article.plain,
+                article.titled,
+                article.kept,
+                article.const,
+            )
+        ),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    counts: Swap[int, Title] = Field(default_factory=dict)
+    plain: First[int, str] = Field(default_factory=list)
+    titled: First[Title, int] = Field(default_factory=list)
+    kept: Const[int] = 0
+    const: Const[Title] = 0
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_generic_aliass_arguments_fill_its_own_parameters(
+    project: Path, capsys: pytest.CaptureFixture[str], db_url
+):
+    ArticleRead = read_class(project, capsys, GENERIC)
+    Article = sys.modules["articles"].Article
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        saved = await Article.create(counts={"draft": 1}, plain=[1], titled=["t"])
+    async with ferro.engines.session():
+        article = await Article.get(saved.id)
+
+    read = ArticleRead.model_validate(article)
+
+    assert (read.counts, read.plain, read.titled) == ({"draft": 1}, [1], ["t"])
+    old = "x" * 130
+    assert ArticleRead.model_validate(
+        SimpleNamespace(counts={old: 1}, plain=[], titled=[old], kept=0, const=0)
+    ).titled == [old]
+    text = (project / "articles_dtos.py").read_text()
+    for line in (
+        "counts: dict[str, int]",
+        "plain: First[int, str]",
+        "titled: list[str]",
+        "kept: Const[int]",
+        "const: int",
+    ):
+        assert f"    {line}\n" in text
+
+
+DEFAULTED = """
+from typing import Annotated
+
+from pydantic import StringConstraints
+
+from ferro import Field, Model, Read
+
+type Title = Annotated[str, StringConstraints(max_length=120)]
+type Labels[K, V = Title] = dict[K, V]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.labels,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    labels: Labels[str] = Field(default_factory=dict)
+"""
+
+
 KEY_ALIAS = """
 from ferro import Field, Model, Read
 
@@ -428,8 +512,13 @@ class Article(Model):
     [
         (TWO_SERIALIZERS, ["Article.prices", "two different serializers", "`type "]),
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
+        (DEFAULTED, ["Article.labels", "Labels", "spell"]),
     ],
-    ids=["two-different-serializers", "recursive-alias-with-a-constraint"],
+    ids=[
+        "two-different-serializers",
+        "recursive-alias-with-a-constraint",
+        "defaulted-parameter-with-a-constraint",
+    ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]

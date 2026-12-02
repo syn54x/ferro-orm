@@ -709,7 +709,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     if on_field:
         read = Annotated[read, *on_field]
     if name == model.__ferro_pk__:
-        read = _without_none(read)
+        read = _without_none(read, where)
     found = _serializer_sets(read)
     if any(serializers != found[0] for serializers in found):
         raise DtoRefusal(
@@ -735,9 +735,16 @@ def _type_only(
         if alias in seen:
             recursed.add(alias)
             return annotation
-        expanded = _expand(alias, args)
-        read = _type_only(expanded, where, seen | {alias}, recursed)
-        if read == expanded:
+        inside = seen | {alias}
+        defaults = [
+            param.__default__
+            for param in alias.__type_params__[len(args) :]
+            if param.has_default()
+        ]
+        if all(
+            _type_only(part, where, inside, recursed) == part
+            for part in (alias.__value__, *args, *defaults)
+        ):
             return annotation
         if alias in recursed:
             raise DtoRefusal(
@@ -746,7 +753,7 @@ def _type_only(
                 f"constraint; declare `type {alias.__name__}` without it, and "
                 "check the rule in a field validator on the model"
             )
-        return read
+        return _type_only(_expand(alias, args, where), where, inside, recursed)
     origin = typing.get_origin(annotation)
     if origin is Annotated:
         inner = _type_only(annotation.__origin__, where, seen, recursed)
@@ -775,30 +782,55 @@ def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...
     return None, ()
 
 
-def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...]) -> Any:
-    """The alias's value, with `args` in place of its type parameters."""
+def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> Any:
+    """The alias's value, each of its type parameters replaced by its own argument.
+
+    Raises:
+        DtoRefusal: The alias's parameters are not plain type variables
+            each given one argument (a `TypeVarTuple`, a `ParamSpec`, or a
+            parameter left to its default), so its value is not spelled out.
+    """
     value = alias.__value__
-    if not args:
+    params = alias.__type_params__
+    if not params:
         return value
+    if len(args) != len(params) or not all(
+        isinstance(param, typing.TypeVar) for param in params
+    ):
+        names = ", ".join(param.__name__ for param in params)
+        raise DtoRefusal(
+            f"{where}: the type alias {alias.__name__}[{names}] is given "
+            f"{len(args)} argument(s), and a read DTO spells its value out only "
+            "when each parameter is a plain type variable given its own "
+            "argument, to leave behind the constraint it holds; spell the type "
+            f"out on the field, as {alias.__name__}'s value with each argument "
+            "in place"
+        )
+    by_param = dict(zip(params, args, strict=True))
     if isinstance(value, typing.TypeVar):
-        return args[alias.__type_params__.index(value)]
-    return value[args]
+        return by_param[value]
+    needed = getattr(value, "__parameters__", ())
+    if not needed:
+        return value
+    return value[tuple(by_param[param] for param in needed)]
 
 
-def _without_none(annotation: Any) -> Any:
+def _without_none(annotation: Any, where: str) -> Any:
     """`annotation` without `None` among its union's members, looking through aliases."""
     alias, args = _alias(annotation)
     if alias is not None:
-        expanded = _expand(alias, args)
-        kept = _without_none(expanded)
+        expanded = _expand(alias, args, where)
+        kept = _without_none(expanded, where)
         return annotation if kept == expanded else kept
     origin = typing.get_origin(annotation)
     if origin is Annotated:
-        return Annotated[_without_none(annotation.__origin__), *annotation.__metadata__]
+        return Annotated[
+            _without_none(annotation.__origin__, where), *annotation.__metadata__
+        ]
     if origin not in (typing.Union, types.UnionType):
         return annotation
     members = tuple(
-        _without_none(arg)
+        _without_none(arg, where)
         for arg in typing.get_args(annotation)
         if arg is not type(None)
     )
