@@ -318,6 +318,29 @@ def test_a_file_whose_nested_targets_module_is_gone_is_refused_as_stale(
     assert "ferro dto sync" in imported.stderr
 
 
+def test_a_file_whose_own_models_module_is_gone_names_deleting_it(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    (project / "articles.py").unlink()
+
+    imported = subprocess.run(
+        [sys.executable, "-c", "import articles_dtos"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 1
+    assert "articles_dtos" in imported.stderr
+    assert "delete articles_dtos.py and stop importing it" in imported.stderr
+    assert "ferro dto sync" not in imported.stderr
+
+
 def _next_process(project: Path, **modules: str) -> None:
     """Rewrite models modules after a sync, as the next process would read them."""
     from ferro import clear_registry

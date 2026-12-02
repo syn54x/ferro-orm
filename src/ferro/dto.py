@@ -1016,6 +1016,15 @@ def require_current(module_name: str, fingerprint: str, *targets: str) -> None:
                 name == missing.name or name.startswith(missing.name + ".")
             ):
                 raise
+            generated = f"{module_name}{DTOS_SUFFIX}"
+            if name == module_name:
+                # Sync writes no file for a models module it cannot import.
+                raise ImportError(
+                    f"{generated} was written from the DTOs declared in "
+                    f"{module_name}, which no longer imports, so sync cannot "
+                    f"write it again; delete {generated.rsplit('.', 1)[-1]}.py "
+                    f"and stop importing it"
+                ) from missing
             raise ImportError(
                 f"{module_name}{DTOS_SUFFIX} is stale: it was written from models "
                 f"in {name}, which no longer imports; run `ferro dto sync` to "
