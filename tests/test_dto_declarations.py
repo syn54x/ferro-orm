@@ -614,9 +614,17 @@ def test_the_api_page_lists_the_three_wrappers_and_is_in_the_nav_once():
 
 
 def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
+    from pydantic import ValidationError, create_model
+
     from ferro.columns import field_facts
+    from ferro.dto import update_column
 
     class Account(Model):
+        __ferro_dtos__ = {
+            "AccountUpdate": Update(lambda account: (account.legacy, account.email)),
+            "AccountRead": Read(lambda account: (account.id,)),
+        }
+
         id: int | None = Field(default=None, primary_key=True)
         email: str
         nickname: str | None = None
@@ -624,6 +632,13 @@ def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
         token: SecretStr = SecretStr("")
 
     specs = Account.__ferro_columns__
+    dtos = Account.dtos()
+    legacy, email = dtos["AccountUpdate"].columns
+    AccountUpdate = create_model(
+        "AccountUpdate",
+        legacy=(legacy.field_type, update_column(Account, "legacy")),
+        email=(email.field_type, update_column(Account, "email")),
+    )
 
     for name in Account.model_fields:
         facts = field_facts(Account, name)
@@ -633,6 +648,19 @@ def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
             specs[name].secret_class,
         ), name
     assert [name for name in specs if specs[name].nullable] == ["nickname", "legacy"]
+    # The DTO side reads the same facts: the explicit nullable=True column
+    # takes a null, the non-nullable one refuses it.
+    assert specs["legacy"].nullable and AccountUpdate(legacy=None).legacy is None
+    assert not specs["email"].nullable
+    with pytest.raises(ValidationError):
+        AccountUpdate(email=None)
+    # The key reads without None.
+    assert specs["id"].primary_key and dtos["AccountRead"].columns[0].field_type is int
+    # The secret is refused in a read DTO.
+    assert specs["token"].secret_class is SecretStr
+    Account.__ferro_dtos__ = {"AccountRead": Read(lambda account: (account.token,))}
+    with pytest.raises(DtoRefusal, match="SecretStr"):
+        Account.dtos()
 
 
 @pytest.mark.parametrize(
