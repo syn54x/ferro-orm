@@ -40,9 +40,8 @@ secret class, `primary_key`, `unique` or `nullable` option. The table that
 The DTO resolver and the schema compile read one derivation of a column's
 key, nullability and secret type: `ferro.columns.field_facts`, by field name.
 `build_column_specs` calls it for each column it compiles, and every
-per-column DTO rule (secret, key, nullability) reads it through
-`ferro.dto._column_facts`, which adds only the generated-column inputs. Asked
-by field name, it gives an aliased field its declared options, whatever
+per-column DTO rule (secret, key, nullability) calls it directly. Asked by
+field name, it gives an aliased field its declared options, whatever
 `__ferro_columns__` is keyed by.
 
 ## How to recognize
