@@ -1,0 +1,201 @@
+"""`Article.dtos()`: a model's declared DTOs, resolved and read back as data."""
+
+import re
+from pathlib import Path
+
+import pytest
+from pydantic import SecretBytes, SecretStr
+
+import ferro
+from ferro import Field, Forward, Model, Read, Relation, Update, Write, fn
+from ferro.dto import Dto, DtoColumn
+
+_REPO = Path(__file__).resolve().parents[1]
+_CITATION = re.compile(r"ADR-\d+|#\d+")
+
+
+def _article(dtos: dict) -> type[Model]:
+    class Author(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str
+
+    class Article(Model):
+        __ferro_dtos__ = dtos
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        body: str = ""
+        title_length: int = Field(generated=lambda article: fn.length(article.title))
+        token: SecretStr = SecretStr("")
+        signature: SecretBytes = SecretBytes(b"")
+        summary: str | None = Field(default=None, retired=True)
+        author_id: int = Field(foreign_key=Author)
+
+        author: Relation[Author] = Forward("author_id")
+
+    return Article
+
+
+def test_from_ferro_import_read_write_and_update():
+    assert {"Read", "Write", "Update"} <= set(ferro.__all__)
+    assert ferro.Read is Read and ferro.Write is Write and ferro.Update is Update
+
+
+def test_dtos_resolves_each_declaration_in_order_with_the_models_fields():
+    Article = _article(
+        {
+            "ArticleRead": Read(lambda article: (article.title, article.id)),
+            "ArticleWrite": Write(lambda article: (article.author_id, article.title)),
+            "ArticleUpdate": Update(lambda article: (article.body, article.title)),
+        }
+    )
+
+    dtos = Article.dtos()
+
+    assert list(dtos) == ["ArticleRead", "ArticleWrite", "ArticleUpdate"]
+    expected = {
+        "ArticleRead": ("read", ("title", "id")),
+        "ArticleWrite": ("write", ("author_id", "title")),
+        "ArticleUpdate": ("update", ("body", "title")),
+    }
+    for name, (kind, columns) in expected.items():
+        dto = dtos[name]
+        assert isinstance(dto, Dto)
+        assert (dto.name, dto.kind, dto.model) == (name, kind, Article)
+        assert dto.nested == {}
+        assert dto.columns == tuple(
+            DtoColumn(
+                name=column,
+                annotation=Article.model_fields[column].annotation,
+                field=Article.model_fields[column],
+            )
+            for column in columns
+        )
+
+
+def test_two_read_dtos_with_different_columns_are_both_returned():
+    Article = _article(
+        {
+            "ArticlePublic": Read(lambda article: (article.id, article.title)),
+            "ArticleAdmin": Read(lambda article: (article.id, article.body)),
+        }
+    )
+
+    dtos = Article.dtos()
+
+    assert [column.name for column in dtos["ArticlePublic"].columns] == ["id", "title"]
+    assert [column.name for column in dtos["ArticleAdmin"].columns] == ["id", "body"]
+
+
+def test_a_model_with_no_declaration_and_a_subclass_of_one_have_no_dtos():
+    class Note(Model):
+        __ferro_dtos__ = {"NoteRead": Read(lambda note: (note.id, note.text))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        text: str
+
+    class Plain(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    class PinnedNote(Note):
+        __ferro_table__ = "pinned_note"
+
+    assert list(Note.dtos()) == ["NoteRead"]
+    assert Plain.dtos() == {}
+    assert PinnedNote.dtos() == {}
+
+
+def test_a_read_may_list_the_key_and_a_generated_column_and_a_write_the_key_and_a_secret():
+    Article = _article(
+        {
+            "ArticleRead": Read(lambda article: (article.id, article.title_length)),
+            "ArticleWrite": Write(lambda article: (article.id, article.token)),
+        }
+    )
+
+    dtos = Article.dtos()
+
+    assert [c.name for c in dtos["ArticleRead"].columns] == ["id", "title_length"]
+    assert [c.name for c in dtos["ArticleWrite"].columns] == ["id", "token"]
+
+
+@pytest.mark.parametrize(
+    "dto_name, wrapper, column, says",
+    [
+        ("ArticleRead", Read(lambda article: (article.titel,)), "titel", "title"),
+        ("ArticleRead", Read(lambda article: (article.summary,)), "summary", "retired"),
+        (
+            "ArticleWrite",
+            Write(lambda article: (article.title_length,)),
+            "title_length",
+            "generated",
+        ),
+        (
+            "ArticleUpdate",
+            Update(lambda article: (article.title_length,)),
+            "title_length",
+            "generated",
+        ),
+        ("ArticleUpdate", Update(lambda article: (article.id,)), "id", "primary key"),
+        ("ArticleRead", Read(lambda article: (article.token,)), "token", "SecretStr"),
+        (
+            "ArticleRead",
+            Read(lambda article: (article.signature,)),
+            "signature",
+            "SecretBytes",
+        ),
+        ("ArticleRead", Read(lambda article: (article.author,)), "author", "nested="),
+        ("ArticleWrite", Write(lambda article: (article.author,)), "author", "author_id"),
+    ],
+)
+def test_each_bad_declaration_is_refused_naming_model_dto_column_and_fix(
+    dto_name, wrapper, column, says
+):
+    Article = _article({dto_name: wrapper})
+
+    with pytest.raises(TypeError) as caught:
+        Article.dtos()
+
+    message = str(caught.value)
+    assert "Article" in message
+    assert dto_name in message
+    assert f"article.{column}" in message
+    assert says in message
+    assert not _CITATION.search(message), message
+
+
+@pytest.mark.parametrize(
+    "dtos, says",
+    [
+        ([Read(lambda article: (article.id,))], "dict"),
+        ({"ArticleRead": lambda article: (article.id,)}, "Read, Write or Update"),
+        ({"ArticleRead": Read(lambda article: article.id)}, "tuple"),
+        ({"ArticleRead": Read(lambda article: (article.id.upper(),))}, "column"),
+    ],
+)
+def test_a_malformed_declaration_is_refused_when_read(dtos, says):
+    Article = _article(dtos)
+
+    with pytest.raises(TypeError, match=re.escape(says)):
+        Article.dtos()
+
+
+def test_a_wrapper_refuses_a_columns_argument_that_is_not_callable():
+    with pytest.raises(TypeError, match="lambda"):
+        Read(("id", "title"))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+def test_defining_a_model_that_lists_a_missing_name_succeeds():
+    Article = _article({"ArticleRead": Read(lambda article: (article.nope,))})
+
+    assert Article.model_fields["title"].annotation is str
+
+
+def test_the_api_page_lists_the_three_wrappers_and_is_in_the_nav_once():
+    page = (_REPO / "docs/pages/api/dtos.md").read_text(encoding="utf-8")
+    nav = (_REPO / "zensical.toml").read_text(encoding="utf-8")
+
+    for name in ("Read", "Write", "Update"):
+        assert re.search(rf"^::: ferro\.{name}$", page, re.MULTILINE)
+    assert nav.count('"api/dtos.md"') == 1
+    assert nav.index('"api/relationships.md"') < nav.index('"api/dtos.md"')

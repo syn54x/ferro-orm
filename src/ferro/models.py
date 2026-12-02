@@ -16,6 +16,7 @@ from typing import (
 if TYPE_CHECKING:
     from .checks import Check
     from .columns import ColumnSpec, RelationSpec, ReverseSpec
+    from .dto import Dto
     from .query import Predicate, ProjectedQuery, RowSelector
     from .rowsecurity import RowSecurity
     from .session import Session
@@ -46,6 +47,7 @@ from ._core import (
 )
 from . import _unloaded
 from ._key import CheckerGeneric, K, _Keyed, _Pk
+from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
 from .metaclass import (
@@ -778,6 +780,47 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             _core_evict_instance(name, str(pk_val), route)
             # The instance is transient again: a later save() re-INSERTs.
             _set_persisted(self, False)
+
+    @classmethod
+    def dtos(cls) -> "dict[str, Dto]":
+        """Return the DTOs the model declares in its own `__ferro_dtos__`.
+
+        A subclass declares its own: it reads none of its parent's. See
+        [`Read`][ferro.Read], [`Write`][ferro.Write] and
+        [`Update`][ferro.Update] for what each kind may list.
+
+        Returns:
+            Each DTO by name, in declaration order, with its kind, its model
+                and its columns in the lambda's order, each with the model's
+                annotation and `FieldInfo`. Empty when the model declares none.
+
+        Raises:
+            TypeError: The declaration is malformed, or a DTO lists a column
+                its kind may not carry; the message names the DTO, the column
+                and the fix.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from ferro import Field, Model, Read, Write
+
+
+            class Article(Model):
+                __ferro_dtos__ = {
+                    "ArticleRead": Read(lambda article: (article.id, article.title)),
+                    "ArticleWrite": Write(lambda article: (article.title,)),
+                }
+
+                id: int | None = Field(default=None, primary_key=True)
+                title: str
+
+
+            dtos = Article.dtos()
+            assert list(dtos) == ["ArticleRead", "ArticleWrite"]
+            assert [column.name for column in dtos["ArticleRead"].columns] == ["id", "title"]
+            assert Author.dtos() == {}
+            ```
+        """
+        return resolve_dtos(cls)
 
     @classmethod
     async def all(
