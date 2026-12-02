@@ -27,6 +27,7 @@ import pytest
 import ferro
 from ferro.exceptions import InstanceNotLoaded
 from tests.test_cli_dto_sync import sync
+from tests.conftest import write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -121,7 +122,7 @@ def write_project(project: Path, **modules: str) -> None:
     listed = ", ".join(f'"{name}"' for name in modules)
     (project / "ferro.toml").write_text(f'models = [{listed}]\ndialects = ["sqlite"]\n')
     for name, body in modules.items():
-        (project / f"{name}.py").write_text(textwrap.dedent(body))
+        write_source(project / f"{name}.py", textwrap.dedent(body))
 
 
 def synced(capsys: pytest.CaptureFixture[str]) -> None:
@@ -327,7 +328,7 @@ def _next_process(project: Path, **modules: str) -> None:
     clear_registry()
     REGISTRY.reset_for_test()
     for name, body in modules.items():
-        (project / f"{name}.py").write_text(textwrap.dedent(body))
+        write_source(project / f"{name}.py", textwrap.dedent(body))
 
 
 def test_check_calls_a_file_that_nests_another_module_stale_after_its_model_changed(
@@ -373,7 +374,7 @@ def test_a_missing_module_a_models_module_imports_is_its_own_error(
 
     write_project(project, authors=AUTHORS, articles=ARTICLES)
     synced(capsys)
-    (project / "articles.py").write_text("import art\n" + textwrap.dedent(ARTICLES))
+    write_source(project / "articles.py", "import art\n" + textwrap.dedent(ARTICLES))
 
     imported = subprocess.run(
         [sys.executable, "-c", "import authors_dtos"],

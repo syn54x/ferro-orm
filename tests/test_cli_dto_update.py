@@ -25,6 +25,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.test_cli_dto_sync import sync
+from tests.conftest import write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -69,7 +70,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def ArticleUpdate(project: Path, capsys: pytest.CaptureFixture[str]) -> type:
-    (project / "articles.py").write_text(textwrap.dedent(ARTICLES))
+    write_source(project / "articles.py", textwrap.dedent(ARTICLES))
     code, _, err = sync(capsys)
     assert code == 0, err
     return importlib.import_module("articles_dtos").ArticleUpdate
@@ -190,8 +191,9 @@ class Article(Model):
 def test_an_omitted_field_is_never_validated_when_the_model_validates_defaults(
     project: Path, capsys: pytest.CaptureFixture[str], config: str, field: str
 ):
-    (project / "articles.py").write_text(
-        textwrap.dedent(VALIDATES_DEFAULTS.format(config=config, field=field))
+    write_source(
+        project / "articles.py",
+        textwrap.dedent(VALIDATES_DEFAULTS.format(config=config, field=field)),
     )
     code, _, err = sync(capsys)
     assert code == 0, err
@@ -240,7 +242,7 @@ class Article(Model):
 def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
-    (project / "articles.py").write_text(textwrap.dedent(ALIASED))
+    write_source(project / "articles.py", textwrap.dedent(ALIASED))
     code, _, err = sync(capsys)
     assert code == 0, err
 
@@ -292,7 +294,7 @@ class Account(Model):
 
 @pytest.fixture
 def accounts(project: Path, capsys: pytest.CaptureFixture[str]) -> tuple[type, type]:
-    (project / "articles.py").write_text(ACCOUNTS)
+    write_source(project / "articles.py", ACCOUNTS)
     code, _, err = sync(capsys)
     assert code == 0, err
     dtos = importlib.import_module("articles_dtos")
@@ -416,7 +418,7 @@ class Invoice(Model):
 
 @pytest.fixture
 def invoices(project: Path, capsys: pytest.CaptureFixture[str]):
-    (project / "articles.py").write_text(INVOICES)
+    write_source(project / "articles.py", INVOICES)
     code, _, err = sync(capsys)
     assert code == 0, err
     return sys.modules["articles"], importlib.import_module("articles_dtos")
@@ -485,7 +487,7 @@ class Article(Model):
 def test_an_alias_holding_a_validator_beside_a_constraint_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
-    (project / "articles.py").write_text(TITLED)
+    write_source(project / "articles.py", TITLED)
 
     code, out, err = sync(capsys)
 

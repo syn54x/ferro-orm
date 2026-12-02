@@ -23,7 +23,7 @@ from pydantic import SecretStr, ValidationError
 
 from ferro import Write
 from ferro.dto import DtoRefusal
-from tests.conftest import imports_isolated_under
+from tests.conftest import imports_isolated_under, write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -97,7 +97,7 @@ def sync(capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
 
 
 def write_articles(project: Path, body: str = ARTICLES) -> None:
-    (project / "articles.py").write_text(textwrap.dedent(body))
+    write_source(project / "articles.py", textwrap.dedent(body))
 
 
 def rewrite_articles(project: Path, body: str) -> None:
@@ -260,7 +260,7 @@ def test_a_models_package_gets_its_dtos_module_beside_the_package(
 ):
     (project / "ferro.toml").write_text('models = ["models"]\ndialects = ["sqlite"]\n')
     (project / "models").mkdir()
-    (project / "models" / "__init__.py").write_text(textwrap.dedent(ARTICLES))
+    write_source(project / "models" / "__init__.py", textwrap.dedent(ARTICLES))
 
     code, out, err = sync(capsys)
 
@@ -294,7 +294,8 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
         'models = ["articles", "notes"]\ndialects = ["sqlite"]\n'
     )
     write_articles(project)
-    (project / "notes.py").write_text(
+    write_source(
+        project / "notes.py",
         textwrap.dedent(
             """
             from ferro import Field, Model
@@ -304,12 +305,12 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
                 id: int | None = Field(default=None, primary_key=True)
                 body: str
             """
-        )
+        ),
     )
     hand_written = (
         "from pydantic import BaseModel\n\n\nclass NoteIn(BaseModel):\n    body: str\n"
     )
-    (project / "notes_dtos.py").write_text(hand_written)
+    write_source(project / "notes_dtos.py", hand_written)
 
     code, out, err = sync(capsys)
 
@@ -355,9 +356,9 @@ def _app_project(project: Path, columns: str) -> None:
     )
     app = project / "app"
     app.mkdir(exist_ok=True)
-    (app / "__init__.py").write_text("from app import routes\n")
-    (app / "routes.py").write_text(APP_ROUTES)
-    (app / "models.py").write_text(APP_MODELS.format(columns=columns))
+    write_source(app / "__init__.py", "from app import routes\n")
+    write_source(app / "routes.py", APP_ROUTES)
+    write_source(app / "models.py", APP_MODELS.format(columns=columns))
 
 
 def test_sync_and_check_run_when_the_models_package_imports_the_generated_file(
@@ -446,10 +447,10 @@ def _nesting_app(project: Path, declared: str = "__ferro_dtos__") -> None:
     )
     app = project / "app"
     app.mkdir(exist_ok=True)
-    (app / "__init__.py").write_text("from app import routes\n")
-    (app / "routes.py").write_text("from app.authors_dtos import AuthorRead\n")
-    (app / "authors.py").write_text(APP_AUTHORS.format(declared=declared))
-    (app / "articles.py").write_text(APP_ARTICLES)
+    write_source(app / "__init__.py", "from app import routes\n")
+    write_source(app / "routes.py", "from app.authors_dtos import AuthorRead\n")
+    write_source(app / "authors.py", APP_AUTHORS.format(declared=declared))
+    write_source(app / "articles.py", APP_ARTICLES)
 
 
 def test_sync_and_check_run_when_the_package_imports_a_file_that_nests_another_module(
@@ -477,8 +478,9 @@ def test_sync_refuses_an_app_that_imports_the_file_of_a_module_with_no_dto(
     _nesting_app(project)
     assert sync(capsys)[0] == 0
     _nesting_app(project, declared="_was_dtos")
-    (project / "app" / "articles.py").write_text(
-        APP_ARTICLES.replace("__ferro_dtos__", "_was_dtos")
+    write_source(
+        project / "app" / "articles.py",
+        APP_ARTICLES.replace("__ferro_dtos__", "_was_dtos"),
     )
 
     code, out, err = sync(capsys)
@@ -508,7 +510,7 @@ def test_sync_and_check_refuse_a_hand_written_file_where_sync_would_write(
 
     write_articles(project)
     hand_written = "class MyHandWritten:\n    pass\n"
-    (project / "articles_dtos.py").write_text(hand_written)
+    write_source(project / "articles_dtos.py", hand_written)
 
     code, out, err = sync(capsys)
     checked, said = check(capsys)
