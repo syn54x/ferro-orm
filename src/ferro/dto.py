@@ -645,14 +645,14 @@ def serializers(model: type[Model], name: str) -> Any:
         name: The field's name on the model.
 
     Returns:
-        A `FieldInfo` holding only the `PlainSerializer` and `WrapSerializer`
-            items of the field's metadata and of the top of its type (a
-            `type` alias's included), with no default.
+        A `FieldInfo` holding only the field's `PlainSerializer` and
+            `WrapSerializer` items, wherever they sit in its read type, with
+            no default.
 
     Raises:
         KeyError: `model` has no field called `name`.
-        DtoRefusal: The field's type holds a serializer that cannot be kept
-            without a constraint beside it; the message names the fix.
+        DtoRefusal: The field's type cannot be a read type, such as one
+            holding two different serializers; the message names the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -692,56 +692,61 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
 
     The one decision of what a read field checks: the column's type with
     every constraint and validator left behind, at any depth (on the field,
-    inside a `type` alias, inside a container), and the key without `None`.
-    A `type` alias holding none keeps its name. The serializers on the field
-    and at the top of its type are kept, to wrap the type in `Annotated`.
+    inside a `type` alias, inside a container or an alias's argument), and
+    the key without `None`. A `type` alias keeps its name only when its
+    expansion, arguments substituted, already is that read type. Each
+    serializer stays where it sat, in an `Annotated` the generated file
+    writes with `serializers(Model, "name")`.
 
     Raises:
-        DtoRefusal: The type cannot be written without a constraint it
-            holds; the message names the fix.
+        DtoRefusal: The type cannot be written as a read type; the message
+            names the fix.
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
-    stripped = _type_only(declared.annotation, where, frozenset(), set())
-    kept: list[Any] = []
-    if typing.get_origin(stripped) is Annotated:
-        kept = list(stripped.__metadata__)
-        stripped = stripped.__origin__
-    kept += [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
+    read = _type_only(declared.annotation, where, frozenset(), set())
+    on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
+    if on_field:
+        read = Annotated[read, *on_field]
     if name == model.__ferro_pk__:
-        stripped = _without_none(stripped)
-    if _holds_annotated(stripped):
+        read = _without_none(read)
+    found = _serializer_sets(read)
+    if any(serializers != found[0] for serializers in found):
         raise DtoRefusal(
-            f"{where}: a read DTO types the field without the constraints its "
-            f"type {declared.annotation!r} holds, and a serializer sits inside it beside a "
-            "constraint, where the read type cannot keep one without the other; "
-            "give the serializer a `type` statement of its own and wrap the "
-            "constraint around it, as `type Money = Annotated[Decimal, "
-            "PlainSerializer(str)]` and `type PositiveMoney = Annotated[Money, "
-            "Gt(0)]`"
+            f"{where}: the field's type {declared.annotation!r} holds two "
+            "different serializers, and a read DTO names one set of serializers "
+            "per field; give each its own `type` statement that holds the "
+            "serializer and no constraint, as `type Money = Annotated[Decimal, "
+            "PlainSerializer(str)]`, and use those names in the field's type"
         )
-    return stripped, tuple(kept)
+    return read, found[0] if found else ()
 
 
 def _type_only(
     annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any]
 ) -> Any:
-    """`annotation` with every `Annotated` item but a serializer left behind, at any depth."""
-    if isinstance(annotation, typing.TypeAliasType):
-        if annotation in seen:
-            recursed.add(annotation)
+    """`annotation` with every `Annotated` item but a serializer left behind, at any depth.
+
+    A `type` alias, generic or not, is expanded with its arguments; it is
+    returned by name only when nothing in the expansion was left behind.
+    """
+    alias, args = _alias(annotation)
+    if alias is not None:
+        if alias in seen:
+            recursed.add(alias)
             return annotation
-        value = _type_only(annotation.__value__, where, seen | {annotation}, recursed)
-        if value == annotation.__value__:
+        expanded = _expand(alias, args)
+        read = _type_only(expanded, where, seen | {alias}, recursed)
+        if read == expanded:
             return annotation
-        if annotation in recursed:
+        if alias in recursed:
             raise DtoRefusal(
-                f"{where}: the type alias {annotation.__name__} refers to itself "
-                "and holds a constraint, so a read DTO cannot write it without "
-                f"that constraint; declare `type {annotation.__name__}` without "
-                "it, and check the rule in a field validator on the model"
+                f"{where}: the type alias {alias.__name__} refers to itself and "
+                "holds a constraint, so a read DTO cannot write it without that "
+                f"constraint; declare `type {alias.__name__}` without it, and "
+                "check the rule in a field validator on the model"
             )
-        return value
+        return read
     origin = typing.get_origin(annotation)
     if origin is Annotated:
         inner = _type_only(annotation.__origin__, where, seen, recursed)
@@ -752,15 +757,6 @@ def _type_only(
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    if isinstance(origin, typing.TypeAliasType):
-        if _type_only(origin, where, seen, recursed) is not origin:
-            raise DtoRefusal(
-                f"{where}: the generic type alias {origin.__name__} holds a "
-                "constraint, which a read DTO cannot leave behind; declare "
-                f"`type {origin.__name__}` without it, or spell its value out "
-                "on the field"
-            )
-        return annotation
     rebuilt = tuple(_type_only(arg, where, seen, recursed) for arg in args)
     if rebuilt == args:
         return annotation
@@ -769,23 +765,57 @@ def _type_only(
     return origin[rebuilt]
 
 
+def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...]]:
+    """The `type` alias `annotation` names, and the arguments it gives it."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return annotation, ()
+    origin = typing.get_origin(annotation)
+    if isinstance(origin, typing.TypeAliasType):
+        return origin, typing.get_args(annotation)
+    return None, ()
+
+
+def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...]) -> Any:
+    """The alias's value, with `args` in place of its type parameters."""
+    value = alias.__value__
+    if not args:
+        return value
+    if isinstance(value, typing.TypeVar):
+        return args[alias.__type_params__.index(value)]
+    return value[args]
+
+
 def _without_none(annotation: Any) -> Any:
-    """A union's members other than `None`, as one type."""
-    if typing.get_origin(annotation) not in (typing.Union, types.UnionType):
+    """`annotation` without `None` among its union's members, looking through aliases."""
+    alias, args = _alias(annotation)
+    if alias is not None:
+        expanded = _expand(alias, args)
+        kept = _without_none(expanded)
+        return annotation if kept == expanded else kept
+    origin = typing.get_origin(annotation)
+    if origin is Annotated:
+        return Annotated[_without_none(annotation.__origin__), *annotation.__metadata__]
+    if origin not in (typing.Union, types.UnionType):
         return annotation
-    kept = tuple(arg for arg in typing.get_args(annotation) if arg is not type(None))
-    return kept[0] if len(kept) == 1 else typing.Union[kept]
-
-
-def _holds_annotated(annotation: Any) -> bool:
-    """Whether an `Annotated` form sits anywhere inside `annotation`."""
-    if typing.get_origin(annotation) is Annotated:
-        return True
-    return any(
-        _holds_annotated(arg)
+    members = tuple(
+        _without_none(arg)
         for arg in typing.get_args(annotation)
-        if not isinstance(arg, typing.TypeAliasType)
+        if arg is not type(None)
     )
+    return members[0] if len(members) == 1 else typing.Union[members]
+
+
+def _serializer_sets(annotation: Any) -> list[tuple[Any, ...]]:
+    """The serializers of each `Annotated` form in a read type, outside any alias it names."""
+    if _alias(annotation)[0] is not None:
+        return []
+    found = []
+    if typing.get_origin(annotation) is Annotated:
+        found.append(tuple(annotation.__metadata__))
+        annotation = annotation.__origin__
+    for arg in typing.get_args(annotation):
+        found += _serializer_sets(arg)
+    return found
 
 
 _VALUE_SETTINGS = frozenset(

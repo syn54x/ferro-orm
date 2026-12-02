@@ -154,13 +154,12 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
 def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     """A read field's source, as `ferro.dto` decides its type and serializers."""
     annotation, kept = _read_type(dto.model, column.name)
-    written = imports.type(annotation, f"{dto.model.__name__}.{column.name}")
-    if not kept:
-        return written
-    annotated = imports.need("typing", "Annotated")
-    serializers = imports.need("ferro.dto", "serializers")
-    model = imports.name(dto.model)
-    return f'{annotated}[{written}, {serializers}({model}, "{column.name}")]'
+    serializers = None
+    if kept:
+        helper = imports.need("ferro.dto", "serializers")
+        serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
+    where = f"{dto.model.__name__}.{column.name}"
+    return imports.type(annotation, where, serializers=serializers)
 
 
 def _admits_none(annotation: Any) -> bool:
@@ -232,6 +231,8 @@ class _Imports:
         self._from: dict[str, set[str]] = {}
         self._modules: dict[str, str] = {}
         """Each module read through its name, and how the file spells it."""
+        self._serializers: str | None = None
+        """While a read type is written, the source of its serializers."""
 
     def need(self, module: str, name: str) -> str:
         """Spell `name`, an attribute of the imported `module`."""
@@ -276,8 +277,13 @@ class _Imports:
             self._modules[module] = spelled
         return self._modules[module]
 
-    def type(self, annotation: Any, where: str) -> str:
-        """The source of a field's type, or a refusal that names the field and the fix."""
+    def type(self, annotation: Any, where: str, serializers: str | None = None) -> str:
+        """The source of a field's type, or a refusal that names the field and the fix.
+
+        With `serializers`, the source of a read type's serializers, each
+        `Annotated` form in `annotation` is written with it as its metadata.
+        """
+        self._serializers = serializers
         try:
             return self._type(annotation)
         except _Unwritable as unwritable:
@@ -286,6 +292,8 @@ class _Imports:
                 f"{_shown(annotation)} as source, since {unwritable.reason}; "
                 f"{unwritable.fix}"
             ) from None
+        finally:
+            self._serializers = None
 
     def _type(self, annotation: Any) -> str:
         if annotation is None or annotation is type(None):
@@ -300,6 +308,10 @@ class _Imports:
             return self.name(annotation)
         origin = typing.get_origin(annotation)
         args = typing.get_args(annotation)
+        if origin is typing.Annotated and self._serializers is not None:
+            annotated = self.need("typing", "Annotated")
+            inner = self._type(annotation.__origin__)
+            return f"{annotated}[{inner}, {self._serializers}]"
         if origin is typing.Annotated:
             raise _Unwritable(
                 "its Annotated metadata sits inside the type",

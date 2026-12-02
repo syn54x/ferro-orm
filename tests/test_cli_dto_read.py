@@ -208,7 +208,7 @@ ALIASED = """
 from decimal import Decimal
 from typing import Annotated
 
-from annotated_types import Gt
+from annotated_types import Gt, Len
 from pydantic import ConfigDict, PlainSerializer, StringConstraints
 
 from ferro import Field, Model, Read
@@ -216,12 +216,26 @@ from ferro import Field, Model, Read
 type Title = Annotated[str, StringConstraints(max_length=120)]
 type Money = Annotated[Decimal, Gt(0), PlainSerializer(str)]
 type Tags = list[Title]
+type Heading = Title
+type Pair[T] = tuple[T, T]
+type Short[T] = Annotated[list[T], Len(max_length=2)]
 
 
 class Article(Model):
     __ferro_dtos__ = {{
         "ArticleRead": Read(
-            lambda article: (article.id, article.title, article.tags, article.price)
+            lambda article: (
+                article.id,
+                article.title,
+                article.tags,
+                article.price,
+                article.pair,
+                article.pairs,
+                article.heading,
+                article.short,
+                article.prices,
+                article.tip,
+            )
         ),
     }}
     model_config = ConfigDict(
@@ -235,7 +249,30 @@ class Article(Model):
     title: Title
     tags: Tags = Field(default_factory=list)
     price: Money
+    pair: Pair[Title] = ("a", "b")
+    pairs: Pair[list[Title]] = ([], [])
+    heading: Heading = "h"
+    short: Short[int] = Field(default_factory=list)
+    prices: list[Money] = Field(default_factory=list)
+    tip: Annotated[Decimal, PlainSerializer(str)] | None = None
 """
+
+
+def article(**values: object) -> SimpleNamespace:
+    """A stored row of ALIASED's article, every value within its rules but those given."""
+    stored = {
+        "id": 7,
+        "title": "t",
+        "tags": [],
+        "price": Decimal("2"),
+        "pair": ("a", "b"),
+        "pairs": ([], []),
+        "heading": "h",
+        "short": [],
+        "prices": [],
+        "tip": None,
+    }
+    return SimpleNamespace(**{**stored, **values})
 
 
 def read_class(project: Path, capsys: pytest.CaptureFixture[str], body: str) -> type:
@@ -268,16 +305,43 @@ def test_a_constraint_inside_a_type_alias_is_left_behind(
     old = "x" * 130
 
     read = ArticleRead.model_validate(
-        SimpleNamespace(id=7, title=old, tags=[old], price=Decimal("-1"))
+        article(
+            title=old,
+            tags=[old],
+            price=Decimal("-1"),
+            pair=(old, old),
+            pairs=([old], [old]),
+            heading=old,
+            short=[1, 2, 3],
+            prices=[Decimal("-1")],
+            tip=Decimal("0.5"),
+        )
     )
 
-    assert (read.title, read.tags) == (old, [old])
-    assert read.model_dump()["price"] == "-1"
+    assert (read.title, read.tags, read.pair, read.heading) == (
+        old,
+        [old],
+        (old, old),
+        old,
+    )
+    assert (read.pairs, read.short) == (([old], [old]), [1, 2, 3])
+    dumped = read.model_dump()
+    assert (dumped["price"], dumped["prices"], dumped["tip"]) == ("-1", ["-1"], "0.5")
+    assert ArticleRead.model_validate(article()).model_dump()["tip"] is None
     assert_no_constraint(ArticleRead.model_json_schema())
     text = (project / "articles_dtos.py").read_text()
-    assert "    title: str\n" in text
-    assert "    tags: list[str]\n" in text
-    assert '    price: Annotated[Decimal, serializers(Article, "price")]\n' in text
+    for line in (
+        "title: str",
+        "tags: list[str]",
+        'price: Annotated[Decimal, serializers(Article, "price")]',
+        "pair: tuple[str, str]",
+        "pairs: tuple[list[str], list[str]]",
+        "heading: str",
+        "short: list[int]",
+        'prices: list[Annotated[Decimal, serializers(Article, "prices")]]',
+        'tip: Annotated[Decimal, serializers(Article, "tip")] | None',
+    ):
+        assert f"    {line}\n" in text
 
 
 def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
@@ -286,9 +350,7 @@ def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
     ArticleRead = read_class(project, capsys, ALIASED.format(max_length=120))
     old = " On Sorting " + "x" * 130
 
-    read = ArticleRead.model_validate(
-        SimpleNamespace(id=7, title=old, tags=[], price=Decimal("2"))
-    )
+    read = ArticleRead.model_validate(article(title=old))
 
     assert read.title == old
     assert_no_constraint(ArticleRead.model_json_schema())
@@ -298,23 +360,48 @@ def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
         assert setting not in ArticleRead.model_config
 
 
-NESTED_SERIALIZER = """
+KEY_ALIAS = """
+from ferro import Field, Model, Read
+
+type Key = int | None
+type ArticleKey = Key
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.id,))}
+
+    id: ArticleKey = Field(default=None, primary_key=True)
+"""
+
+
+def test_a_key_declared_through_a_type_alias_is_typed_without_none(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleRead = read_class(project, capsys, KEY_ALIAS)
+
+    assert ArticleRead.model_fields["id"].annotation is int
+    assert "    id: int\n" in (project / "articles_dtos.py").read_text()
+    with pytest.raises(ValidationError):
+        ArticleRead.model_validate(SimpleNamespace(id=None))
+
+
+TWO_SERIALIZERS = """
 from decimal import Decimal
 from typing import Annotated
 
-from annotated_types import Gt
 from pydantic import PlainSerializer
 
 from ferro import Field, Model, Read
-
-type Money = Annotated[Decimal, Gt(0), PlainSerializer(str)]
 
 
 class Article(Model):
     __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.prices,))}
 
     id: int | None = Field(default=None, primary_key=True)
-    prices: list[Money] = Field(default_factory=list)
+    prices: tuple[
+        Annotated[Decimal, PlainSerializer(str)],
+        Annotated[int, PlainSerializer(hex)],
+    ] = (Decimal(0), 0)
 """
 
 
@@ -339,12 +426,12 @@ class Article(Model):
 @pytest.mark.parametrize(
     ("body", "said"),
     [
-        (NESTED_SERIALIZER, ["Article.prices", "Money", "`type "]),
+        (TWO_SERIALIZERS, ["Article.prices", "two different serializers", "`type "]),
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
     ],
-    ids=["serializer-nested-with-a-constraint", "recursive-alias-with-a-constraint"],
+    ids=["two-different-serializers", "recursive-alias-with-a-constraint"],
 )
-def test_a_type_sync_cannot_write_without_its_constraint_is_refused_naming_the_fix(
+def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]
 ):
     (project / "articles.py").write_text(textwrap.dedent(body))
