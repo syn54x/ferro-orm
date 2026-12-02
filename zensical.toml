@@ -65,6 +65,7 @@ nav = [
       { "Field, FerroField and DbType" = "api/fields.md" },
       { "Query" = "api/queries.md" },
       { "Field, Forward, Reverse, ManyToMany and Relation" = "api/relationships.md" },
+      { "Read, Write and Update" = "api/dtos.md" },
       { "transaction and Transaction" = "api/transactions.md" },
       { "execute, fetch_all and fetch_one" = "api/raw-sql.md" },
       { "connect, Session and the registry" = "api/connection.md" },
