@@ -556,6 +556,15 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
         raise DtoRefusal(
             f"{where}: the lambda {refusal}; list each column bare, as {shape}"
         ) from None
+    except TypeError as error:
+        # Python names the operand's type, the class the user must never see;
+        # any other TypeError is a bug in the lambda and keeps its own.
+        if _Listed.__name__ not in str(error):
+            raise
+        raise DtoRefusal(
+            f"{where}: the lambda uses a column as a value; list each column "
+            f"bare, as {shape}"
+        ) from error
     if not isinstance(listed, tuple):
         returned = (
             f"the bare column {row}.{listed._column}"

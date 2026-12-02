@@ -306,6 +306,37 @@ def test_an_operator_on_a_column_is_refused_naming_the_column_and_fix(
     assert "_Listed" not in message
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [
+        lambda article: (article.id, article.title in "abc"),
+        lambda article: (article.id, len(article.title)),
+    ],
+)
+def test_pythons_own_type_error_on_a_column_is_refused_naming_the_fix(columns):
+    Article = _article({"ArticleRead": Read(columns)})
+
+    with pytest.raises(DtoRefusal) as caught:
+        Article.dtos()
+
+    message = str(caught.value)
+    assert message.startswith("Article.__ferro_dtos__['ArticleRead']: the lambda")
+    assert message.endswith(
+        "list each column bare, as lambda article: (article.id, article.title)"
+    )
+    assert "_Listed" not in message
+    assert isinstance(caught.value.__cause__, TypeError)
+
+
+def test_a_bug_in_the_lambda_keeps_pythons_own_error():
+    Article = _article({"ArticleRead": Read(lambda article: (article.id, len(None)))})
+
+    with pytest.raises(TypeError, match="NoneType") as caught:
+        Article.dtos()
+
+    assert not isinstance(caught.value, DtoRefusal)
+
+
 def test_a_column_prints_as_written_in_the_lambda():
     Article = _article(
         {"ArticleRead": Read(lambda article: (article.id, f"{article.title}"))}
