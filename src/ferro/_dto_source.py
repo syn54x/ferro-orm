@@ -14,9 +14,10 @@ The file holds what a type checker reads: each class's name, its fields in
 the lambda's order, their types, and which are required. Every rule is read
 from the model at import, through `ferro.dto.column` (`ferro.dto.update_column`
 in an update class) and `ferro.dto.config`. A read class checks types only:
-each field is its bare type, required, the key without `None`, and a column
-with a serializer in its `Annotated` metadata gets that alone, through
-`ferro.dto.serializers`.
+`config(Article, kind="read")` leaves out every setting that constrains or
+changes a value, and each field is required, typed as `ferro.dto` decides
+(no constraint at any depth, the key without `None`), with a serializer on
+the column kept through `ferro.dto.serializers`.
 Its text depends only on the declarations, so a second sync writes the same
 bytes.
 """
@@ -31,7 +32,7 @@ import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .dto import Dto, DtoColumn, DtoRefusal, _serializers_of, resolve
+from .dto import Dto, DtoColumn, DtoRefusal, _read_type, resolve
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
@@ -121,7 +122,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     model = imports.name(dto.model)
     base = imports.need("pydantic", "BaseModel")
     config = imports.need("ferro.dto", "config")
-    settings = "from_attributes=True" if dto.kind == "read" else 'extra="forbid"'
+    settings = 'kind="read"' if dto.kind == "read" else 'extra="forbid"'
     lines = [
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
@@ -131,7 +132,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     for column in dto.columns:
         where = f"{dto.model.__name__}.{column.name}"
         if dto.kind == "read":
-            lines.append(f"    {column.name}: {_read_type(dto, column, imports)}")
+            lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
             continue
         annotation = imports.type(column.annotation, where)
         column_ = imports.need(
@@ -150,14 +151,11 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _read_type(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
-    """A read field's type: the bare type, the key without `None`, serializers kept."""
-    annotation = column.annotation
-    if column.name == dto.model.__ferro_pk__ and _admits_none(annotation):
-        kept = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
-        annotation = kept[0] if len(kept) == 1 else typing.Union[tuple(kept)]
+def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
+    """A read field's source, as `ferro.dto` decides its type and serializers."""
+    annotation, kept = _read_type(dto.model, column.name)
     written = imports.type(annotation, f"{dto.model.__name__}.{column.name}")
-    if not _serializers_of(column.field):
+    if not kept:
         return written
     annotated = imports.need("typing", "Annotated")
     serializers = imports.need("ferro.dto", "serializers")

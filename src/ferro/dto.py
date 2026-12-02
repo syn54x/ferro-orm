@@ -15,6 +15,8 @@ from __future__ import annotations
 import difflib
 import inspect
 import keyword
+import types
+import typing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -643,11 +645,14 @@ def serializers(model: type[Model], name: str) -> Any:
         name: The field's name on the model.
 
     Returns:
-        A `FieldInfo` holding only the field's `PlainSerializer` and
-            `WrapSerializer` metadata, with no default.
+        A `FieldInfo` holding only the `PlainSerializer` and `WrapSerializer`
+            items of the field's metadata and of the top of its type (a
+            `type` alias's included), with no default.
 
     Raises:
         KeyError: `model` has no field called `name`.
+        DtoRefusal: The field's type holds a serializer that cannot be kept
+            without a constraint beside it; the message names the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -672,34 +677,157 @@ def serializers(model: type[Model], name: str) -> Any:
         assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
         ```
     """
+    _, kept = _read_type(model, name)
     # Typed Any: from_annotation reads an Annotated form, though its
     # signature says type[Any].
-    annotated: Any = Annotated[
-        Any, *_serializers_of(model.model_fields[name]), PydanticField()
-    ]
+    annotated: Any = Annotated[Any, *kept, PydanticField()]
     return FieldInfo.from_annotation(annotated)
 
 
-def _serializers_of(declared: FieldInfo) -> list[Any]:
-    """The serializers in a field's `Annotated` metadata, in their order."""
-    return [
-        item
-        for item in declared.metadata
-        if isinstance(item, PlainSerializer | WrapSerializer)
-    ]
+_SERIALIZERS = (PlainSerializer, WrapSerializer)
 
 
-def config(model: type[Model], **settings: Any) -> ConfigDict:
+def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
+    """Return the type a read DTO gives a column, and the serializers it keeps.
+
+    The one decision of what a read field checks: the column's type with
+    every constraint and validator left behind, at any depth (on the field,
+    inside a `type` alias, inside a container), and the key without `None`.
+    A `type` alias holding none keeps its name. The serializers on the field
+    and at the top of its type are kept, to wrap the type in `Annotated`.
+
+    Raises:
+        DtoRefusal: The type cannot be written without a constraint it
+            holds; the message names the fix.
+    """
+    declared = model.model_fields[name]
+    where = f"{model.__name__}.{name}"
+    stripped = _type_only(declared.annotation, where, frozenset(), set())
+    kept: list[Any] = []
+    if typing.get_origin(stripped) is Annotated:
+        kept = list(stripped.__metadata__)
+        stripped = stripped.__origin__
+    kept += [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
+    if name == model.__ferro_pk__:
+        stripped = _without_none(stripped)
+    if _holds_annotated(stripped):
+        raise DtoRefusal(
+            f"{where}: a read DTO types the field without the constraints its "
+            f"type {declared.annotation!r} holds, and a serializer sits inside it beside a "
+            "constraint, where the read type cannot keep one without the other; "
+            "give the serializer a `type` statement of its own and wrap the "
+            "constraint around it, as `type Money = Annotated[Decimal, "
+            "PlainSerializer(str)]` and `type PositiveMoney = Annotated[Money, "
+            "Gt(0)]`"
+        )
+    return stripped, tuple(kept)
+
+
+def _type_only(
+    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any]
+) -> Any:
+    """`annotation` with every `Annotated` item but a serializer left behind, at any depth."""
+    if isinstance(annotation, typing.TypeAliasType):
+        if annotation in seen:
+            recursed.add(annotation)
+            return annotation
+        value = _type_only(annotation.__value__, where, seen | {annotation}, recursed)
+        if value == annotation.__value__:
+            return annotation
+        if annotation in recursed:
+            raise DtoRefusal(
+                f"{where}: the type alias {annotation.__name__} refers to itself "
+                "and holds a constraint, so a read DTO cannot write it without "
+                f"that constraint; declare `type {annotation.__name__}` without "
+                "it, and check the rule in a field validator on the model"
+            )
+        return value
+    origin = typing.get_origin(annotation)
+    if origin is Annotated:
+        inner = _type_only(annotation.__origin__, where, seen, recursed)
+        kept = [
+            item for item in annotation.__metadata__ if isinstance(item, _SERIALIZERS)
+        ]
+        return Annotated[inner, *kept] if kept else inner
+    args = typing.get_args(annotation)
+    if origin is None or origin is Literal or not args:
+        return annotation
+    if isinstance(origin, typing.TypeAliasType):
+        if _type_only(origin, where, seen, recursed) is not origin:
+            raise DtoRefusal(
+                f"{where}: the generic type alias {origin.__name__} holds a "
+                "constraint, which a read DTO cannot leave behind; declare "
+                f"`type {origin.__name__}` without it, or spell its value out "
+                "on the field"
+            )
+        return annotation
+    rebuilt = tuple(_type_only(arg, where, seen, recursed) for arg in args)
+    if rebuilt == args:
+        return annotation
+    if origin in (typing.Union, types.UnionType):
+        return typing.Union[rebuilt]
+    return origin[rebuilt]
+
+
+def _without_none(annotation: Any) -> Any:
+    """A union's members other than `None`, as one type."""
+    if typing.get_origin(annotation) not in (typing.Union, types.UnionType):
+        return annotation
+    kept = tuple(arg for arg in typing.get_args(annotation) if arg is not type(None))
+    return kept[0] if len(kept) == 1 else typing.Union[kept]
+
+
+def _holds_annotated(annotation: Any) -> bool:
+    """Whether an `Annotated` form sits anywhere inside `annotation`."""
+    if typing.get_origin(annotation) is Annotated:
+        return True
+    return any(
+        _holds_annotated(arg)
+        for arg in typing.get_args(annotation)
+        if not isinstance(arg, typing.TypeAliasType)
+    )
+
+
+_VALUE_SETTINGS = frozenset(
+    {
+        "str_strip_whitespace",
+        "str_to_lower",
+        "str_to_upper",
+        "str_min_length",
+        "str_max_length",
+        "allow_inf_nan",
+        "coerce_numbers_to_str",
+        "revalidate_instances",
+    }
+)
+"""The model settings that constrain or change a value, which a read class leaves behind.
+
+A read class checks types only, so a row saved before one of these was set
+still reads as it was stored. `revalidate_instances` would run a nested
+model's own validators on a stored value again.
+"""
+
+
+def config(
+    model: type[Model], *, kind: DtoKind = "write", **settings: Any
+) -> ConfigDict:
     """Return a model's own Pydantic settings for a DTO class, with `settings` over them.
 
     A generated DTO class takes its `model_config` from here, so a setting
     the model declares, such as `str_strip_whitespace=True`, treats a DTO's
     input as it treats the model's. The four settings every Ferro model
     carries (`from_attributes`, `use_attribute_docstrings`,
-    `arbitrary_types_allowed` and `extra`) are left out.
+    `arbitrary_types_allowed` and `extra`) are left out. A read class is
+    built from attributes and checks types only, so it also leaves out
+    every setting that constrains or changes a value (`str_max_length`,
+    `str_strip_whitespace` and the like); one that shapes the class or its
+    output, such as an alias generator or a serialization setting, stays.
 
     Args:
         model: The model whose settings to copy.
+        kind: The kind of DTO the class is: `"read"` sets
+            `from_attributes=True` and leaves out the value settings;
+            `"write"` and `"update"` copy every setting.
         **settings: Settings the DTO's kind sets over the copy, such as
             `extra="forbid"` for a write DTO.
 
@@ -728,9 +856,10 @@ def config(model: type[Model], **settings: Any) -> ConfigDict:
     """
     from .models import Model
 
+    left_out = Model.model_config.keys() | (_VALUE_SETTINGS if kind == "read" else ())
     own = {
-        key: value
-        for key, value in model.model_config.items()
-        if key not in Model.model_config
+        key: value for key, value in model.model_config.items() if key not in left_out
     }
+    if kind == "read":
+        own["from_attributes"] = True
     return ConfigDict(**{**own, **settings})

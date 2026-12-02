@@ -2,7 +2,7 @@
 
 ```python
 class ArticleRead(BaseModel):
-    model_config = config(Article, from_attributes=True)
+    model_config = config(Article, kind="read")
     __ferro_dto__ = (Article, "ArticleRead")
 
     title: str
@@ -199,3 +199,160 @@ def test_serializers_returns_the_annotated_serializers_and_nothing_else():
 
     assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
     assert InvoiceRead.model_fields["total"].is_required()
+
+
+# -- a constraint from anywhere is left behind ---------------------------------
+
+
+ALIASED = """
+from decimal import Decimal
+from typing import Annotated
+
+from annotated_types import Gt
+from pydantic import ConfigDict, PlainSerializer, StringConstraints
+
+from ferro import Field, Model, Read
+
+type Title = Annotated[str, StringConstraints(max_length=120)]
+type Money = Annotated[Decimal, Gt(0), PlainSerializer(str)]
+type Tags = list[Title]
+
+
+class Article(Model):
+    __ferro_dtos__ = {{
+        "ArticleRead": Read(
+            lambda article: (article.id, article.title, article.tags, article.price)
+        ),
+    }}
+    model_config = ConfigDict(
+        str_max_length={max_length},
+        str_strip_whitespace=True,
+        str_to_lower=True,
+        ser_json_inf_nan="strings",
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: Title
+    tags: Tags = Field(default_factory=list)
+    price: Money
+"""
+
+
+def read_class(project: Path, capsys: pytest.CaptureFixture[str], body: str) -> type:
+    (project / "articles.py").write_text(textwrap.dedent(body))
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return importlib.import_module("articles_dtos").ArticleRead
+
+
+def assert_no_constraint(schema: object) -> None:
+    """No constraint keyword anywhere in a JSON schema, nested ones included.
+
+    `pattern` is not looked for: a `Decimal` field's string form carries one
+    of its own, which is its type, not a rule from the model.
+    """
+    if isinstance(schema, dict):
+        found = {"maxLength", "minLength", "exclusiveMinimum"} & set(schema)
+        assert not found, schema
+        for value in schema.values():
+            assert_no_constraint(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            assert_no_constraint(value)
+
+
+def test_a_constraint_inside_a_type_alias_is_left_behind(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleRead = read_class(project, capsys, ALIASED.format(max_length=500))
+    old = "x" * 130
+
+    read = ArticleRead.model_validate(
+        SimpleNamespace(id=7, title=old, tags=[old], price=Decimal("-1"))
+    )
+
+    assert (read.title, read.tags) == (old, [old])
+    assert read.model_dump()["price"] == "-1"
+    assert_no_constraint(ArticleRead.model_json_schema())
+    text = (project / "articles_dtos.py").read_text()
+    assert "    title: str\n" in text
+    assert "    tags: list[str]\n" in text
+    assert '    price: Annotated[Decimal, serializers(Article, "price")]\n' in text
+
+
+def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleRead = read_class(project, capsys, ALIASED.format(max_length=120))
+    old = " On Sorting " + "x" * 130
+
+    read = ArticleRead.model_validate(
+        SimpleNamespace(id=7, title=old, tags=[], price=Decimal("2"))
+    )
+
+    assert read.title == old
+    assert_no_constraint(ArticleRead.model_json_schema())
+    assert ArticleRead.model_config["from_attributes"] is True
+    assert ArticleRead.model_config["ser_json_inf_nan"] == "strings"
+    for setting in ("str_max_length", "str_strip_whitespace", "str_to_lower"):
+        assert setting not in ArticleRead.model_config
+
+
+NESTED_SERIALIZER = """
+from decimal import Decimal
+from typing import Annotated
+
+from annotated_types import Gt
+from pydantic import PlainSerializer
+
+from ferro import Field, Model, Read
+
+type Money = Annotated[Decimal, Gt(0), PlainSerializer(str)]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.prices,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    prices: list[Money] = Field(default_factory=list)
+"""
+
+
+RECURSIVE = """
+from typing import Annotated
+
+from pydantic import StringConstraints
+
+from ferro import Field, Model, Read
+
+type Tree = dict[Annotated[str, StringConstraints(max_length=8)], Tree]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.outline,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    outline: Tree = Field(default_factory=dict)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        (NESTED_SERIALIZER, ["Article.prices", "Money", "`type "]),
+        (RECURSIVE, ["Article.outline", "Tree", "`type "]),
+    ],
+    ids=["serializer-nested-with-a-constraint", "recursive-alias-with-a-constraint"],
+)
+def test_a_type_sync_cannot_write_without_its_constraint_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]
+):
+    (project / "articles.py").write_text(textwrap.dedent(body))
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    for words in said:
+        assert words in err
+    assert "Traceback" not in err + out
+    assert not (project / "articles_dtos.py").exists()
