@@ -117,7 +117,7 @@ A write DTO takes a body a client sends to make a row. Each field is required or
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-`body.model_dump()` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+[`Article.from_dto(body)`][ferro.Model.from_dto] builds an unsaved `Article` from exactly the listed fields, so the row gets nothing the client was not allowed to send, and `save()` writes it. The DTO already ran the model's field validators it carries, so `from_dto` does not run them again; it checks each value's type and constraints, and runs the validators the DTO left to the model on the whole row. `Article(**body.model_dump())` or `Article.create(**body.model_dump())` would run a carried validator a second time, because Ferro cannot see that a dict came from a DTO, and a validator that transforms a value, such as one that hashes a password, would apply twice. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"

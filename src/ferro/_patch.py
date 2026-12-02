@@ -53,9 +53,9 @@ class PatchPlan:
     """The written columns whose value a generated DTO of the model carried."""
 
 
-def validate_patch(
-    model_cls: type[Model], row: dict[str, Any], plan: PatchPlan
-) -> Model:
+def validate_patch[M: Model](
+    model_cls: type[M], row: dict[str, Any], plan: PatchPlan
+) -> M:
     """Validate `row` as `model_cls` under `plan`, and return the new instance.
 
     Raises:

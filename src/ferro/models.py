@@ -175,6 +175,38 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
         )
 
 
+def _from_dto_refusal(model_cls: type, body: object, kind: str | None) -> str:
+    """Why `from_dto` refuses `body`, and what to pass instead."""
+    from .relations import _snake
+
+    model = model_cls.__name__
+    row = _snake(model)
+    shown = type(body).__name__
+    takes = f"{model}.from_dto() takes a write DTO `ferro dto sync` wrote for {model}"
+    declare = (
+        f'declare one in {model}.__ferro_dtos__, as "{model}Write": '
+        f"Write(lambda {row}: ({row}.<column>,)), and run `ferro dto sync`"
+    )
+    if kind == "update":
+        return (
+            f"{takes}, and {shown} is an update DTO, which changes a saved row: "
+            f"fetch the row and apply it with patch(body), then save it"
+        )
+    if kind == "read":
+        return (
+            f"{takes}, and {shown} is a read DTO, which carries a saved row out; "
+            f"{declare}"
+        )
+    marker = type(body).__dict__.get("__ferro_dto__")
+    owner = marker[0] if isinstance(marker, tuple) and marker else None
+    if isinstance(owner, type) and owner is not model_cls:
+        return (
+            f"{takes}, and {shown} is a DTO of {owner.__name__}; build that row "
+            f"with {owner.__name__}.from_dto(body)"
+        )
+    return f"{takes}, not {shown}; {declare}, or build the instance with {model}(...)"
+
+
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
     """Build a lambda predicate for dynamic field equality without operator style."""
     return lambda t, f=field_name, v=value: getattr(t, f) == v
@@ -949,6 +981,72 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             ```
         """
         return resolve_dtos(cls)
+
+    @classmethod
+    def from_dto(cls, body: BaseModel) -> Self:
+        """Build an unsaved instance from one of the model's own write DTOs.
+
+        The DTO already ran the model's field validators it carries, so they
+        are not run again, and a validator that transforms a value, such as
+        one that hashes a password, applies once. Each value's type and
+        constraints are checked again, since a DTO may change after it is
+        built, and every validator the DTO left to the model runs, on the
+        whole row. `Model(**body.model_dump())` would run a carried
+        validator twice, because a dict does not say where it came from.
+
+        Args:
+            body: A write DTO `ferro dto sync` wrote for this model.
+
+        Returns:
+            A new instance holding the DTO's fields, not yet saved; save it
+                with `await instance.save()`.
+
+        Raises:
+            TypeError: `body` is not a write DTO `ferro dto sync` wrote for
+                this model: a read or update DTO, another model's DTO or
+                any other object. The message names the fix.
+            ValidationError: A value breaks its field's rules, or the row
+                breaks a model validator.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from typing import Annotated
+
+            from pydantic import BaseModel, field_validator
+
+            from ferro import Field, Model, Write
+            from ferro.dto import column, config
+
+
+            class Login(Model):
+                __ferro_dtos__ = {"LoginWrite": Write(lambda login: (login.email,))}
+
+                id: int | None = Field(default=None, primary_key=True)
+                email: str
+
+                @field_validator("email")
+                @classmethod
+                def lowered(cls, email: str) -> str:
+                    return email.lower()
+
+
+            class LoginWrite(BaseModel):
+                model_config = config(Login, extra="forbid")
+                __ferro_dto__ = (Login, "LoginWrite")
+
+                email: Annotated[str, column(Login, "email")]
+
+
+            login = Login.from_dto(LoginWrite(email="Ada@Example.com"))
+            assert (login.id, login.email) == (None, "ada@example.com")
+            ```
+        """
+        kind = generated_dto_kind(cls, body)
+        if kind != "write":
+            raise TypeError(_from_dto_refusal(cls, body, kind))
+        row = {name: getattr(body, name) for name in type(body).model_fields}
+        written = frozenset(row)
+        return validate_patch(cls, row, PatchPlan(written=written, from_dto=written))
 
     @classmethod
     async def all(

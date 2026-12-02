@@ -169,7 +169,8 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "Notes on the Engine"}'
         )
-        article = await Article.create(**body.model_dump())
+        article = Article.from_dto(body)
+        await article.save()
         assert (article.id, article.summary) == (1, None)
         # --8<-- [end:write]
 

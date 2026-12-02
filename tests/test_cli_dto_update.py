@@ -256,7 +256,7 @@ def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
 ACCOUNTS = """
 from pydantic import ValidationInfo, field_validator
 
-from ferro import Field, Model, Update
+from ferro import Field, Model, Read, Update, Write
 
 
 class Account(Model):
@@ -264,6 +264,10 @@ class Account(Model):
         "AccountUpdate": Update(
             lambda account: (account.password, account.starts, account.ends)
         ),
+        "AccountWrite": Write(
+            lambda account: (account.password, account.starts, account.ends)
+        ),
+        "AccountRead": Read(lambda account: (account.id, account.starts)),
     }
 
     id: int | None = Field(default=None, primary_key=True)
@@ -282,6 +286,13 @@ class Account(Model):
         if ends < info.data["starts"]:
             raise ValueError("an account ends after it starts")
         return ends
+
+
+class Ledger(Model):
+    __ferro_dtos__ = {"LedgerWrite": Write(lambda ledger: (ledger.label,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    label: str = ""
 """
 
 
@@ -339,7 +350,11 @@ def _subclass_retyping_the_field(AccountUpdate: type) -> object:
 
 @pytest.mark.parametrize(
     "build",
-    [_changed_after_validation, _built_without_validation, _subclass_retyping_the_field],
+    [
+        _changed_after_validation,
+        _built_without_validation,
+        _subclass_retyping_the_field,
+    ],
     ids=["assigned-after-validation", "model-construct", "subclass"],
 )
 def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
@@ -366,3 +381,62 @@ def test_a_carried_validator_runs_once_whether_patch_gets_a_dto_or_a_mapping(
     by_mapping.patch({"password": "new"})
 
     assert (by_dto.password, by_mapping.password) == ("hash(new)", "hash(new)")
+
+
+def test_from_dto_builds_an_unsaved_instance_running_a_carried_validator_once(
+    accounts: tuple[type, type],
+):
+    Account, _ = accounts
+    AccountWrite = sys.modules["articles_dtos"].AccountWrite
+
+    account = Account.from_dto(AccountWrite(password="pw", starts=1, ends=5))
+
+    assert isinstance(account, Account)
+    assert (account.id, account.password, account.starts) == (None, "hash(pw)", 1)
+
+
+def test_from_dto_checks_types_and_runs_what_the_dto_left_to_the_model(
+    accounts: tuple[type, type],
+):
+    Account, _ = accounts
+    AccountWrite = sys.modules["articles_dtos"].AccountWrite
+
+    with pytest.raises(ValidationError) as refused:
+        Account.from_dto(AccountWrite.model_construct(password=123))
+    assert [error["loc"] for error in refused.value.errors()] == [("password",)]
+    with pytest.raises(ValidationError, match="an account ends after it starts"):
+        Account.from_dto(AccountWrite(starts=5, ends=2))
+
+
+@pytest.mark.parametrize(
+    ("sent", "said"),
+    [
+        ("AccountUpdate", ["AccountUpdate", "update DTO", "patch("]),
+        ("AccountRead", ["AccountRead", "read DTO", "Write("]),
+        ("LedgerWrite", ["LedgerWrite", "Ledger", "Ledger.from_dto("]),
+        ("plain", ["ferro dto sync", "Write("]),
+    ],
+)
+def test_from_dto_refuses_anything_but_the_models_own_write_dto(
+    accounts: tuple[type, type], sent: str, said: list[str]
+):
+    from pydantic import BaseModel
+
+    Account, _ = accounts
+    dtos = sys.modules["articles_dtos"]
+
+    class Plain(BaseModel):
+        password: str = ""
+
+    body = {
+        "AccountUpdate": lambda: dtos.AccountUpdate(starts=1),
+        "AccountRead": lambda: dtos.AccountRead(id=1, starts=1),
+        "LedgerWrite": lambda: dtos.LedgerWrite(label="x"),
+        "plain": lambda: Plain(password="pw"),
+    }[sent]()
+
+    with pytest.raises(TypeError) as refused:
+        Account.from_dto(body)
+
+    for words in said:
+        assert words in str(refused.value), refused.value

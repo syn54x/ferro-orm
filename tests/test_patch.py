@@ -211,6 +211,7 @@ def test_a_model_validator_reads_the_unsent_column():
     [
         ("patch", "the method that applies a partial update"),
         ("dtos", "the method that returns the model's DTOs"),
+        ("from_dto", "the method that builds an instance from a write DTO"),
     ],
 )
 def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, what):

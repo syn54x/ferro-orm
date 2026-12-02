@@ -82,11 +82,11 @@ A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary
 
 A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
 
-### `patch` and `dtos` are model methods
+### `patch`, `dtos` and `from_dto` are model methods
 
-Every model now has [`patch`][ferro.Model.patch], which applies a partial update, and [`dtos`][ferro.Model.dtos], which returns the DTOs the model declares. A field of either name would hide the method, so a model with one is refused when Python defines the class.
+Every model now has [`patch`][ferro.Model.patch], which applies a partial update, [`dtos`][ferro.Model.dtos], which returns the DTOs the model declares, and [`from_dto`][ferro.Model.from_dto], which builds an unsaved instance from a write DTO. A field of any of these names would hide the method, so a model with one is refused when Python defines the class.
 
-A model with a field named `patch` raises `TypeError: Release.patch: patch is the method that applies a partial update and cannot be a field. Rename the field.` A field named `dtos` raises `TypeError: Release.dtos: dtos is the method that returns the model's DTOs and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="patch"` (or `"dtos"`) so that your next migration renames the column and keeps its values.
+A model with a field named `patch` raises `TypeError: Release.patch: patch is the method that applies a partial update and cannot be a field. Rename the field.` A field named `dtos` or `from_dto` raises the same refusal naming its method. Rename the field, and give it `renamed_from="patch"` (or the old name) so that your next migration renames the column and keeps its values.
 
 ### A nested dump of an unloaded instance lists its key
 
