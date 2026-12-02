@@ -19,6 +19,7 @@ wrote, as a developer's application would.
 from __future__ import annotations
 
 import importlib
+import json
 import sys
 import textwrap
 from decimal import Decimal
@@ -562,6 +563,48 @@ def test_a_key_declared_through_a_type_alias_is_typed_without_none(
 
     assert ArticleRead.model_fields["id"].annotation is int
     assert "    id: int\n" in (project / "articles_dtos.py").read_text()
+    with pytest.raises(ValidationError):
+        ArticleRead.model_validate(SimpleNamespace(id=None))
+
+
+GENERIC_KEY = """
+from ferro import Field, Model, Read
+
+type Id[T] = T
+type Key = Id[int | None]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.id,))}
+
+    id: KEY_TYPE = Field(default=None, primary_key=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("key_type", "field_type", "written"),
+    [
+        ("Id[int | None]", "int", "int"),
+        ("Key", "int", "int"),
+        ("Id[int] | None", "Id[int]", "Id[int]"),
+    ],
+    ids=["generic-alias-given-none", "alias-of-that-alias", "generic-alias-or-none"],
+)
+def test_a_key_through_a_generic_alias_reads_without_none(
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    key_type: str,
+    field_type: str,
+    written: str,
+):
+    ArticleRead = read_class(project, capsys, GENERIC_KEY.replace("KEY_TYPE", key_type))
+    models = sys.modules["articles"]
+
+    (key,) = models.Article.dtos()["ArticleRead"].columns
+
+    assert key.field_type == eval(field_type, vars(models))
+    assert f"    id: {written}\n" in (project / "articles_dtos.py").read_text()
+    assert '"null"' not in json.dumps(ArticleRead.model_json_schema())
     with pytest.raises(ValidationError):
         ArticleRead.model_validate(SimpleNamespace(id=None))
 

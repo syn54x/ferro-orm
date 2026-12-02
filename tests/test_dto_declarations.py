@@ -769,6 +769,19 @@ _DEPTH_CASES = {
     ],
     "input-type-in-a-generic-alias": _TagsOf[str],
     "input-type-in-a-generic-alias-under-none": _TagsOf[str] | None,
+    "input-type-on-one-member-of-a-wider-union": Annotated[
+        list[str], BeforeValidator(_keep, json_schema_input_type=_TEXT_OR_LIST)
+    ]
+    | int
+    | None,
+    "input-types-on-two-members": Annotated[
+        list[str], BeforeValidator(_keep, json_schema_input_type=_TEXT_OR_LIST)
+    ]
+    | Annotated[
+        tuple[str, ...],
+        BeforeValidator(_keep, json_schema_input_type=str | tuple[str, ...]),
+    ]
+    | None,
 }
 """Columns whose input type is declared inside the column's type, not on the field."""
 
@@ -778,6 +791,8 @@ _FIELD_CONSTRAINTS_DROPPED = {
     "input-type-in-an-alias-under-none",
     "input-type-in-a-generic-alias",
     "input-type-in-a-generic-alias-under-none",
+    "input-type-on-one-member-of-a-wider-union",
+    "input-types-on-two-members",
 }
 """Depth cases where the field's own constraint applies to the node whose input is taken."""
 
@@ -877,7 +892,7 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
             return {
                 key: without_max_items(value)
                 for key, value in node.items()
-                if key != "maxItems"
+                if key not in ("maxItems", "maxLength")
             }
         if isinstance(node, list):
             return [without_max_items(item) for item in node]
@@ -896,7 +911,7 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
     elif case in _FIELD_CONSTRAINTS_DROPPED:
         # Pydantic shows the field's max_length on the input it accepts, but
         # checks it after the validator; a DTO takes the input without it.
-        assert "maxItems" in str(model_input)
+        assert "maxItems" in str(model_input) or "maxLength" in str(model_input)
         assert dto_input == flat(without_max_items(model_input))
     else:
         assert dto_input == model_input

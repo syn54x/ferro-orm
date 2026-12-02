@@ -703,6 +703,8 @@ class Article(Model):
                 article.sizes,
                 article.topics,
                 article.keywords,
+                article.mixed,
+                article.pair,
             )
         ),
         "ArticleUpdate": Update(
@@ -713,6 +715,8 @@ class Article(Model):
                 article.sizes,
                 article.topics,
                 article.keywords,
+                article.mixed,
+                article.pair,
             )
         ),
     }
@@ -726,6 +730,15 @@ class Article(Model):
     )
     topics: TagsOf[str] = Field(default_factory=list, max_length=3)
     keywords: TagsOf[str] | None = Field(default=None, max_length=3)
+    mixed: Annotated[
+        list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+    ] | int | None = Field(default=None, max_length=3)
+    pair: Annotated[
+        list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+    ] | Annotated[
+        tuple[str, ...],
+        BeforeValidator(split, json_schema_input_type=str | tuple[str, ...]),
+    ] | None = Field(default=None, max_length=3)
 """
 
 
@@ -749,6 +762,8 @@ def test_an_input_type_inside_the_columns_type_types_the_dto_field(at_depth):
         list[str],
         str | list[str],
         str | list[str] | None,
+        str | list[str] | int | None,
+        str | list[str] | tuple[str, ...] | None,
     ]
     assert [column.field_type for column in dtos["ArticleUpdate"].columns] == [
         str | int | None,
@@ -757,6 +772,8 @@ def test_an_input_type_inside_the_columns_type_types_the_dto_field(at_depth):
         list[str] | None,
         str | list[str] | None,
         str | list[str] | None,
+        str | list[str] | int | None,
+        str | list[str] | tuple[str, ...] | None,
     ]
 
 
@@ -772,6 +789,8 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
         "sizes": ["1", "2"],
         "topics": "engines,history",
         "keywords": "e,f",
+        "mixed": "aaaa,bbbb",
+        "pair": "cccc,dddd",
     }
 
     created = models.Article(**dtos.ArticleWrite(**sent).model_dump())
@@ -790,6 +809,10 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
         assert (article.topics, article.keywords) == (
             ["engines", "history"],
             ["e", "f"],
+        )
+        assert (article.mixed, list(article.pair)) == (
+            ["aaaa", "bbbb"],
+            ["cccc", "dddd"],
         )
 
 

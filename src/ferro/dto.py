@@ -22,6 +22,7 @@ import keyword
 import sys
 import types
 import typing
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -1373,7 +1374,28 @@ _INPUT = _ItemRule(
 """A field typed by a declared input type keeps none of its `Annotated` items."""
 
 
+_WRITE_FIELDS: weakref.WeakKeyDictionary[type, dict[str, tuple[Any, _FieldNode]]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Each model's write fields as the walk resolved them, by field name."""
+
+
 def _write_field(model: type[Model], name: str) -> tuple[Any, _FieldNode]:
+    """Return a write or update field's type and the walk's report, resolving each column once.
+
+    The resolver and `column` / `update_column`, which a generated file
+    calls when it is imported, read the same resolution.
+
+    Raises:
+        DtoRefusal: See `_walk_write_field`.
+    """
+    resolved = _WRITE_FIELDS.setdefault(model, {})
+    if name not in resolved:
+        resolved[name] = _walk_write_field(model, name)
+    return resolved[name]
+
+
+def _walk_write_field(model: type[Model], name: str) -> tuple[Any, _FieldNode]:
     """Return the type a write or update DTO gives a column, and the walk's report on the field's node.
 
     The one decision of what such a field checks, made by one walk over the
@@ -1474,10 +1496,11 @@ def _type_only(
     A `type` alias, generic or not, is expanded with its arguments; it is
     returned by name only when nothing in the expansion was left behind.
     `field_node`, given while the walk stands on the node a field's own
-    constraints apply to (the field's type, through a union with `None` and
-    through `type` aliases, as pydantic applies them), records whether that
-    node took a declared input type, and with `drop_none` set the walk takes
-    `None` out of that node's union, as a read DTO types its key.
+    constraints apply to (the field's type, through its unions and `type`
+    aliases, as pydantic applies them), records whether that node, or one of
+    its union's members, took a declared input type, and with `drop_none`
+    set the walk takes `None` out of that node's union, as a read DTO types
+    its key.
     """
     alias, args = _alias(annotation)
     if alias is not None:
@@ -1494,19 +1517,19 @@ def _type_only(
             _type_only(part, where, inside, recursed, rule) == part
             for part in (alias.__value__, *args, *defaults)
         )
-        drops_none = (
-            field_node is not None
-            and field_node.drop_none
-            and _type_only(
-                alias.__value__,
-                where,
-                inside,
-                recursed,
-                rule,
-                _FieldNode(drop_none=True),
+        # Whether a key's alias holds None is read on its expansion, with its
+        # arguments in place: `Id[int | None]` holds it, `Id`'s value does not.
+        drops_none = False
+        if field_node is not None and field_node.drop_none:
+            for_key = _expand(
+                alias, args, where, rule.named, "to take None out of the key's type"
             )
-            != alias.__value__
-        )
+            drops_none = (
+                _type_only(
+                    for_key, where, inside, recursed, rule, _FieldNode(drop_none=True)
+                )
+                != for_key
+            )
         if unchanged and not drops_none:
             return annotation
         if alias in recursed:
@@ -1540,8 +1563,10 @@ def _type_only(
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    # Through `X | None` the field's constraints apply to X; through any
-    # other union or container they stay on the field.
+    # A field's own constraints apply to its union's value after the member
+    # that took it ran its validators (pydantic checks them after the union,
+    # on any member), so a member that takes a declared input type takes the
+    # field's constraints off the DTO. Through any other container they stay.
     is_union = origin in (typing.Union, types.UnionType)
     if is_union and field_node is not None and field_node.drop_none:
         members = tuple(
@@ -1552,18 +1577,20 @@ def _type_only(
         if members == args:
             return annotation
         return members[0] if len(members) == 1 else typing.Union[members]
-    optional = is_union and len(args) == 2 and type(None) in args
-    rebuilt = tuple(
-        _type_only(
-            arg,
-            where,
-            seen,
-            recursed,
-            rule,
-            field_node if optional and arg is not type(None) else None,
+    if is_union and field_node is not None:
+        members = [arg for arg in args if arg is not type(None)]
+        reports = [_FieldNode() for _ in members]
+        walked = iter(
+            _type_only(arg, where, seen, recursed, rule, report)
+            for arg, report in zip(members, reports, strict=True)
         )
-        for arg in args
-    )
+        rebuilt = tuple(arg if arg is type(None) else next(walked) for arg in args)
+        if any(report.took_input for report in reports):
+            field_node.took_input = True
+            if len(members) == 1:
+                field_node.input_type = reports[0].input_type
+    else:
+        rebuilt = tuple(_type_only(arg, where, seen, recursed, rule) for arg in args)
     if rebuilt == args:
         return annotation
     if origin in (typing.Union, types.UnionType):
