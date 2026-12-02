@@ -26,7 +26,9 @@ from pydantic import (
     ConfigDict,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
+    PlainSerializer,
     PlainValidator,
+    WrapSerializer,
     WrapValidator,
 )
 from pydantic import Field as PydanticField
@@ -626,6 +628,65 @@ def _refuse_null(value: Any) -> Any:
             "field out to keep its value",
         )
     return value
+
+
+def serializers(model: type[Model], name: str) -> Any:
+    """Return the serializers in a model field's `Annotated` metadata, and nothing else.
+
+    A generated read class types a field whose metadata holds a serializer
+    `Annotated[<type>, serializers(Model, "name")]`, so the value is sent
+    the way the model sends it. No constraint, validator or default comes
+    with it: a read DTO checks types only.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        A `FieldInfo` holding only the field's `PlainSerializer` and
+            `WrapSerializer` metadata, with no default.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from decimal import Decimal
+        from typing import Annotated
+
+        from pydantic import BaseModel, PlainSerializer
+
+        from ferro import Field, Model
+        from ferro.dto import serializers
+
+
+        class Invoice(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            total: Annotated[Decimal, PlainSerializer(str)] = Field(gt=0)
+
+
+        class InvoiceRead(BaseModel):
+            total: Annotated[Decimal, serializers(Invoice, "total")]
+
+
+        assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
+        ```
+    """
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[
+        Any, *_serializers_of(model.model_fields[name]), PydanticField()
+    ]
+    return FieldInfo.from_annotation(annotated)
+
+
+def _serializers_of(declared: FieldInfo) -> list[Any]:
+    """The serializers in a field's `Annotated` metadata, in their order."""
+    return [
+        item
+        for item in declared.metadata
+        if isinstance(item, PlainSerializer | WrapSerializer)
+    ]
 
 
 def config(model: type[Model], **settings: Any) -> ConfigDict:
