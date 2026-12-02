@@ -150,11 +150,11 @@ def test_the_file_just_written_imports_in_a_fresh_interpreter(
 # -- edge cases --------------------------------------------------------------------
 
 
-def test_a_changed_constraint_or_default_needs_no_new_file(
+def test_a_changed_constraint_or_default_value_needs_no_new_file(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     synced(project, capsys)
-    write_articles(
+    rewrite_articles(
         project,
         ARTICLES.replace("max_length=120", "max_length=5").replace(
             'slug: str = "draft"', 'slug: str = "post"'
@@ -178,23 +178,52 @@ def test_a_changed_constraint_or_default_needs_no_new_file(
     )
 
     assert imported.returncode == 0, imported.stderr
+    assert check(capsys)[0] == 0
 
 
 # -- error paths -------------------------------------------------------------------
 
+RELATION = "    author_id: int = Field(foreign_key=Author)\n\n    author: Relation[Author]"
+NULLABLE_RELATION = (
+    "    author_id: int | None = Field(default=None, foreign_key=Author)\n\n"
+    "    author: Relation[Author | None]"
+)
+DTOS = """\
+        "ArticleWrite": Write(lambda article: (article.title, article.slug)),
+        "ArticleRead": Read(
+            lambda article: (article.id, article.title),
+            nested={"author": "AuthorRead"},
+        ),
+"""
+READ_FIRST = """\
+        "ArticleRead": Read(
+            lambda article: (article.id, article.title),
+            nested={"author": "AuthorRead"},
+        ),
+        "ArticleWrite": Write(lambda article: (article.title, article.slug)),
+"""
+BRIEF_ON_AUTHOR = '        "AuthorBrief": Read(lambda author: (author.id,)),\n'
+BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\n'
+
 
 @pytest.mark.parametrize(
-    ("old", "new"),
+    "edits",
     [
-        (
-            "(article.title, article.slug)",
-            "(article.title, article.slug, article.views)",
-        ),
-        ("(article.title, article.slug)", "(article.slug, article.title)"),
-        ('slug: str = "draft"', 'slug: str | None = "draft"'),
-        ('"ArticleWrite": Write(', '"ArticleWrite": Update('),
-        ("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation"),
-        ('nested={"author": "AuthorRead"}', 'nested={"author": "AuthorBrief"}'),
+        [
+            (
+                "(article.title, article.slug)",
+                "(article.title, article.slug, article.views)",
+            )
+        ],
+        [("(article.title, article.slug)", "(article.slug, article.title)")],
+        [('slug: str = "draft"', 'slug: str | None = "draft"')],
+        [('"ArticleWrite": Write(', '"ArticleWrite": Update(')],
+        [("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation")],
+        [('nested={"author": "AuthorRead"}', 'nested={"author": "AuthorBrief"}')],
+        [(RELATION, NULLABLE_RELATION)],
+        [('slug: str = "draft"', "slug: str")],
+        [(DTOS, READ_FIRST)],
+        [(BRIEF_ON_AUTHOR, ""), (DTOS, DTOS + BRIEF_ON_ARTICLE)],
     ],
     ids=[
         "column-added",
@@ -203,26 +232,53 @@ def test_a_changed_constraint_or_default_needs_no_new_file(
         "kind-changed",
         "validator-added",
         "nested-target-changed",
+        "relation-made-nullable",
+        "default-removed",
+        "dtos-reordered",
+        "dto-moved-to-another-model",
     ],
 )
-def test_importing_a_file_the_model_moved_past_is_refused_naming_sync(
-    project: Path, capsys: pytest.CaptureFixture[str], old: str, new: str
+def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(
+    project: Path, capsys: pytest.CaptureFixture[str], edits: list[tuple[str, str]]
 ):
     synced(project, capsys)
-    changed = ARTICLES.replace(old, new).replace(
+    changed = ARTICLES.replace(
         "import Field, Forward, Model, Read, Relation, Write",
         "import Field, Forward, Model, Read, Relation, Update, Write",
     )
-    assert changed != ARTICLES
-    write_articles(project, changed)
+    for old, new in edits:
+        assert old in changed
+        changed = changed.replace(old, new)
+    rewrite_articles(project, changed)
+
+    imported = fresh_import(project)
+    code, out = check(capsys)
+
+    assert imported.returncode == 1
+    assert "ImportError" in imported.stderr
+    assert "articles_dtos.py is stale" in imported.stderr
+    assert "Article" in imported.stderr
+    assert "ferro dto sync" in imported.stderr
+    assert code == 3
+    assert "articles_dtos.py is stale" in out and "ferro dto sync" in out
+    assert "edited by hand" not in out
+
+
+def test_importing_the_file_of_a_module_that_declares_no_dto_is_refused(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    synced(project, capsys)
+    write_articles(project, ARTICLES.replace("__ferro_dtos__", "_was_dtos"))
 
     imported = fresh_import(project)
 
     assert imported.returncode == 1
     assert "ImportError" in imported.stderr
-    assert "articles_dtos.py" in imported.stderr
-    assert "Article" in imported.stderr
-    assert "ferro dto sync" in imported.stderr
+    assert "articles_dtos.py was written from the DTOs declared in articles" in (
+        imported.stderr
+    )
+    assert "declares none any more" in imported.stderr
+    assert "run `ferro dto sync`, which removes" in imported.stderr
 
 
 def test_check_reports_a_missing_file(

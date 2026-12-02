@@ -13,9 +13,7 @@ settings are read from the model when the generated file is imported.
 from __future__ import annotations
 
 import difflib
-import hashlib
 import inspect
-import json
 import keyword
 import types
 import typing
@@ -704,68 +702,53 @@ def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:
-    """Return a digest of what a generated file holds for `dtos`.
+    """Return a digest of the source `ferro dto sync` writes for `dtos`.
 
-    It covers each DTO's name and kind, its listed columns in order, their
-    types, its nested targets and the field validators it carries. A
-    column's constraints and default are not in it: the generated file
-    reads them from the model at import, so changing one needs no new file.
+    The digest is taken over the generated file's text apart from its last
+    line, which holds the digest. So it changes exactly when a line of the
+    file would: a DTO's name, kind, model, order or columns, a field's type,
+    whether it is required, a nested target and whether it may be `None`,
+    or the field validators the file says it runs. A constraint or a default
+    value is read from the model at import, so changing one changes no line
+    and needs no new file.
 
     Args:
-        dtos: The DTOs one generated file holds, in any order.
+        dtos: The DTOs of one models module, in the order the file lists
+            them.
 
     Returns:
         A hex digest, the same in every process for the same declarations.
+
+    Raises:
+        DtoRefusal: A DTO cannot be written as source; the message names
+            the fix.
     """
-    entries = sorted(
-        json.dumps(
-            [
-                dto.name,
-                dto.kind,
-                [
-                    [
-                        column.name,
-                        _spelled(column.annotation),
-                        []
-                        if dto.kind == "read"
-                        else sorted(
-                            [key, validator.info.mode]
-                            for key, validator in _carried_validators(
-                                dto.model, column.name
-                            ).items()
-                        ),
-                    ]
-                    for column in dto.columns
-                ],
-                list(dto.nested.items()),
-            ]
-        )
-        for dto in dtos
-    )
-    return hashlib.sha256("\n".join(entries).encode()).hexdigest()[:16]
+    from ._dto_source import _source_digest
+
+    return _source_digest(list(dtos))
 
 
-_fingerprint_of = fingerprint
-"""`fingerprint`, for `require_current`, whose parameter takes the name."""
+def _module_dtos(module_name: str) -> list[Dto]:
+    """Return the DTOs a models module's models declare, in the order its file lists them.
 
+    Args:
+        module_name: The models module's dotted name, such as `articles`.
 
-def _spelled(annotation: Any) -> str:
-    """A type as the fingerprint reads it: classes by full name, `Annotated` items left out at any depth."""
-    if isinstance(annotation, typing.TypeAliasType):
-        return f"{annotation.__module__}.{annotation.__name__}"
-    origin = typing.get_origin(annotation)
-    if origin is Annotated:
-        return _spelled(annotation.__origin__)
-    args = typing.get_args(annotation)
-    if origin in (typing.Union, types.UnionType):
-        return " | ".join(_spelled(arg) for arg in args)
-    if origin is not None:
-        return f"{_spelled(origin)}[{', '.join(_spelled(arg) for arg in args)}]"
-    if isinstance(annotation, list):
-        return f"[{', '.join(_spelled(arg) for arg in annotation)}]"
-    if isinstance(annotation, type):
-        return f"{annotation.__module__}.{annotation.__qualname__}"
-    return repr(annotation)
+    Returns:
+        Each registered model of the module in registration order, and each
+            of its DTOs in declaration order; empty when none declares one.
+
+    Raises:
+        DtoRefusal: A declaration is refused; the message names the fix.
+    """
+    from .registry import REGISTRY
+
+    return [
+        dto
+        for model in REGISTRY.models().values()
+        if isinstance(model, type) and model.__module__ == module_name
+        for dto in resolve(model).values()
+    ]
 
 
 def require_current(module_name: str, fingerprint: str) -> None:
@@ -785,15 +768,9 @@ def require_current(module_name: str, fingerprint: str) -> None:
             `ferro dto sync`.
     """
     from ._dto_source import _dtos_path
-    from .registry import REGISTRY
 
-    models = [
-        model
-        for model in REGISTRY.models().values()
-        if isinstance(model, type) and model.__module__ == module_name
-    ]
-    dtos = [dto for model in models for dto in resolve(model).values()]
-    if _fingerprint_of(dtos) == fingerprint:
+    dtos = _module_dtos(module_name)
+    if dtos and _fingerprint_of(dtos) == fingerprint:
         return
     generated = _dtos_path(module_name)
     if not dtos:
@@ -808,6 +785,10 @@ def require_current(module_name: str, fingerprint: str) -> None:
         f"{declaring}) changed since it was written; run `ferro dto sync` to "
         f"write it again"
     )
+
+
+_fingerprint_of = fingerprint
+"""`fingerprint`, for `require_current`, whose parameter takes the name."""
 
 
 _FIELD_ATTRIBUTES = tuple(

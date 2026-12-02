@@ -12,6 +12,7 @@ from typing import Annotated
 class ArticleWrite(BaseModel):
     model_config = config(Article, extra="forbid")
     __ferro_dto__ = (Article, "ArticleWrite")
+    # Runs Article's field validators: title_is_not_shouted on title
 
     title: Annotated[str, column(Article, "title")]
     token: Annotated[SecretStr, column(Article, "token")]
@@ -22,10 +23,11 @@ class ArticleWrite(BaseModel):
 class ArticleUpdate(BaseModel):
     model_config = config(Article, extra="forbid")
     __ferro_dto__ = (Article, "ArticleUpdate")
+    # Runs Article's field validators: title_is_not_shouted on title
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
 
 
-# Refuses this file once the DTOs declared in its models module change.
-require_current("articles", "cb5f2b28bf478ebf")
+# Refuses this file once sync would write any line above differently.
+require_current("articles", "7cfa726d337785f1")

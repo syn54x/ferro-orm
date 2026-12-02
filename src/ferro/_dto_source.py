@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import builtins
 import enum
+import hashlib
 import re
 import sys
 import types
@@ -38,10 +39,10 @@ from .dto import (
     Dto,
     DtoColumn,
     DtoRefusal,
+    _carried_validators,
+    _module_dtos,
     _nested_target,
     _read_type,
-    fingerprint,
-    resolve,
 )
 
 if TYPE_CHECKING:
@@ -155,15 +156,12 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
     """Every module that holds a configured database's model, or is named as a models module, and its DTOs."""
     if not settings.databases:
         settings.database()  # raises the refusal that says where it searched
-    models: list[Any] = []
-    by_module: dict[str, list[Dto]] = {}
+    modules: dict[str, None] = {}
     for database in settings.databases.values():
-        models.extend(m for m in database.import_models() if m not in models)
-        for module in database.models:
-            by_module.setdefault(module, [])
-    for model in models:
-        by_module.setdefault(model.__module__, []).extend(resolve(model).values())
-    return by_module
+        models = database.import_models()
+        modules.update(dict.fromkeys(database.models))
+        modules.update(dict.fromkeys(model.__module__ for model in models))
+    return {module: _module_dtos(module) for module in modules}
 
 
 def _is_generated(path: Path) -> bool:
@@ -189,6 +187,23 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
             or a field's type cannot be written as source; the message names
             the fix.
     """
+    body, require = _source(module_name, dtos)
+    digest = _digest(body)
+    return f'{body}\n\n{_CURRENT_NOTE}{require}("{module_name}", "{digest}")\n'
+
+
+def _source_digest(dtos: list[Dto]) -> str:
+    """The digest of the file `dtos` give, as its last line holds it."""
+    module_name = dtos[0].model.__module__ if dtos else ""
+    return _digest(_source(module_name, dtos)[0])
+
+
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
+    """The file's text but its last line, and how it spells `require_current`."""
     _refuse_clashing_names(module_name, dtos)
     imports = _Imports(
         {dto.name for dto in dtos}
@@ -204,18 +219,18 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
     classes = [_render_class(dto, imports) for dto in dtos]
     require = imports.need("ferro.dto", "require_current")
     late = imports.render_late()
-    return "\n\n".join(
+    body = "\n\n".join(
         [
             _HEADER.format(module=module_name) + "\n" + imports.render(),
             *classes,
             *([_LATE_NOTE + late] if late else []),
-            f'{_CURRENT_NOTE}{require}("{module_name}", "{fingerprint(dtos)}")\n',
         ]
     )
+    return body, require
 
 
 _CURRENT_NOTE = """\
-# Refuses this file once the DTOs declared in its models module change.
+# Refuses this file once sync would write any line above differently.
 """
 
 _LATE_NOTE = """\
@@ -233,6 +248,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
+        *_validators_note(dto),
         "",
     ]
     for column in dto.columns:
@@ -257,6 +273,20 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     for relation, target in dto.nested.items():
         lines.append(f"    {relation}: {_nested_field(dto, relation, target, imports)}")
     return "\n".join(lines) + "\n"
+
+
+def _validators_note(dto: Dto) -> list[str]:
+    """The comment naming the model's field validators a write or update class runs."""
+    if dto.kind == "read":
+        return []
+    carried = [
+        f"{validator} on {column.name}"
+        for column in dto.columns
+        for validator in _carried_validators(dto.model, column.name)
+    ]
+    if not carried:
+        return []
+    return [f"    # Runs {dto.model.__name__}'s field validators: {', '.join(carried)}"]
 
 
 def _nested_field(dto: Dto, relation: str, target: str, imports: _Imports) -> str:
