@@ -784,7 +784,7 @@ def require_current(module_name: str, fingerprint: str) -> None:
             or it declares none any more; the message names the file and
             `ferro dto sync`.
     """
-    from ._dto_source import DTOS_SUFFIX
+    from ._dto_source import _dtos_path
     from .registry import REGISTRY
 
     models = [
@@ -795,7 +795,7 @@ def require_current(module_name: str, fingerprint: str) -> None:
     dtos = [dto for model in models for dto in resolve(model).values()]
     if _fingerprint_of(dtos) == fingerprint:
         return
-    generated = f"{module_name}{DTOS_SUFFIX}.py"
+    generated = _dtos_path(module_name)
     if not dtos:
         raise ImportError(
             f"{generated} was written from the DTOs declared in {module_name}, "
