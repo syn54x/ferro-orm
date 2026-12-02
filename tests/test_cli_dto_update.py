@@ -496,3 +496,114 @@ def test_an_alias_holding_a_validator_beside_a_constraint_is_refused_naming_the_
     assert "its own `type` statement" in err
     assert "Traceback" not in out + err
     assert not (project / "articles_dtos.py").exists()
+
+
+TAGGED = """
+from typing import Annotated
+
+from pydantic import BeforeValidator
+
+from ferro import Field, Model, Update, Write
+
+CALLS: list[object] = []
+
+
+def split(value):
+    CALLS.append(value)
+    return value.split(",") if isinstance(value, str) else value
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleWrite": Write(lambda article: (article.tags, article.labels)),
+        "ArticleUpdate": Update(lambda article: (article.tags, article.labels)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    tags: Annotated[list[str], BeforeValidator(split)] = Field(default_factory=list)
+    labels: Annotated[
+        list[str], BeforeValidator(split, json_schema_input_type=INPUT_TYPE)
+    ] = Field(default_factory=list, max_length=2)
+"""
+
+
+@pytest.fixture
+def tagged(project: Path, capsys: pytest.CaptureFixture[str]):
+    write_source(
+        project / "articles.py", TAGGED.replace("INPUT_TYPE", "str | list[str]")
+    )
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return sys.modules["articles"], importlib.import_module("articles_dtos")
+
+
+def test_a_column_takes_its_declared_type_without_an_input_type(project: Path, tagged):
+    models, dtos = tagged
+    text = (project / "articles_dtos.py").read_text()
+
+    assert '    tags: list[str] = column(Article, "tags")\n' in text
+    assert '    tags: list[str] | None = update_column(Article, "tags")\n' in text
+    with pytest.raises(ValidationError):
+        dtos.ArticleWrite(tags="a,b")
+    models.CALLS.clear()
+    article = models.Article(**dtos.ArticleWrite(tags=["a", "b"]).model_dump())
+    assert article.tags == ["a", "b"]
+    assert models.CALLS.count(["a", "b"]) == 1
+
+
+def test_a_declared_input_type_is_the_dto_fields_type_without_constraints(
+    project: Path, tagged
+):
+    models, dtos = tagged
+    text = (project / "articles_dtos.py").read_text()
+
+    assert '    labels: str | list[str] = column(Article, "labels")\n' in text
+    assert (
+        '    labels: str | list[str] | None = update_column(Article, "labels")\n'
+        in text
+    )
+    body = dtos.ArticleWrite(labels="a,b")
+    assert dtos.ArticleWrite(labels="a,b,c").labels == "a,b,c"
+    with pytest.raises(ValidationError):
+        dtos.ArticleWrite(labels=7)
+    assert models.Article(**body.model_dump()).labels == ["a", "b"]
+    with pytest.raises(ValidationError, match="at most 2 items"):
+        models.Article(**dtos.ArticleWrite(labels="a,b,c").model_dump())
+    article = models.Article(id=1)
+    article.patch(dtos.ArticleUpdate(labels="c,d"))
+    assert article.labels == ["c", "d"]
+
+
+def test_field_type_is_what_the_generated_file_writes(tagged):
+    models, _ = tagged
+
+    write, update = (
+        models.Article.dtos()["ArticleWrite"],
+        models.Article.dtos()["ArticleUpdate"],
+    )
+
+    assert [column.field_type for column in write.columns] == [
+        list[str],
+        str | list[str],
+    ]
+    assert [column.field_type for column in update.columns] == [
+        list[str] | None,
+        str | list[str] | None,
+    ]
+
+
+def test_adding_an_input_type_makes_the_file_stale(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+    from tests.test_cli_dto_sync import rewrite_articles
+
+    plain = TAGGED.replace(", json_schema_input_type=INPUT_TYPE", "")
+    write_source(project / "articles.py", plain)
+    assert sync(capsys)[0] == 0
+    rewrite_articles(project, TAGGED.replace("INPUT_TYPE", "str | list[str]"))
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "articles_dtos.py is stale" in out

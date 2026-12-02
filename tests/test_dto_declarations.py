@@ -632,3 +632,49 @@ def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
             specs[name].secret_class,
         ), name
     assert [name for name in specs if specs[name].nullable] == ["nickname", "legacy"]
+
+
+@pytest.mark.parametrize(
+    ("validators", "expected"),
+    [
+        ("plain-without-input", list[str]),
+        ("outer-before-wins", str | list[str]),
+        ("undeclared-outer-passes-inward", int | list[str]),
+        ("input-type-constraint-left-behind", str),
+    ],
+)
+def test_the_outermost_declared_input_type_types_the_write_field(validators, expected):
+    from typing import Annotated
+
+    from annotated_types import MaxLen
+    from pydantic import BeforeValidator, PlainValidator, WrapValidator
+
+    def keep(value):
+        return value
+
+    def wrap(value, handler):
+        return handler(value)
+
+    chosen = {
+        "plain-without-input": [PlainValidator(keep)],
+        "outer-before-wins": [
+            BeforeValidator(keep, json_schema_input_type=int | list[str]),
+            BeforeValidator(keep, json_schema_input_type=str | list[str]),
+        ],
+        "undeclared-outer-passes-inward": [
+            BeforeValidator(keep, json_schema_input_type=int | list[str]),
+            WrapValidator(wrap),
+        ],
+        "input-type-constraint-left-behind": [
+            BeforeValidator(keep, json_schema_input_type=Annotated[str, MaxLen(9)])
+        ],
+    }[validators]
+
+    class Article(Model):
+        __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.tags,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        tags: Annotated[list[str], *chosen] = Field(default_factory=list)
+
+    (column,) = Article.dtos()["ArticleWrite"].columns
+    assert column.field_type == expected

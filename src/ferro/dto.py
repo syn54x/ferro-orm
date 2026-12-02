@@ -899,12 +899,43 @@ def column(model: type[Model], name: str) -> Any:
 
 
 def _carried_metadata(model: type[Model], name: str) -> list[Any]:
-    """The field's metadata a write or update DTO field carries: its constraints alone."""
+    """The field's metadata a write or update DTO field carries: its constraints alone.
+
+    A column whose input validator declares the input it accepts carries
+    none: its constraints were written for the value after that validator.
+    """
+    if _declared_input_type(model, name) is not _NO_INPUT_TYPE:
+        return []
     return [
         item
         for item in model.model_fields[name].metadata
         if not isinstance(item, FerroField) and _WRITE.keeps(item)
     ]
+
+
+_NO_INPUT_TYPE = object()
+"""What `_declared_input_type` returns for a column whose validators declare no input."""
+
+
+def _declared_input_type(model: type[Model], name: str) -> Any:
+    """The input type the column's validators declare, as pydantic's JSON schema shows it.
+
+    Pydantic applies a field's `Annotated` items in order, so the last is
+    outermost and runs first. Walking outward in, the first `BeforeValidator`
+    or `WrapValidator` that sets `json_schema_input_type` gives the input; one
+    that does not passes the question to the item inside it. A
+    `PlainValidator` replaces everything inside it, so it ends the walk: its
+    own input type when set (pydantic's default for it is `Any`), else none.
+    A `@field_validator(mode="before")` cannot declare one.
+    """
+    for item in reversed(model.model_fields[name].metadata):
+        if isinstance(item, PlainValidator):
+            given = item.json_schema_input_type
+            return _NO_INPUT_TYPE if given is Any else given
+        if isinstance(item, (BeforeValidator, WrapValidator)):
+            if item.json_schema_input_type is not PydanticUndefined:
+                return item.json_schema_input_type
+    return _NO_INPUT_TYPE
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:
@@ -1322,6 +1353,14 @@ _WRITE = _ItemRule(
 )
 """A write or update field checks a request's shape: its constraints, no user function."""
 
+_INPUT = _ItemRule(
+    keeps=lambda item: False,
+    left="a constraint, validator or serializer",
+    named="a write or update DTO",
+    fix="declare the input type without it, and check the rule on the model's field",
+)
+"""A field typed by a declared input type keeps none of its `Annotated` items."""
+
 
 def _write_type(model: type[Model], name: str) -> Any:
     """Return the type a write or update DTO gives a column.
@@ -1329,7 +1368,10 @@ def _write_type(model: type[Model], name: str) -> Any:
     The one decision of what such a field checks: the column's type with
     every validator and serializer function left behind, at any depth, its
     constraints kept. A `type` alias keeps its name when it holds no such
-    function.
+    function. When the column's input validator declares
+    `json_schema_input_type`, the field takes that type instead, with every
+    `Annotated` item left behind, since the column's constraints apply to
+    the value after the validator.
 
     Raises:
         DtoRefusal: Leaving the function behind leaves a constraint inside
@@ -1338,6 +1380,9 @@ def _write_type(model: type[Model], name: str) -> Any:
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
+    accepted = _declared_input_type(model, name)
+    if accepted is not _NO_INPUT_TYPE:
+        return _type_only(accepted, where, frozenset(), set(), _INPUT)
     written = _type_only(declared.annotation, where, frozenset(), set(), _WRITE)
     if written != declared.annotation and _annotated_items(written):
         raise DtoRefusal(
