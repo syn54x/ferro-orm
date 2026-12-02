@@ -240,6 +240,10 @@ class DtoColumn:
     serializers: tuple[Any, ...] = ()
     """On a read DTO, the serializers `read_type` keeps from the column's
     `Annotated` metadata, each where it sat; empty on a write or update DTO."""
+    field_serializer: str | None = None
+    """On a read DTO, the model's `@field_serializer` method that sends the
+    column, by name, which the field sends its value through; `None` when
+    the model declares none, and on a write or update DTO."""
     validators: tuple[str, ...] = ()
     """On a write or update DTO, the model's `@field_validator` methods over
     the column that the field runs, by name; empty on a read DTO."""
@@ -745,6 +749,7 @@ def _column(
             field=field_info,
             read_type=read_type,
             serializers=kept,
+            field_serializer=_carried_serializer(model, name),
         )
     return DtoColumn(
         name=name,
@@ -1161,6 +1166,114 @@ def serializers(model: type[Model], name: str) -> Any:
     # signature says type[Any].
     annotated: Any = Annotated[Any, *kept, PydanticField()]
     return FieldInfo.from_annotation(annotated)
+
+
+def _carried_serializer(model: type[Model], name: str) -> str | None:
+    """The name of the model's `@field_serializer` that sends the field, if any.
+
+    Pydantic sends a field through the last field serializer declared over
+    it, by name or by `"*"`, so a read field carries that one.
+    """
+    names = [
+        key
+        for key, serializer in model.__pydantic_decorators__.field_serializers.items()
+        if name in serializer.info.fields or "*" in serializer.info.fields
+    ]
+    return names[-1] if names else None
+
+
+def serializer_of(model: type[Model], name: str) -> Any:
+    """Return the model's `@field_serializer` over a field, for a read DTO's field.
+
+    A generated read class types a field the model sends through a field
+    serializer `Annotated[<type>, serializer_of(Model, "name")]`, so the DTO
+    sends the value the way the model does. A serializer that takes `self`
+    receives the DTO instance.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        An `Annotated` item that sends the field through the model's field
+            serializer.
+
+    Raises:
+        KeyError: The model declares no field serializer over `name`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from typing import Annotated
+
+        from pydantic import BaseModel, field_serializer
+
+        from ferro import Field, Model
+        from ferro.dto import serializer_of
+
+
+        class Lamp(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            watts: int
+
+            @field_serializer("watts")
+            def show_watts(self, watts: int) -> str:
+                return f"{watts} W"
+
+
+        class LampRead(BaseModel):
+            watts: Annotated[int, serializer_of(Lamp, "watts")]
+
+
+        assert LampRead(watts=40).model_dump() == {"watts": "40 W"}
+        ```
+    """
+    carried = _carried_serializer(model, name)
+    if carried is None:
+        raise KeyError(f"{model.__name__} declares no field serializer over {name}")
+    return _FieldSerializer(model, carried)
+
+
+class _FieldSerializer:
+    """A model's field serializer, applied to a DTO field as the model applies it."""
+
+    def __init__(self, model: type[Model], method: str) -> None:
+        self._model = model
+        self._decorator = model.__pydantic_decorators__.field_serializers[method]
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        from pydantic._internal._decorators import (
+            get_callable_return_type,
+            inspect_field_serializer,
+        )
+
+        schema = handler(source)
+        func, info = self._decorator.func, self._decorator.info
+        is_field_serializer, info_arg = inspect_field_serializer(func, info.mode)
+        return_type = info.return_type
+        if return_type is PydanticUndefined:
+            return_type = get_callable_return_type(func)
+        return_schema = (
+            None
+            if return_type is PydanticUndefined
+            else handler.generate_schema(return_type)
+        )
+        serialize = (
+            core_schema.wrap_serializer_function_ser_schema
+            if info.mode == "wrap"
+            else core_schema.plain_serializer_function_ser_schema
+        )
+        return {
+            **schema,
+            "serialization": serialize(
+                func,
+                is_field_serializer=is_field_serializer,
+                info_arg=info_arg,
+                return_schema=return_schema,
+                when_used=info.when_used,
+            ),
+        }
 
 
 _SERIALIZERS = (PlainSerializer, WrapSerializer)

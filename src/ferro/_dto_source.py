@@ -268,17 +268,24 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
 
 
 def _validators_note(dto: Dto) -> list[str]:
-    """The comment naming the model's field validators a write or update class runs."""
+    """The comment naming the model's field validators or serializers the class carries."""
     if dto.kind == "read":
-        return []
-    carried = [
-        f"{validator} on {column.name}"
-        for column in dto.columns
-        for validator in column.validators
-    ]
+        carried = [
+            f"{column.field_serializer} on {column.name}"
+            for column in dto.columns
+            if column.field_serializer is not None
+        ]
+        said = "Sends values through {model}'s field serializers: "
+    else:
+        carried = [
+            f"{validator} on {column.name}"
+            for column in dto.columns
+            for validator in column.validators
+        ]
+        said = "Runs {model}'s field validators: "
     if not carried:
         return []
-    return [f"    # Runs {dto.model.__name__}'s field validators: {', '.join(carried)}"]
+    return ["    # " + said.format(model=dto.model.__name__) + ", ".join(carried)]
 
 
 def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
@@ -307,7 +314,13 @@ def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
         helper = imports.need("ferro.dto", "serializers")
         serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
     where = f"{dto.model.__name__}.{column.name}"
-    return imports.type(annotation, where, serializers=serializers)
+    written = imports.type(annotation, where, serializers=serializers)
+    if column.field_serializer is None:
+        return written
+    annotated = imports.need("typing", "Annotated")
+    helper = imports.need("ferro.dto", "serializer_of")
+    model = imports.name(dto.model)
+    return f'{annotated}[{written}, {helper}({model}, "{column.name}")]'
 
 
 def _admits_none(annotation: Any) -> bool:

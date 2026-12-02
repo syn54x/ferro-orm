@@ -175,6 +175,71 @@ def test_a_serializer_in_the_annotated_metadata_is_kept(
     assert ArticleRead.model_validate(row()).model_dump()["price"] == "2.50"
 
 
+FIELD_SERIALIZED = """
+from pydantic import field_serializer
+
+from ferro import Field, Model, Read
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleRead": Read(lambda article: (article.id, article.price, article.title)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    price: int
+    title: str
+"""
+
+PLAIN_SERIALIZER = """
+    @field_serializer("price")
+    def show_price(self, price: int) -> str:
+        return f"${price} for {self.title}"
+"""
+
+WRAP_SERIALIZER = """
+    @field_serializer("price", mode="wrap")
+    def show_price(self, price, handler, info):
+        return f"{handler(price)} in {info.mode}"
+"""
+
+
+@pytest.mark.parametrize(
+    "serializer", [PLAIN_SERIALIZER, WRAP_SERIALIZER], ids=["plain", "wrap"]
+)
+def test_a_models_field_serializer_sends_the_value_as_the_model_does(
+    project: Path, capsys: pytest.CaptureFixture[str], serializer: str
+):
+    (project / "articles.py").write_text(FIELD_SERIALIZED + serializer)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    Article = sys.modules["articles"].Article
+    ArticleRead = importlib.import_module("articles_dtos").ArticleRead
+    article = Article(id=1, price=3, title="Lamp")
+
+    read = ArticleRead.model_validate(article)
+
+    assert read.model_dump() == article.model_dump()
+    assert read.model_dump_json() == article.model_dump_json()
+    assert "show_price on price" in (project / "articles_dtos.py").read_text()
+
+
+def test_a_field_serializer_added_to_the_model_makes_the_file_stale(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+    from tests.test_cli_dto_sync import rewrite_articles
+
+    (project / "articles.py").write_text(textwrap.dedent(FIELD_SERIALIZED))
+    assert sync(capsys)[0] == 0
+    rewrite_articles(project, FIELD_SERIALIZED + PLAIN_SERIALIZER)
+
+    code, out = check(capsys)
+
+    assert code == 3
+    assert "articles_dtos.py is stale" in out
+
+
 # -- error paths -------------------------------------------------------------------
 
 
