@@ -145,7 +145,12 @@ def test_a_read_may_list_the_key_and_a_generated_column_and_a_write_the_key_and_
             "SecretBytes",
         ),
         ("ArticleRead", Read(lambda article: (article.author,)), "author", "nested="),
-        ("ArticleWrite", Write(lambda article: (article.author,)), "author", "author_id"),
+        (
+            "ArticleWrite",
+            Write(lambda article: (article.author,)),
+            "author",
+            "author_id",
+        ),
     ],
 )
 def test_each_bad_declaration_is_refused_naming_model_dto_column_and_fix(
