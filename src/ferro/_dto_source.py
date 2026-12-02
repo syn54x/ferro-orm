@@ -36,8 +36,8 @@ import re
 import sys
 import types
 import typing
-from pathlib import Path
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .dto import (
