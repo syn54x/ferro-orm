@@ -960,36 +960,49 @@ def module_dtos(module_name: str) -> list[Dto]:
     ]
 
 
-def require_current(module_name: str, fingerprint: str) -> None:
+def require_current(module_name: str, fingerprint: str, *targets: str) -> None:
     """Refuse a generated file whose models' DTOs no longer give its fingerprint.
 
     `ferro dto sync` writes this call right after each generated file's
     header, ahead of its imports, so a file written from an older
     declaration is refused before it imports a model or builds a class, and
-    never serves a request. It imports the models module itself.
+    never serves a request. It imports the models module, and the models
+    modules its nested fields point into, before it reads the DTOs.
 
     Args:
         module_name: The models module the file was written from.
         fingerprint: What [`fingerprint`][ferro.dto.fingerprint] gave the
             module's DTOs when the file was written.
+        *targets: The other models modules whose models the file's nested
+            fields point at.
 
     Raises:
         ImportError: The module's DTOs changed since the file was written,
-            or it declares none any more; the message names the file and
-            `ferro dto sync`.
+            one of the modules is gone, or the module declares no DTO any
+            more; the message names the file and what to do.
     """
     from ._dto_source import dtos_path
 
-    importlib.import_module(module_name)
+    for name in (module_name, *targets):
+        try:
+            importlib.import_module(name)
+        except ModuleNotFoundError as missing:
+            if missing.name is None or not name.startswith(missing.name):
+                raise
+            raise ImportError(
+                f"{module_name}{DTOS_SUFFIX} is stale: it was written from models "
+                f"in {name}, which no longer imports; run `ferro dto sync` to "
+                f"write it again"
+            ) from missing
+    generated = dtos_path(module_name)
     dtos = module_dtos(module_name)
     if dtos and _fingerprint_of(dtos) == fingerprint:
         return
-    generated = dtos_path(module_name)
     if not dtos:
         raise ImportError(
             f"{generated} was written from the DTOs declared in {module_name}, "
-            f"which declares none any more; run `ferro dto sync`, which removes "
-            f"{generated}, and stop importing it"
+            f"which declares none any more; stop importing it, then run `ferro "
+            f"dto sync`, which removes {generated}"
         )
     declaring = ", ".join(sorted({dto.model.__name__ for dto in dtos}))
     raise ImportError(

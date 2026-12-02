@@ -168,7 +168,10 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
     if not settings.databases:
         settings.database()  # raises the refusal that says where it searched
     modules: dict[str, None] = {}
-    with _current_dtos():
+    configured = [
+        module for database in settings.databases.values() for module in database.models
+    ]
+    with _current_dtos(configured):
         for database in settings.databases.values():
             models = database.import_models()
             modules.update(dict.fromkeys(database.models))
@@ -177,7 +180,7 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
 
 
 @contextlib.contextmanager
-def _current_dtos() -> Iterator[None]:
+def _current_dtos(models_modules: list[str]) -> Iterator[None]:
     """While the models are imported, a generated module is what sync would write now.
 
     The application the models live in may import its generated files on
@@ -187,10 +190,13 @@ def _current_dtos() -> Iterator[None]:
     run. Within this block an import of a generated file, or of a missing
     `<module>_dtos` beside a models module, runs the source sync would
     write from the current declarations instead, so code that reads the
-    classes at import sees the classes sync is about to write. The modules
-    it ran are removed after the block, so a later import reads the disk.
+    classes at import sees the classes sync is about to write. Before it
+    resolves a module's DTOs, it imports every configured models module, so
+    a nested field's target is defined whichever module the import reached
+    first. The modules it ran are removed after the block, so a later import
+    reads the disk.
     """
-    finder = _CurrentDtosFinder()
+    finder = _CurrentDtosFinder(models_modules)
     sys.meta_path.insert(0, finder)
     try:
         yield
@@ -203,7 +209,9 @@ def _current_dtos() -> Iterator[None]:
 class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Finds a generated module and runs the source sync would write for it."""
 
-    def __init__(self) -> None:
+    def __init__(self, models_modules: list[str]) -> None:
+        self.models_modules = models_modules
+        """The configured models modules, imported before any DTO is resolved."""
         self.made: list[str] = []
         """Each module this finder ran, to remove when the import is done."""
 
@@ -227,8 +235,16 @@ class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module: types.ModuleType) -> None:
         name = module.__name__
         models = name.removesuffix(DTOS_SUFFIX)
-        importlib.import_module(models)
+        for configured in (*self.models_modules, models):
+            importlib.import_module(configured)
         dtos = module_dtos(models)
+        origin = module.__spec__.origin if module.__spec__ else None
+        if not dtos and origin is not None:
+            raise DtoRefusal(
+                f"{name} is imported while the models are, but {models} declares "
+                f"no DTO any more, so sync removes {origin}; stop importing "
+                f"{name}, then run `ferro dto sync` again"
+            )
         if not dtos:
             raise ModuleNotFoundError(
                 f"No module named {name!r}: {models} declares no DTO", name=name
@@ -263,7 +279,18 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
     """
     header, imports, rest = _source(module_name, dtos)
     digest = _digest(header + imports + rest)
-    check = f'{_CURRENT_NOTE}require_current("{module_name}", "{digest}")'
+    # The models modules nested fields point into, which the check imports
+    # before it resolves, so a target named by string is defined.
+    targets = sorted(
+        {
+            nested.model.__module__
+            for dto in dtos
+            for nested in dto.nested_fields
+            if nested.model.__module__ != module_name
+        }
+    )
+    arguments = ", ".join(f'"{name}"' for name in (module_name, digest, *targets))
+    check = f"{_CURRENT_NOTE}require_current({arguments})"
     return f"{header}\n{_CHECK_IMPORT}\n{check}\n\n{imports}\n\n{rest}"
 
 

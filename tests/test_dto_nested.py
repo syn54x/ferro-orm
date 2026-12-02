@@ -266,6 +266,57 @@ def test_two_modules_whose_read_dtos_nest_each_other_both_import(
     assert isinstance(read.author.featured, articles_dtos.ArticleBrief)
 
 
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "import authors_dtos",
+        "import articles_dtos",
+        "import authors_dtos, articles_dtos",
+        "import articles_dtos, authors_dtos",
+    ],
+)
+def test_each_file_of_two_nesting_modules_imports_first_in_a_fresh_interpreter(
+    project: Path, capsys: pytest.CaptureFixture[str], imports: str
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+
+    imported = subprocess.run(
+        [sys.executable, "-c", imports],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 0, imported.stderr
+
+
+def test_a_file_whose_nested_targets_module_is_gone_is_refused_as_stale(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    (project / "articles.py").unlink()
+
+    imported = subprocess.run(
+        [sys.executable, "-c", "import authors_dtos"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 1
+    assert "authors_dtos is stale" in imported.stderr
+    assert "articles, which no longer imports" in imported.stderr
+    assert "ferro dto sync" in imported.stderr
+
+
 # -- error paths -------------------------------------------------------------------
 
 
