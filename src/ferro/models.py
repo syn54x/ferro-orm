@@ -53,6 +53,7 @@ from .exceptions import ModelDoesNotExist
 from .metaclass import (
     WRITTEN_COLUMNS,
     ModelMetaclass,
+    clear_stale_generated,
     forward_spec,
     generated_refusal,
     prune_cached_relations,
@@ -161,6 +162,17 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             else "the model has no such column"
         )
         raise TypeError(f"{where}: {reason}. Drop {name!r} from the sent fields.")
+    if model_cls.model_fields[name].frozen:
+        raise TypeError(
+            f"{where}: it is a frozen field, which keeps the value the instance "
+            f"was built with. Drop {name!r} from the sent fields."
+        )
+    if model_cls.model_config.get("frozen"):
+        model = model_cls.__name__
+        raise TypeError(
+            f"{where}: {model} is a frozen model, whose instances never change. "
+            f"Drop frozen=True from {model}'s model_config to patch its rows."
+        )
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -824,7 +836,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         validator sees a complete row. On success the sent fields are set and
         the instance stays saved; on any refusal it is left as it was. Write
         the change with `await instance.save(only=sent)`; an empty result
-        needs no save.
+        needs no save. The row is validated without calling `__init__`, as a
+        fetched row is built, so an `__init__` the model overrides does not
+        run.
 
         Args:
             sent: Column names mapped to their new values, or a Pydantic
@@ -838,8 +852,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             InstanceNotLoaded: The instance is unloaded; load it with
                 `.load()` first.
             TypeError: A sent name is a relation, the primary key, a
-                generated column or no column of the model; the message
-                names the field and the fix.
+                generated column, a frozen field, a column of a frozen model
+                or no column of the model; the message names the field and
+                the fix.
             ValidationError: The row with the sent fields merged in does not
                 validate.
 
@@ -884,9 +899,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         for name in values:
             self.__dict__[name] = validated.__dict__[name]
         self.__pydantic_fields_set__.update(values)
-        for name, inputs in generated.items():
-            if not inputs.isdisjoint(values):
-                self.__dict__[name] = None
+        clear_stale_generated(self, values)
         prune_cached_relations(self)
         return frozenset(values)
 
