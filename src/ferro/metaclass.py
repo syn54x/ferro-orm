@@ -107,15 +107,24 @@ def _type_name(annotation: Any) -> str:
     return getattr(annotation, "__name__", None) or repr(annotation)
 
 
-def _refuse_pk_field(name: str, bases: tuple, annotations: dict) -> None:
-    """Refuse a field named `pk`, the primary-key accessor's name on every model."""
-    if "pk" in annotations or any(
-        "pk" in getattr(base, "__pydantic_fields__", ()) for base in bases
-    ):
-        raise TypeError(
-            f"{name}.pk: pk is the primary-key accessor and cannot be a field. "
-            "Rename the field."
-        )
+_RESERVED_FIELDS = {
+    "pk": "the primary-key accessor",
+    "patch": "the method that applies a partial update",
+    "dtos": "the method that returns the model's DTOs",
+}
+"""Each name every model defines, which a field would hide, and what it names."""
+
+
+def _refuse_reserved_field(name: str, bases: tuple, annotations: dict) -> None:
+    """Refuse a field named as something every model defines, such as `pk`."""
+    for field, what in _RESERVED_FIELDS.items():
+        if field in annotations or any(
+            field in getattr(base, "__pydantic_fields__", ()) for base in bases
+        ):
+            raise TypeError(
+                f"{name}.{field}: {field} is {what} and cannot be a field. "
+                "Rename the field."
+            )
 
 
 def _key_type(annotation: Any) -> Any:
@@ -580,16 +589,20 @@ class ModelMetaclass(type(BaseModel)):
         # snapshot cannot rename one: its `pk` column is a field there.
         historical = namespace.get("__ferro_historical__") is True
         if name != "Model" and not historical:
-            _refuse_pk_field(name, bases, annotations)
+            _refuse_reserved_field(name, bases, annotations)
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
         with warnings.catch_warnings():
             if historical:
-                # Pydantic warns that the recorded column hides `Model.pk`.
-                warnings.filterwarnings(
-                    "ignore", message='Field name "pk" in ', category=UserWarning
-                )
+                # Pydantic warns that a recorded column hides `Model.pk`, or
+                # another name every model defines.
+                for field in _RESERVED_FIELDS:
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=f'Field name "{field}" in ',
+                        category=UserWarning,
+                    )
             cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         _lift_inherited_relation_marks(cls)
 

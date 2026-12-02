@@ -206,6 +206,31 @@ def test_a_model_validator_reads_the_unsent_column():
         post.patch({"views": 1})
 
 
+@pytest.mark.parametrize(
+    ("field", "what"),
+    [
+        ("patch", "the method that applies a partial update"),
+        ("dtos", "the method that returns the model's DTOs"),
+    ],
+)
+def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, what):
+    with pytest.raises(TypeError) as refusal:
+        type(
+            "Release",
+            (Model,),
+            {
+                "__module__": __name__,
+                "__annotations__": {"id": int | None, field: int},
+                "id": Field(default=None, primary_key=True),
+                field: 0,
+            },
+        )
+
+    assert str(refusal.value) == (
+        f"Release.{field}: {field} is {what} and cannot be a field. Rename the field."
+    )
+
+
 def test_an_empty_patch_changes_nothing():
     m = _declare()
     article = _unsaved(m)
