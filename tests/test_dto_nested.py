@@ -27,6 +27,7 @@ import pytest
 import ferro
 from ferro.exceptions import InstanceNotLoaded
 from tests.test_cli_dto_sync import sync
+from tests.conftest import write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -121,7 +122,7 @@ def write_project(project: Path, **modules: str) -> None:
     listed = ", ".join(f'"{name}"' for name in modules)
     (project / "ferro.toml").write_text(f'models = [{listed}]\ndialects = ["sqlite"]\n')
     for name, body in modules.items():
-        (project / f"{name}.py").write_text(textwrap.dedent(body))
+        write_source(project / f"{name}.py", textwrap.dedent(body))
 
 
 def synced(capsys: pytest.CaptureFixture[str]) -> None:
@@ -264,6 +265,128 @@ def test_two_modules_whose_read_dtos_nest_each_other_both_import(
     )
     assert isinstance(read.author, authors_dtos.AuthorRead)
     assert isinstance(read.author.featured, articles_dtos.ArticleBrief)
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "import authors_dtos",
+        "import articles_dtos",
+        "import authors_dtos, articles_dtos",
+        "import articles_dtos, authors_dtos",
+    ],
+)
+def test_each_file_of_two_nesting_modules_imports_first_in_a_fresh_interpreter(
+    project: Path, capsys: pytest.CaptureFixture[str], imports: str
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+
+    imported = subprocess.run(
+        [sys.executable, "-c", imports],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 0, imported.stderr
+
+
+def test_a_file_whose_nested_targets_module_is_gone_is_refused_as_stale(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    (project / "articles.py").unlink()
+
+    imported = subprocess.run(
+        [sys.executable, "-c", "import authors_dtos"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 1
+    assert "authors_dtos is stale" in imported.stderr
+    assert "articles, which no longer imports" in imported.stderr
+    assert "ferro dto sync" in imported.stderr
+
+
+def _next_process(project: Path, **modules: str) -> None:
+    """Rewrite models modules after a sync, as the next process would read them."""
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    for name in ("authors", "articles", "authors_dtos", "articles_dtos"):
+        sys.modules.pop(name, None)
+    clear_registry()
+    REGISTRY.reset_for_test()
+    for name, body in modules.items():
+        write_source(project / f"{name}.py", textwrap.dedent(body))
+
+
+def test_check_calls_a_file_that_nests_another_module_stale_after_its_model_changed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    _next_process(
+        project,
+        authors=AUTHORS.replace("(author.id, author.name)", "(author.name, author.id)"),
+    )
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "authors_dtos.py is stale" in out
+    assert "edited by hand" not in out
+
+
+def test_check_calls_a_hand_edit_of_a_file_that_nests_another_module_an_edit(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    path = project / "authors_dtos.py"
+    path.write_text(path.read_text().replace("class AuthorRead", "class AuthorReed"))
+    _next_process(project)
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "authors_dtos.py was edited by hand" in out
+
+
+def test_a_missing_module_a_models_module_imports_is_its_own_error(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    write_source(project / "articles.py", "import art\n" + textwrap.dedent(ARTICLES))
+
+    imported = subprocess.run(
+        [sys.executable, "-c", "import authors_dtos"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 1
+    assert "ModuleNotFoundError: No module named 'art'" in imported.stderr
+    assert "is stale" not in imported.stderr
 
 
 # -- error paths -------------------------------------------------------------------

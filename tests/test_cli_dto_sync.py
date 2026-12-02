@@ -23,7 +23,7 @@ from pydantic import SecretStr, ValidationError
 
 from ferro import Write
 from ferro.dto import DtoRefusal
-from tests.conftest import imports_isolated_under
+from tests.conftest import imports_isolated_under, write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -97,7 +97,7 @@ def sync(capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
 
 
 def write_articles(project: Path, body: str = ARTICLES) -> None:
-    (project / "articles.py").write_text(textwrap.dedent(body))
+    write_source(project / "articles.py", textwrap.dedent(body))
 
 
 def rewrite_articles(project: Path, body: str) -> None:
@@ -260,7 +260,7 @@ def test_a_models_package_gets_its_dtos_module_beside_the_package(
 ):
     (project / "ferro.toml").write_text('models = ["models"]\ndialects = ["sqlite"]\n')
     (project / "models").mkdir()
-    (project / "models" / "__init__.py").write_text(textwrap.dedent(ARTICLES))
+    write_source(project / "models" / "__init__.py", textwrap.dedent(ARTICLES))
 
     code, out, err = sync(capsys)
 
@@ -294,7 +294,8 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
         'models = ["articles", "notes"]\ndialects = ["sqlite"]\n'
     )
     write_articles(project)
-    (project / "notes.py").write_text(
+    write_source(
+        project / "notes.py",
         textwrap.dedent(
             """
             from ferro import Field, Model
@@ -304,12 +305,12 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
                 id: int | None = Field(default=None, primary_key=True)
                 body: str
             """
-        )
+        ),
     )
     hand_written = (
         "from pydantic import BaseModel\n\n\nclass NoteIn(BaseModel):\n    body: str\n"
     )
-    (project / "notes_dtos.py").write_text(hand_written)
+    write_source(project / "notes_dtos.py", hand_written)
 
     code, out, err = sync(capsys)
 
@@ -355,9 +356,9 @@ def _app_project(project: Path, columns: str) -> None:
     )
     app = project / "app"
     app.mkdir(exist_ok=True)
-    (app / "__init__.py").write_text("from app import routes\n")
-    (app / "routes.py").write_text(APP_ROUTES)
-    (app / "models.py").write_text(APP_MODELS.format(columns=columns))
+    write_source(app / "__init__.py", "from app import routes\n")
+    write_source(app / "routes.py", APP_ROUTES)
+    write_source(app / "models.py", APP_MODELS.format(columns=columns))
 
 
 def test_sync_and_check_run_when_the_models_package_imports_the_generated_file(
@@ -387,6 +388,108 @@ def test_sync_and_check_run_when_the_models_package_imports_the_generated_file(
         assert "Traceback" not in output
 
 
+APP_AUTHORS = """
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from ferro import Field, Forward, Model, Read, Relation
+
+if TYPE_CHECKING:
+    from app.articles import Article
+
+
+class Author(Model):
+    {declared} = {{
+        "AuthorRead": Read(
+            lambda author: (author.id, author.name),
+            nested={{"featured": "ArticleBrief"}},
+        ),
+    }}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    featured_id: int | None = Field(default=None, foreign_key="Article")
+
+    featured: Relation[Article | None] = Forward("featured_id")
+"""
+
+APP_ARTICLES = """
+from ferro import Field, Forward, Model, Read, Relation
+
+from app.authors import Author
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleBrief": Read(lambda article: (article.id, article.title)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    author_id: int = Field(foreign_key=Author)
+
+    author: Relation[Author] = Forward("author_id")
+"""
+
+
+def _nesting_app(project: Path, declared: str = "__ferro_dtos__") -> None:
+    """Two models modules whose DTOs nest across them; the package imports one file."""
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    for module in [name for name in sys.modules if name.split(".")[0] == "app"]:
+        del sys.modules[module]
+    clear_registry()
+    REGISTRY.reset_for_test()
+    (project / "ferro.toml").write_text(
+        'models = ["app.authors", "app.articles"]\ndialects = ["sqlite"]\n'
+    )
+    app = project / "app"
+    app.mkdir(exist_ok=True)
+    write_source(app / "__init__.py", "from app import routes\n")
+    write_source(app / "routes.py", "from app.authors_dtos import AuthorRead\n")
+    write_source(app / "authors.py", APP_AUTHORS.format(declared=declared))
+    write_source(app / "articles.py", APP_ARTICLES)
+
+
+def test_sync_and_check_run_when_the_package_imports_a_file_that_nests_another_module(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    _nesting_app(project)
+    first = sync(capsys)
+    _nesting_app(project)
+    again = sync(capsys)
+    _nesting_app(project)
+    checked = check(capsys)
+
+    assert first[0] == 0, first[2]
+    assert again[0] == 0, again[2]
+    assert checked[0] == 0, checked[1]
+    assert (project / "app" / "authors_dtos.py").is_file()
+    assert (project / "app" / "articles_dtos.py").is_file()
+
+
+def test_sync_refuses_an_app_that_imports_the_file_of_a_module_with_no_dto(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    _nesting_app(project)
+    assert sync(capsys)[0] == 0
+    _nesting_app(project, declared="_was_dtos")
+    write_source(
+        project / "app" / "articles.py",
+        APP_ARTICLES.replace("__ferro_dtos__", "_was_dtos"),
+    )
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    assert "stop importing app.authors_dtos" in err
+    assert "Traceback" not in out + err
+
+
 def test_another_command_still_refuses_the_stale_generated_file(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -407,7 +510,7 @@ def test_sync_and_check_refuse_a_hand_written_file_where_sync_would_write(
 
     write_articles(project)
     hand_written = "class MyHandWritten:\n    pass\n"
-    (project / "articles_dtos.py").write_text(hand_written)
+    write_source(project / "articles_dtos.py", hand_written)
 
     code, out, err = sync(capsys)
     checked, said = check(capsys)

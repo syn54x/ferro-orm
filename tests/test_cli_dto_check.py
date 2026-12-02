@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_cli_dto_sync import rewrite_articles, sync
+from tests.conftest import write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -84,7 +85,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def write_articles(project: Path, body: str = ARTICLES) -> None:
-    (project / "articles.py").write_text(textwrap.dedent(body))
+    write_source(project / "articles.py", textwrap.dedent(body))
 
 
 def synced(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -347,6 +348,29 @@ def test_check_reports_a_file_edited_by_one_byte(
     assert snapshot(project) == before
 
 
+@pytest.mark.parametrize(
+    "line",
+    ['require_current("articles")', "require_current()", 'require_current("articles",'],
+    ids=["one-argument", "no-argument", "unclosed"],
+)
+def test_check_reports_a_hand_edited_check_line_as_edited(
+    project: Path, capsys: pytest.CaptureFixture[str], line: str
+):
+    import re
+
+    synced(project, capsys)
+    path = project / "articles_dtos.py"
+    path.write_text(
+        re.sub(r"^require_current\(.*\)$", line, path.read_text(), flags=re.MULTILINE)
+    )
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "articles_dtos.py was edited by hand" in out
+    assert "Traceback" not in out
+
+
 def test_check_reports_a_file_whose_module_declares_no_dto(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -371,3 +395,19 @@ def test_check_reports_a_refused_declaration_as_sync_does(
     assert code == 1
     assert "article.slugg" in out
     assert "Traceback" not in out
+
+
+@pytest.mark.parametrize(
+    "targets", [(), ("authors",), ("app.authors", "app.tags", "app.users")]
+)
+def test_the_staleness_check_line_reads_back_what_it_writes(targets):
+    from ferro._dto_source import read_check_call, write_check_call
+
+    line = write_check_call("app.articles", "0123456789abcdef", targets)
+
+    assert read_check_call(f"# header\n\n{line}\n\nclass A: ...\n") == (
+        "app.articles",
+        "0123456789abcdef",
+        targets,
+    )
+    assert read_check_call("class A: ...\n") is None

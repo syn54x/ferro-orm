@@ -130,7 +130,66 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it reads input as the model does. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type or inside a `type` alias it names. It carries no serializer either, since a serializer says how a value is sent out, so `body.model_dump()` holds the values the client sent. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
+A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so a setting the model applies to input applies to the body too. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type or inside a `type` alias it names. It carries no serializer either, since a serializer says how a value is sent out, so `body.model_dump()` holds the values the client sent. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
+
+A DTO takes a column in its declared type; if a validator accepts more, say so with `json_schema_input_type`, on a `BeforeValidator`, `WrapValidator` or `PlainValidator` in the column's type or on a `@field_validator` with `mode="before"`, `"wrap"` or `"plain"`; both spellings work, and the validator that runs first decides, as in pydantic's own JSON schema. A `BeforeValidator` that splits `"a,b"` into a list leaves the DTO field typed `list[str]`, so a body sending `"a,b"` is refused before the model sees it. Declared on the validator, `json_schema_input_type=str | list[str]` types the DTO field `str | list[str]` and carries none of the column's constraints, since they were written for the list the validator returns; the model checks them when it builds the row:
+
+=== "Assignment"
+
+    ```python {test=run prelude=reference}
+    from typing import Annotated
+
+    from pydantic import BeforeValidator
+
+    from ferro import Field, Model, Write
+
+
+    def split(tags: str | list[str]) -> list[str]:
+        return tags.split(",") if isinstance(tags, str) else tags
+
+
+    class Bookmark(Model):
+        __ferro_dtos__ = {"BookmarkWrite": Write(lambda bookmark: (bookmark.tags,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        tags: Annotated[
+            list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+        ] = Field(max_length=5)
+
+
+    (tags,) = Bookmark.dtos()["BookmarkWrite"].columns
+    assert tags.field_type == str | list[str]
+    ```
+
+=== "Annotated"
+
+    ```python {test=run prelude=reference}
+    from typing import Annotated
+
+    from pydantic import BeforeValidator
+
+    from ferro import Field, Model, Write
+
+
+    def split(tags: str | list[str]) -> list[str]:
+        return tags.split(",") if isinstance(tags, str) else tags
+
+
+    class Bookmark(Model):
+        __ferro_dtos__ = {"BookmarkWrite": Write(lambda bookmark: (bookmark.tags,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        tags: Annotated[
+            list[str],
+            BeforeValidator(split, json_schema_input_type=str | list[str]),
+            Field(max_length=5),
+        ]
+
+
+    (tags,) = Bookmark.dtos()["BookmarkWrite"].columns
+    assert tags.field_type == str | list[str]
+    ```
+
 
 ### Read DTOs
 

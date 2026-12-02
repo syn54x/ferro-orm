@@ -385,6 +385,20 @@ def imports_isolated_under(root: str | os.PathLike[str]) -> Iterator[None]:
                 del sys.modules[name]
 
 
+def write_source(path: str | os.PathLike[str], text: str) -> None:
+    """Write a module's source and drop its cached bytecode.
+
+    The import system trusts a `.pyc` whose recorded source size and mtime
+    match, so a rewrite of the same length within the same second would be
+    read from the old bytecode by the next import in the process.
+    """
+    import importlib.util
+
+    path = Path(path)
+    path.write_text(text)
+    Path(importlib.util.cache_from_source(os.fspath(path))).unlink(missing_ok=True)
+
+
 @pytest.fixture
 def isolated_imports(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     """:func:`imports_isolated_under` every temporary directory of the session."""

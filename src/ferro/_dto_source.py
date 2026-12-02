@@ -38,7 +38,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -127,7 +127,7 @@ def leftover_files(settings: FerroSettings) -> list[Path]:
 def pending_files(settings: FerroSettings) -> dict[Path, str]:
     """Return each generated file that differs from what `ferro dto sync` writes, and why.
 
-    Nothing is written, and no generated file is imported.
+    Nothing is written, and no generated file on disk is run.
 
     Args:
         settings: The project configuration that names the models modules.
@@ -140,7 +140,8 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        DtoRefusal: A declaration is refused; the message names the fix.
+        DtoRefusal: A declaration is refused, or a file sync did not write
+            stands where a module's DTOs go; the message names the fix.
     """
     pending: dict[Path, str] = {}
     for path, text in planned_files(settings).items():
@@ -150,17 +151,47 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
         written = path.read_text(encoding="utf-8", errors="replace")
         if written == text:
             continue
-        if _FINGERPRINT.findall(written) != _FINGERPRINT.findall(text):
+        found = read_check_call(written)
+        if found is not None and found != read_check_call(text):
             pending[path] = "is stale: its models' DTOs changed since it was written"
         else:
+            # The same check line, or one sync never writes: a person edited it.
             pending[path] = "was edited by hand"
     for path in leftover_files(settings):
         pending[path] = "is left over: its models module declares no DTO any more"
     return dict(sorted(pending.items()))
 
 
-_FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
-"""The call after a generated file's header, holding the fingerprint it was written from."""
+def write_check_call(module_name: str, fingerprint: str, targets: Sequence[str]) -> str:
+    """The `require_current(...)` line that refuses a stale generated file.
+
+    `read_check_call` reads it back; the two are the only code that knows
+    the line's text.
+    """
+    arguments = ", ".join(f'"{name}"' for name in (module_name, fingerprint, *targets))
+    return f"require_current({arguments})"
+
+
+_CHECK_CALL = re.compile(
+    r'^require_current\(("[^"\n]*"(?:, "[^"\n]*")*)\)$', re.MULTILINE
+)
+"""The line `write_check_call` writes, its quoted arguments captured."""
+
+
+def read_check_call(text: str) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return the models module, fingerprint and target modules a generated file's check line holds.
+
+    Returns `None` when `text` holds no line `write_check_call` writes, such
+    as one a hand edit left with fewer than its two arguments.
+    """
+    match = _CHECK_CALL.search(text)
+    if match is None:
+        return None
+    arguments = re.findall(r'"([^"]*)"', match.group(1))
+    if len(arguments) < 2:
+        return None
+    module_name, fingerprint, *targets = arguments
+    return module_name, fingerprint, tuple(targets)
 
 
 def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
@@ -168,7 +199,10 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
     if not settings.databases:
         settings.database()  # raises the refusal that says where it searched
     modules: dict[str, None] = {}
-    with _current_dtos():
+    configured = [
+        module for database in settings.databases.values() for module in database.models
+    ]
+    with _current_dtos(configured):
         for database in settings.databases.values():
             models = database.import_models()
             modules.update(dict.fromkeys(database.models))
@@ -177,7 +211,7 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
 
 
 @contextlib.contextmanager
-def _current_dtos() -> Iterator[None]:
+def _current_dtos(models_modules: list[str]) -> Iterator[None]:
     """While the models are imported, a generated module is what sync would write now.
 
     The application the models live in may import its generated files on
@@ -187,10 +221,13 @@ def _current_dtos() -> Iterator[None]:
     run. Within this block an import of a generated file, or of a missing
     `<module>_dtos` beside a models module, runs the source sync would
     write from the current declarations instead, so code that reads the
-    classes at import sees the classes sync is about to write. The modules
-    it ran are removed after the block, so a later import reads the disk.
+    classes at import sees the classes sync is about to write. Before it
+    resolves a module's DTOs, it imports every configured models module, so
+    a nested field's target is defined whichever module the import reached
+    first. The modules it ran are removed after the block, so a later import
+    reads the disk.
     """
-    finder = _CurrentDtosFinder()
+    finder = _CurrentDtosFinder(models_modules)
     sys.meta_path.insert(0, finder)
     try:
         yield
@@ -203,7 +240,9 @@ def _current_dtos() -> Iterator[None]:
 class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Finds a generated module and runs the source sync would write for it."""
 
-    def __init__(self) -> None:
+    def __init__(self, models_modules: list[str]) -> None:
+        self.models_modules = models_modules
+        """The configured models modules, imported before any DTO is resolved."""
         self.made: list[str] = []
         """Each module this finder ran, to remove when the import is done."""
 
@@ -227,8 +266,16 @@ class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module: types.ModuleType) -> None:
         name = module.__name__
         models = name.removesuffix(DTOS_SUFFIX)
-        importlib.import_module(models)
+        for configured in (*self.models_modules, models):
+            importlib.import_module(configured)
         dtos = module_dtos(models)
+        origin = module.__spec__.origin if module.__spec__ else None
+        if not dtos and origin is not None:
+            raise DtoRefusal(
+                f"{name} is imported while the models are, but {models} declares "
+                f"no DTO any more, so sync removes {origin}; stop importing "
+                f"{name}, then run `ferro dto sync` again"
+            )
         if not dtos:
             raise ModuleNotFoundError(
                 f"No module named {name!r}: {models} declares no DTO", name=name
@@ -263,7 +310,17 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
     """
     header, imports, rest = _source(module_name, dtos)
     digest = _digest(header + imports + rest)
-    check = f'{_CURRENT_NOTE}require_current("{module_name}", "{digest}")'
+    # The models modules nested fields point into, which the check imports
+    # before it resolves, so a target named by string is defined.
+    targets = sorted(
+        {
+            nested.model.__module__
+            for dto in dtos
+            for nested in dto.nested_fields
+            if nested.model.__module__ != module_name
+        }
+    )
+    check = _CURRENT_NOTE + write_check_call(module_name, digest, targets)
     return f"{header}\n{_CHECK_IMPORT}\n{check}\n\n{imports}\n\n{rest}"
 
 
@@ -339,8 +396,6 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         )
         reference = f'{column_}({model}, "{column.name}")'
         if dto.kind == "update":
-            if not _admits_none(column.field_type):
-                annotation += " | None"
             lines.append(f"    {column.name}: {annotation} = {reference}")
         elif column.field.is_required():
             annotated = imports.need("typing", "Annotated")
@@ -400,14 +455,6 @@ def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     helper = imports.need("ferro.dto", "serializer_of")
     model = imports.name(dto.model)
     return f'{annotated}[{written}, {helper}({model}, "{column.name}")]'
-
-
-def _admits_none(annotation: Any) -> bool:
-    """Whether a field's type already lists `None`, so an update field adds no second one."""
-    return annotation is None or (
-        typing.get_origin(annotation) in (typing.Union, types.UnionType)
-        and type(None) in typing.get_args(annotation)
-    )
 
 
 def dtos_path(module_name: str) -> Path:

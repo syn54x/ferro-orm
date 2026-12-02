@@ -464,6 +464,7 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
                 nested={"writer": "WriterRead", "editor": "WriterRead"},
             ),
             "ArticleWrite": Write(lambda article: (article.title, article.price)),
+            "ArticleUpdate": Update(lambda article: (article.title, article.editor_id)),
         }
 
         id: int | None = Field(default=None, primary_key=True)
@@ -497,6 +498,9 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         (str, ()),
         (int, ()),
     ]
+    update = Article.dtos()["ArticleUpdate"]
+    assert [column.field_type for column in update.columns] == [str | None, int | None]
+    assert read.nested == {"writer": "WriterRead", "editor": "WriterRead"}
 
 
 @pytest.mark.parametrize(
@@ -606,3 +610,186 @@ def test_the_api_page_lists_the_three_wrappers_and_is_in_the_nav_once():
         assert re.search(rf"^::: ferro\.{name}$", page, re.MULTILINE)
     assert nav.count('"api/dtos.md"') == 1
     assert nav.index('"api/relationships.md"') < nav.index('"api/dtos.md"')
+
+
+def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
+    from ferro.columns import field_facts
+
+    class Account(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        email: str
+        nickname: str | None = None
+        legacy: str = Field(default="", nullable=True)
+        token: SecretStr = SecretStr("")
+
+    specs = Account.__ferro_columns__
+
+    for name in Account.model_fields:
+        facts = field_facts(Account, name)
+        assert (facts.primary_key, facts.nullable, facts.secret_class) == (
+            specs[name].primary_key,
+            specs[name].nullable,
+            specs[name].secret_class,
+        ), name
+    assert [name for name in specs if specs[name].nullable] == ["nickname", "legacy"]
+
+
+@pytest.mark.parametrize(
+    ("validators", "expected"),
+    [
+        ("plain-without-input", list[str]),
+        ("outer-before-wins", str | list[str]),
+        ("undeclared-outer-passes-inward", int | list[str]),
+        ("input-type-constraint-left-behind", str),
+    ],
+)
+def test_the_outermost_declared_input_type_types_the_write_field(validators, expected):
+    from typing import Annotated
+
+    from annotated_types import MaxLen
+    from pydantic import BeforeValidator, PlainValidator, WrapValidator
+
+    def keep(value):
+        return value
+
+    def wrap(value, handler):
+        return handler(value)
+
+    chosen = {
+        "plain-without-input": [PlainValidator(keep)],
+        "outer-before-wins": [
+            BeforeValidator(keep, json_schema_input_type=int | list[str]),
+            BeforeValidator(keep, json_schema_input_type=str | list[str]),
+        ],
+        "undeclared-outer-passes-inward": [
+            BeforeValidator(keep, json_schema_input_type=int | list[str]),
+            WrapValidator(wrap),
+        ],
+        "input-type-constraint-left-behind": [
+            BeforeValidator(keep, json_schema_input_type=Annotated[str, MaxLen(9)])
+        ],
+    }[validators]
+
+    class Article(Model):
+        __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.tags,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        tags: Annotated[list[str], *chosen] = Field(default_factory=list)
+
+    (column,) = Article.dtos()["ArticleWrite"].columns
+    assert column.field_type == expected
+
+
+def _keep(value):
+    return value
+
+
+def _wrap(value, handler):
+    return handler(value)
+
+
+def _decorator(mode: str, input_type=None, fields=("tags",)):
+    """A `@field_validator` over `fields`, as a class body would declare it."""
+    from pydantic import field_validator
+
+    if mode == "wrap":
+
+        def method(cls, value, handler):
+            return handler(value)
+
+    else:
+
+        def method(cls, value):
+            return value
+
+    options = {} if input_type is None else {"json_schema_input_type": input_type}
+    return field_validator(*fields, mode=mode, **options)(classmethod(method))
+
+
+def _annotated(kind: str, input_type=None):
+    from pydantic import BeforeValidator, PlainValidator, WrapValidator
+
+    cls = {"before": BeforeValidator, "wrap": WrapValidator, "plain": PlainValidator}[
+        kind
+    ]
+    options = {} if input_type is None else {"json_schema_input_type": input_type}
+    return cls(_wrap if kind == "wrap" else _keep, **options)
+
+
+_TEXT_OR_LIST = str | list[str]
+
+_INPUT_CASES = {
+    "no-validator": ([], {}),
+    "annotated-before": ([_annotated("before")], {}),
+    "annotated-before-with-input": ([_annotated("before", _TEXT_OR_LIST)], {}),
+    "annotated-wrap": ([_annotated("wrap")], {}),
+    "annotated-wrap-with-input": ([_annotated("wrap", _TEXT_OR_LIST)], {}),
+    "annotated-plain": ([_annotated("plain")], {}),
+    "annotated-plain-with-input": ([_annotated("plain", _TEXT_OR_LIST)], {}),
+    "decorator-before": ([], {"v": ("before", None)}),
+    "decorator-before-with-input": ([], {"v": ("before", _TEXT_OR_LIST)}),
+    "decorator-wrap": ([], {"v": ("wrap", None)}),
+    "decorator-wrap-with-input": ([], {"v": ("wrap", _TEXT_OR_LIST)}),
+    "decorator-plain": ([], {"v": ("plain", None)}),
+    "decorator-plain-with-input": ([], {"v": ("plain", _TEXT_OR_LIST)}),
+    "decorator-over-annotated": (
+        [_annotated("before", int)],
+        {"v": ("before", _TEXT_OR_LIST)},
+    ),
+    "two-stacked-decorators": (
+        [],
+        {"first": ("before", int), "second": ("before", _TEXT_OR_LIST)},
+    ),
+    "star-decorator": ([], {"v": ("before", _TEXT_OR_LIST, ("*",))}),
+}
+
+
+@pytest.mark.parametrize("case", list(_INPUT_CASES))
+def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(case):
+    """Pin the input-type rule against pydantic's own JSON schema of the model's input."""
+    from typing import Annotated
+
+    from pydantic import create_model
+
+    from ferro.dto import column, config
+
+    annotated, decorators = _INPUT_CASES[case]
+    namespace = {
+        "__module__": __name__,
+        "__annotations__": {
+            "id": int | None,
+            "tags": Annotated[list[str], *annotated] if annotated else list[str],
+        },
+        "__ferro_dtos__": {"ArticleWrite": Write(lambda article: (article.tags,))},
+        "id": Field(default=None, primary_key=True),
+        "tags": Field(default_factory=list, max_length=3),
+    }
+    for name, spec in decorators.items():
+        namespace[name] = _decorator(*spec)
+    Article = type("Article", (Model,), namespace)
+
+    (tags,) = Article.dtos()["ArticleWrite"].columns
+    ArticleWrite = create_model(
+        "ArticleWrite",
+        __config__=config(Article, extra="forbid"),
+        tags=(tags.field_type, column(Article, "tags")),
+    )
+
+    def shown(model):
+        schema = dict(model.model_json_schema(mode="validation")["properties"]["tags"])
+        schema.pop("title", None)
+        schema.pop("default", None)
+        return schema
+
+    model_input, dto_input = shown(Article), shown(ArticleWrite)
+    if case in ("annotated-plain", "decorator-plain"):
+        # Pydantic shows any input for a plain validator that declares none;
+        # a DTO keeps the declared type, with its constraint.
+        assert model_input == {}
+        assert dto_input == {
+            "items": {"type": "string"},
+            "maxItems": 3,
+            "type": "array",
+        }
+    else:
+        assert dto_input == model_input

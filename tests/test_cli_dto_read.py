@@ -34,6 +34,7 @@ import ferro
 from ferro import Field, Model
 from ferro.dto import DtoRefusal, serializers
 from tests.test_cli_dto_sync import sync
+from tests.conftest import write_source
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
 
@@ -87,7 +88,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def ArticleRead(project: Path, capsys: pytest.CaptureFixture[str]) -> type:
-    (project / "articles.py").write_text(textwrap.dedent(ARTICLES))
+    write_source(project / "articles.py", textwrap.dedent(ARTICLES))
     code, _, err = sync(capsys)
     assert code == 0, err
     return importlib.import_module("articles_dtos").ArticleRead
@@ -218,7 +219,7 @@ READS_THE_INSTANCE = """
 def test_a_models_field_serializer_sends_the_value_as_the_model_does(
     project: Path, capsys: pytest.CaptureFixture[str], serializer: str
 ):
-    (project / "articles.py").write_text(FIELD_SERIALIZED + serializer)
+    write_source(project / "articles.py", FIELD_SERIALIZED + serializer)
     code, _, err = sync(capsys)
     assert code == 0, err
     Article = sys.modules["articles"].Article
@@ -235,9 +236,10 @@ def test_a_models_field_serializer_sends_the_value_as_the_model_does(
 def test_a_field_serializer_that_reads_the_instance_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
-    (project / "articles.py").write_text(
+    write_source(
+        project / "articles.py",
         FIELD_SERIALIZED.replace("article.price, article.title", "article.price")
-        + READS_THE_INSTANCE
+        + READS_THE_INSTANCE,
     )
 
     code, out, err = sync(capsys)
@@ -260,7 +262,7 @@ def test_a_field_serializer_added_to_the_model_makes_the_file_stale(
     from tests.test_cli_dto_check import check
     from tests.test_cli_dto_sync import rewrite_articles
 
-    (project / "articles.py").write_text(textwrap.dedent(FIELD_SERIALIZED))
+    write_source(project / "articles.py", textwrap.dedent(FIELD_SERIALIZED))
     assert sync(capsys)[0] == 0
     rewrite_articles(project, FIELD_SERIALIZED + PLAIN_SERIALIZER)
 
@@ -371,7 +373,7 @@ def article(**values: object) -> SimpleNamespace:
 
 
 def read_class(project: Path, capsys: pytest.CaptureFixture[str], body: str) -> type:
-    (project / "articles.py").write_text(textwrap.dedent(body))
+    write_source(project / "articles.py", textwrap.dedent(body))
     code, _, err = sync(capsys)
     assert code == 0, err
     return importlib.import_module("articles_dtos").ArticleRead
@@ -621,18 +623,43 @@ class Article(Model):
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
         (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint it holds"]),
         (DEFAULTED_KEY, ["Article.id", "Maybe", "spell", "take None out of"]),
+        (
+            RECURSIVE.replace(
+                "StringConstraints(max_length=8)", "AfterValidator(str.strip)"
+            )
+            .replace("import StringConstraints", "import AfterValidator")
+            .replace("Read(", "Write(")
+            .replace("import Field, Model, Read", "import Field, Model, Write"),
+            [
+                "Article.outline",
+                "Tree",
+                "a write or update DTO",
+                "validator or serializer",
+            ],
+        ),
+        (
+            DEFAULTED.replace(
+                "StringConstraints(max_length=120)", "AfterValidator(str.strip)"
+            )
+            .replace("import StringConstraints", "import AfterValidator")
+            .replace("Read(", "Write(")
+            .replace("import Field, Model, Read", "import Field, Model, Write"),
+            ["Article.labels", "Labels", "a write or update DTO", "spell"],
+        ),
     ],
     ids=[
         "two-different-serializers",
         "recursive-alias-with-a-constraint",
         "defaulted-parameter-with-a-constraint",
         "defaulted-parameter-on-the-key",
+        "write-recursive-alias-with-a-validator",
+        "write-defaulted-parameter-with-a-validator",
     ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]
 ):
-    (project / "articles.py").write_text(textwrap.dedent(body))
+    write_source(project / "articles.py", textwrap.dedent(body))
 
     code, out, err = sync(capsys)
 
@@ -641,5 +668,7 @@ def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
         assert words in err
     if "take None out of" in said:
         assert "constraint" not in err
+    if "a write or update DTO" in said:
+        assert "a read DTO" not in err
     assert "Traceback" not in err + out
     assert not (project / "articles_dtos.py").exists()
