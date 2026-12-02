@@ -391,3 +391,117 @@ def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
 
     assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
     assert account.ends == 10
+
+
+INVOICES = """
+from typing import Annotated
+
+from pydantic import AfterValidator, PlainSerializer
+
+from ferro import Field, Model, Read, Update, Write
+
+CALLS: list[str] = []
+
+
+def slugify(slug: str) -> str:
+    CALLS.append(slug)
+    return slug.lower().replace(" ", "-")
+
+
+type Slug = Annotated[str, AfterValidator(slugify)]
+
+
+class Invoice(Model):
+    __ferro_dtos__ = {
+        "InvoiceWrite": Write(lambda invoice: (invoice.cents, invoice.watts, invoice.slug)),
+        "InvoiceUpdate": Update(lambda invoice: (invoice.cents, invoice.watts)),
+        "InvoiceRead": Read(lambda invoice: (invoice.cents, invoice.watts)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    cents: Annotated[int, PlainSerializer(lambda cents: cents // 100)] = 0
+    watts: Annotated[int, PlainSerializer(lambda watts: f"{watts} W")] = 0
+    slug: Slug = "draft"
+"""
+
+
+@pytest.fixture
+def invoices(project: Path, capsys: pytest.CaptureFixture[str]):
+    (project / "articles.py").write_text(INVOICES)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return sys.modules["articles"], importlib.import_module("articles_dtos")
+
+
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "mapping"])
+def test_a_column_with_a_serializer_is_patched_with_the_value_sent(invoices, as_dto):
+    models, dtos = invoices
+    invoice = models.Invoice(id=1)
+    sent = {"cents": 1999, "watts": 60}
+
+    invoice.patch(dtos.InvoiceUpdate(**sent) if as_dto else sent)
+
+    assert (invoice.cents, invoice.watts) == (1999, 60)
+
+
+def test_a_write_dto_dump_builds_the_row_the_client_sent(invoices):
+    models, dtos = invoices
+
+    invoice = models.Invoice(**dtos.InvoiceWrite(cents=1999, watts=60).model_dump())
+
+    assert (invoice.cents, invoice.watts) == (1999, 60)
+
+
+def test_a_read_dto_still_sends_the_column_through_its_serializer(invoices):
+    models, dtos = invoices
+
+    read = dtos.InvoiceRead.model_validate(models.Invoice(id=1, cents=1999, watts=60))
+
+    assert read.model_dump() == {"cents": 19, "watts": "60 W"}
+
+
+def test_a_validator_inside_a_type_alias_runs_once_on_the_model(
+    project: Path, invoices
+):
+    models, dtos = invoices
+    text = (project / "articles_dtos.py").read_text()
+
+    body = dtos.InvoiceWrite(slug="On Sorting")
+    assert models.CALLS == []
+    invoice = models.Invoice(**body.model_dump())
+
+    assert invoice.slug == "on-sorting"
+    assert models.CALLS == ["On Sorting"]
+    assert "Slug" not in text
+
+
+TITLED = """
+from typing import Annotated
+
+from pydantic import AfterValidator, StringConstraints
+
+from ferro import Field, Model, Write
+
+type Title = Annotated[str, StringConstraints(max_length=5), AfterValidator(str.strip)]
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.title,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: Title = ""
+"""
+
+
+def test_an_alias_holding_a_validator_beside_a_constraint_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(TITLED)
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    assert "Article.title" in err
+    assert "its own `type` statement" in err
+    assert "Traceback" not in out + err
+    assert not (project / "articles_dtos.py").exists()

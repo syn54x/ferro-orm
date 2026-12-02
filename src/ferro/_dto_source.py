@@ -333,13 +333,13 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         if dto.kind == "read":
             lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
             continue
-        annotation = imports.type(column.annotation, where)
+        annotation = imports.type(column.field_type, where)
         column_ = imports.need(
             "ferro.dto", "update_column" if dto.kind == "update" else "column"
         )
         reference = f'{column_}({model}, "{column.name}")'
         if dto.kind == "update":
-            if not _admits_none(column.annotation):
+            if not _admits_none(column.field_type):
                 annotation += " | None"
             lines.append(f"    {column.name}: {annotation} = {reference}")
         elif column.field.is_required():
@@ -387,7 +387,7 @@ def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
 
 def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     """A read field's source, as `ferro.dto` decides its type and serializers."""
-    annotation = column.read_type
+    annotation = column.field_type
     serializers = None
     if column.serializers:
         helper = imports.need("ferro.dto", "serializers")

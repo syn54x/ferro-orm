@@ -482,7 +482,7 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
 
     read, write = Article.dtos()["ArticleRead"], Article.dtos()["ArticleWrite"]
 
-    assert [column.read_type for column in read.columns] == [
+    assert [column.field_type for column in read.columns] == [
         int,
         str,
         Annotated[int, as_text],
@@ -493,9 +493,9 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         ("writer", "WriterRead", Writer, False),
         ("editor", "WriterRead", Writer, True),
     ]
-    assert [(column.name, column.read_type) for column in write.columns] == [
-        ("title", None),
-        ("price", None),
+    assert [(column.field_type, column.serializers) for column in write.columns] == [
+        (str, ()),
+        (int, ()),
     ]
 
 

@@ -877,7 +877,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         _unloaded.require_loaded(self)
         model_cls = type(self)
         if isinstance(sent, BaseModel):
-            values = sent.model_dump(exclude_unset=True)
+            values = {name: getattr(sent, name) for name in sent.model_fields_set}
         else:
             values = dict(sent)
         for name in sorted(values):

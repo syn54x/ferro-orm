@@ -240,13 +240,16 @@ class DtoColumn:
     """The field's annotation, as `model_fields[name].annotation` gives it."""
     field: FieldInfo
     """The model's `FieldInfo` for the column."""
-    read_type: Any = None
-    """On a read DTO, the type the field checks: the annotation with every
+    field_type: Any = None
+    """The type the DTO's field has. On a read DTO, the annotation with every
     constraint and validator left behind, at any depth, and the key without
-    `None`. `None` on a write or update DTO, whose field takes `annotation`."""
+    `None`. On a write or update DTO, the annotation with every validator and
+    serializer function left behind, at any depth, its constraints kept; an
+    update field adds `None`."""
     serializers: tuple[Any, ...] = ()
-    """On a read DTO, the serializers `read_type` keeps from the column's
-    `Annotated` metadata, each where it sat; empty on a write or update DTO."""
+    """On a read DTO, the serializers `field_type` keeps from the column's
+    `Annotated` metadata, each where it sat. A serializer says how a value
+    is sent out, so a write or update DTO carries none: empty there."""
     field_serializer: str | None = None
     """On a read DTO, the model's `@field_serializer` method that sends the
     column, by name, which the field sends its value through; `None` when
@@ -761,11 +764,16 @@ def _column(
             name=name,
             annotation=field_info.annotation,
             field=field_info,
-            read_type=read_type,
+            field_type=read_type,
             serializers=kept,
             field_serializer=_carried_serializer(model, name),
         )
-    return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
+    return DtoColumn(
+        name=name,
+        annotation=field_info.annotation,
+        field=field_info,
+        field_type=_write_type(model, name),
+    )
 
 
 @dataclass(frozen=True)
@@ -842,11 +850,13 @@ def column(model: type[Model], name: str) -> Any:
     `annotated_types` bound, `StringConstraints`) and its default are read
     from the model when the generated file is imported. A DTO checks the
     shape of a request and the model checks the rules of a row, so no
-    function that validates or transforms a value is carried: not a
-    `@field_validator` or `@model_validator`, and not an `AfterValidator`,
-    `BeforeValidator`, `WrapValidator` or `PlainValidator` in the column's
-    `Annotated` metadata. Each runs once, on the model, when the row is
-    built or patched. A required field uses this call inside `Annotated`, a
+    function that validates, transforms or serializes a value is carried:
+    not a `@field_validator`, `@model_validator` or `@field_serializer`,
+    and not an `AfterValidator`, `BeforeValidator`, `WrapValidator`,
+    `PlainValidator`, `PlainSerializer` or `WrapSerializer` in the column's
+    `Annotated` metadata or inside a `type` alias it names. Each validator
+    runs once, on the model, when the row is built or patched, and a
+    serializer is carried by a read DTO alone. A required field uses this call inside `Annotated`, a
     defaulted one as the default.
 
     Args:
@@ -856,7 +866,7 @@ def column(model: type[Model], name: str) -> Any:
     Returns:
         A new `FieldInfo` built from the model's field, without the
             options `Field()` keeps for the database and without its
-            validator functions.
+            validator and serializer functions.
 
     Raises:
         KeyError: `model` has no field called `name`.
@@ -891,16 +901,12 @@ def column(model: type[Model], name: str) -> Any:
     return _rebuilt(declared, _carried_metadata(model, name))
 
 
-_VALIDATOR_FUNCTIONS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
-"""The `Annotated` items that run a user function on a value, which a DTO never carries."""
-
-
 def _carried_metadata(model: type[Model], name: str) -> list[Any]:
-    """The field's metadata a DTO field carries: its constraints, without database options or validator functions."""
+    """The field's metadata a write or update DTO field carries: its constraints alone."""
     return [
         item
         for item in model.model_fields[name].metadata
-        if not isinstance(item, (FerroField, *_VALIDATOR_FUNCTIONS))
+        if not isinstance(item, FerroField) and _WRITE.keeps(item)
     ]
 
 
@@ -1270,6 +1276,68 @@ def _instance_serializer_refusal(model: type[Model], name: str, method: str) -> 
 
 _SERIALIZERS = (PlainSerializer, WrapSerializer)
 
+_VALIDATORS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """What a DTO kind keeps of a column's `Annotated` items, and how its refusals say so."""
+
+    keeps: Callable[[Any], bool]
+    """Whether a field of this kind keeps an `Annotated` item."""
+    left: str
+    """What the kind leaves behind, as a refusal names it."""
+    dto: str
+    """The kind, as a refusal names it."""
+    fix: str
+    """Where the left-behind item goes instead, as a refusal says it."""
+
+
+_READ = _Kind(
+    keeps=lambda item: isinstance(item, _SERIALIZERS),
+    left="a constraint",
+    dto="a read DTO",
+    fix="check the rule in a field validator on the model",
+)
+"""A read field checks types only and keeps the serializers, which say how a value is sent."""
+
+_WRITE = _Kind(
+    keeps=lambda item: not isinstance(item, (*_VALIDATORS, *_SERIALIZERS)),
+    left="a validator or serializer",
+    dto="a write or update DTO",
+    fix="put the function on the model's field, as `Annotated[<alias>, "
+    "AfterValidator(<function>)]`",
+)
+"""A write or update field checks a request's shape: its constraints, no user function."""
+
+
+def _write_type(model: type[Model], name: str) -> Any:
+    """Return the type a write or update DTO gives a column.
+
+    The one decision of what such a field checks: the column's type with
+    every validator and serializer function left behind, at any depth, its
+    constraints kept. A `type` alias keeps its name when it holds no such
+    function.
+
+    Raises:
+        DtoRefusal: Leaving the function behind leaves a constraint inside
+            the type, which the generated file cannot spell; the message
+            names the fix.
+    """
+    declared = model.model_fields[name]
+    where = f"{model.__name__}.{name}"
+    written = _type_only(declared.annotation, where, frozenset(), set(), _WRITE)
+    if written != declared.annotation and _serializer_sets(written):
+        raise DtoRefusal(
+            f"{where}: the field's type {declared.annotation!r} holds a validator "
+            "or serializer beside a constraint, and a write or update DTO keeps "
+            "the constraint without the function; give the constraint its own "
+            "`type` statement, as `type Title = Annotated[str, "
+            "StringConstraints(max_length=120)]`, and put the function on the "
+            "model's field, as `title: Annotated[Title, AfterValidator(<function>)]`"
+        )
+    return written
+
 
 def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     """Return the type a read DTO gives a column, and the serializers it keeps.
@@ -1288,7 +1356,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
-    read = _type_only(declared.annotation, where, frozenset(), set())
+    read = _type_only(declared.annotation, where, frozenset(), set(), _READ)
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
@@ -1307,9 +1375,9 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
 
 
 def _type_only(
-    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any]
+    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any], kind: _Kind
 ) -> Any:
-    """`annotation` with every `Annotated` item but a serializer left behind, at any depth.
+    """`annotation` with every `Annotated` item `kind` does not keep left behind, at any depth.
 
     A `type` alias, generic or not, is expanded with its arguments; it is
     returned by name only when nothing in the expansion was left behind.
@@ -1326,32 +1394,28 @@ def _type_only(
             if param.has_default()
         ]
         if all(
-            _type_only(part, where, inside, recursed) == part
+            _type_only(part, where, inside, recursed, kind) == part
             for part in (alias.__value__, *args, *defaults)
         ):
             return annotation
         if alias in recursed:
             raise DtoRefusal(
                 f"{where}: the type alias {alias.__name__} refers to itself and "
-                "holds a constraint, so a read DTO cannot write it without that "
-                f"constraint; declare `type {alias.__name__}` without it, and "
-                "check the rule in a field validator on the model"
+                f"holds {kind.left}, so {kind.dto} cannot write it without "
+                f"that; declare `type {alias.__name__}` without it, and "
+                f"{kind.fix}"
             )
-        expanded = _expand(
-            alias, args, where, "to leave behind the constraint it holds"
-        )
-        return _type_only(expanded, where, inside, recursed)
+        expanded = _expand(alias, args, where, f"to leave behind {kind.left} it holds")
+        return _type_only(expanded, where, inside, recursed, kind)
     origin = typing.get_origin(annotation)
     if origin is Annotated:
-        inner = _type_only(annotation.__origin__, where, seen, recursed)
-        kept = [
-            item for item in annotation.__metadata__ if isinstance(item, _SERIALIZERS)
-        ]
+        inner = _type_only(annotation.__origin__, where, seen, recursed, kind)
+        kept = [item for item in annotation.__metadata__ if kind.keeps(item)]
         return Annotated[inner, *kept] if kept else inner
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    rebuilt = tuple(_type_only(arg, where, seen, recursed) for arg in args)
+    rebuilt = tuple(_type_only(arg, where, seen, recursed, kind) for arg in args)
     if rebuilt == args:
         return annotation
     if origin in (typing.Union, types.UnionType):

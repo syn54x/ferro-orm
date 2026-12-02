@@ -46,7 +46,7 @@ What a lambda may list depends on the kind:
 | a `SecretStr` or `SecretBytes` column | refused: it would read as stars | listed | listed |
 | a relation | refused: nest it with `nested=` | refused | refused |
 | a frozen field (`Field(frozen=True)`), or a column of a model whose `model_config` sets `frozen=True` | listed | listed | refused: an update never changes it |
-| a column the model sends through a `@field_serializer` that takes `self` | refused: the serializer may read a column the DTO does not list | listed | listed |
+| a column the model sends through a `@field_serializer` that takes `self` | refused: the serializer may read a column the DTO does not list | listed, without the serializer | listed, without the serializer |
 
 A model `Invoice` whose `number` is declared `Field(frozen=True)`, and whose `InvoiceUpdate` lists `invoice.number`, is refused when its DTOs are read:
 
@@ -130,7 +130,7 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it reads input as the model does. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
+A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it reads input as the model does. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type or inside a `type` alias it names. It carries no serializer either, since a serializer says how a value is sent out, so `body.model_dump()` holds the values the client sent. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
 
 ### Read DTOs
 
