@@ -117,7 +117,7 @@ A write DTO takes a body a client sends to make a row. Each field is required or
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-[`Article.from_dto(body)`][ferro.Model.from_dto] builds an unsaved `Article` from exactly the listed fields, so the row gets nothing the client was not allowed to send, and `save()` writes it. The DTO already ran the model's field validators it carries, so `from_dto` does not run them again; it checks each value's type and constraints, and runs the validators the DTO left to the model on the whole row. `Article(**body.model_dump())` or `Article.create(**body.model_dump())` would run a carried validator a second time, because Ferro cannot see that a dict came from a DTO, and a validator that transforms a value, such as one that hashes a password, would apply twice. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+`body.model_dump()` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"
@@ -130,7 +130,7 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO runs the model's field validators over the fields it lists, and copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it treats input as the model does. A field validator that takes an `info` argument may read other fields through `info.data`, which the DTO does not hold, so the DTO leaves it to the model, which runs it on the whole row; the generated class names it in a `# Leaves to Article` comment.
+A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it reads input as the model does. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
 
 ### Read DTOs
 
@@ -176,9 +176,9 @@ title
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Each sent field is held to its field's rules: its type, its constraints and its field validators. A field you did not send keeps its stored value unchecked, so a row saved before you tightened `max_length` can still be patched. Every model validator sees the whole row, so one that compares two fields runs on a partial update too. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
 
-A field sent on an update DTO already ran its field validators when the DTO was built, so `patch` does not run them again; it still checks the field's type and constraints, since the DTO may have changed after it was built. A validator that transforms a value, such as one that hashes a password, then runs once whether the change comes as a DTO or as a mapping.
+A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 
 `patch` takes an update DTO, whose fields that were set are the ones sent, or a plain mapping of column names to values, so a job or a command patches a row the same way a route does. It refuses a name an update may not change: a relation, the primary key, a generated column, a frozen field or a name that is no column:
 
@@ -191,6 +191,21 @@ It prints:
 <!-- prints: dtos.py:patch-refused -->
 ```text
 TypeError: patch() cannot write Article.id, the primary key: patch never changes a row's key. Drop 'id' from the sent fields.
+```
+
+A validator's refusal is raised by the constructor, `create()` or `patch()` inside your route, after the framework has accepted the body, as a `pydantic.ValidationError`. Map it to a 422 response in one exception handler, so a rule the model holds answers the client the way a malformed body does:
+
+```python {test=compile reason="needs FastAPI"}
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+app = FastAPI()
+
+
+@app.exception_handler(ValidationError)
+async def unprocessable(request: Request, error: ValidationError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": error.errors(include_url=False)})
 ```
 
 ## A DTO in a hand-written route
