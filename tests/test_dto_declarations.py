@@ -2,9 +2,10 @@
 
 import re
 from pathlib import Path
+from typing import Annotated
 
 import pytest
-from pydantic import ConfigDict, SecretBytes, SecretStr
+from pydantic import BeforeValidator, ConfigDict, SecretBytes, SecretStr
 
 import ferro
 from ferro import (
@@ -718,6 +719,31 @@ def _annotated(kind: str, input_type=None):
 
 _TEXT_OR_LIST = str | list[str]
 
+type _Tags = Annotated[
+    list[str], BeforeValidator(_keep, json_schema_input_type=str | list[str])
+]
+"""A `type` alias whose validator declares the input it accepts."""
+
+_DEPTH_CASES = {
+    "input-type-under-none": Annotated[
+        list[str], BeforeValidator(_keep, json_schema_input_type=_TEXT_OR_LIST)
+    ]
+    | None,
+    "input-type-in-an-alias": _Tags,
+    "input-type-in-an-alias-under-none": _Tags | None,
+    "input-type-on-a-containers-item": list[
+        Annotated[str, BeforeValidator(_keep, json_schema_input_type=int)]
+    ],
+}
+"""Columns whose input type is declared inside the column's type, not on the field."""
+
+_FIELD_CONSTRAINTS_DROPPED = {
+    "input-type-under-none",
+    "input-type-in-an-alias",
+    "input-type-in-an-alias-under-none",
+}
+"""Depth cases where the field's own constraint applies to the node whose input is taken."""
+
 _INPUT_CASES = {
     "no-validator": ([], {}),
     "annotated-before": ([_annotated("before")], {}),
@@ -744,7 +770,7 @@ _INPUT_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(_INPUT_CASES))
+@pytest.mark.parametrize("case", [*_INPUT_CASES, *_DEPTH_CASES])
 def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(case):
     """Pin the input-type rule against pydantic's own JSON schema of the model's input."""
     from typing import Annotated
@@ -753,13 +779,14 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
 
     from ferro.dto import column, config
 
-    annotated, decorators = _INPUT_CASES[case]
+    if case in _DEPTH_CASES:
+        annotation, decorators = _DEPTH_CASES[case], {}
+    else:
+        annotated, decorators = _INPUT_CASES[case]
+        annotation = Annotated[list[str], *annotated] if annotated else list[str]
     namespace = {
         "__module__": __name__,
-        "__annotations__": {
-            "id": int | None,
-            "tags": Annotated[list[str], *annotated] if annotated else list[str],
-        },
+        "__annotations__": {"id": int | None, "tags": annotation},
         "__ferro_dtos__": {"ArticleWrite": Write(lambda article: (article.tags,))},
         "id": Field(default=None, primary_key=True),
         "tags": Field(default_factory=list, max_length=3),
@@ -775,11 +802,49 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
         tags=(tags.field_type, column(Article, "tags")),
     )
 
+    def inline(node, definitions):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                target = definitions[node["$ref"].rsplit("/", 1)[1]]
+                rest = {key: value for key, value in node.items() if key != "$ref"}
+                return inline({**target, **rest}, definitions)
+            return {key: inline(value, definitions) for key, value in node.items()}
+        if isinstance(node, list):
+            return [inline(item, definitions) for item in node]
+        return node
+
+    def flat(node):
+        # `anyOf: [anyOf: [a, b], c]` and `anyOf: [a, b, c]` are one type.
+        if isinstance(node, list):
+            return [flat(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        node = {key: flat(value) for key, value in node.items()}
+        if "anyOf" in node:
+            members = []
+            for member in node["anyOf"]:
+                nested = member.get("anyOf") if set(member) == {"anyOf"} else None
+                members.extend(nested or [member])
+            node["anyOf"] = members
+        return node
+
     def shown(model):
-        schema = dict(model.model_json_schema(mode="validation")["properties"]["tags"])
+        whole = model.model_json_schema(mode="validation")
+        schema = flat(inline(whole["properties"]["tags"], whole.get("$defs", {})))
         schema.pop("title", None)
         schema.pop("default", None)
         return schema
+
+    def without_max_items(node):
+        if isinstance(node, dict):
+            return {
+                key: without_max_items(value)
+                for key, value in node.items()
+                if key != "maxItems"
+            }
+        if isinstance(node, list):
+            return [without_max_items(item) for item in node]
+        return node
 
     model_input, dto_input = shown(Article), shown(ArticleWrite)
     if case in ("annotated-plain", "decorator-plain"):
@@ -791,5 +856,10 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
             "maxItems": 3,
             "type": "array",
         }
+    elif case in _FIELD_CONSTRAINTS_DROPPED:
+        # Pydantic shows the field's max_length on the input it accepts, but
+        # checks it after the validator; a DTO takes the input without it.
+        assert "maxItems" in str(model_input)
+        assert dto_input == flat(without_max_items(model_input))
     else:
         assert dto_input == model_input
