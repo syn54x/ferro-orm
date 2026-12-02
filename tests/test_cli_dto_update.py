@@ -607,3 +607,62 @@ def test_adding_an_input_type_makes_the_file_stale(
 
     assert code == 3, out
     assert "articles_dtos.py is stale" in out
+
+
+DECORATED = """
+from pydantic import field_validator
+
+from ferro import Field, Model, Write
+
+
+class Article(Model):
+    __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.tags,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("tags", mode="before"OPTIONS)
+    @classmethod
+    def split(cls, value):
+        return value.split(",") if isinstance(value, str) else value
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("", ", json_schema_input_type=str | list[str]"),
+        (", json_schema_input_type=str | list[str]", ", json_schema_input_type=str"),
+    ],
+    ids=["input-type-added", "input-type-changed"],
+)
+def test_a_decorators_input_type_change_makes_the_file_stale(
+    project: Path, capsys: pytest.CaptureFixture[str], before: str, after: str
+):
+    from tests.test_cli_dto_check import check
+    from tests.test_cli_dto_sync import rewrite_articles
+
+    write_source(project / "articles.py", DECORATED.replace("OPTIONS", before))
+    assert sync(capsys)[0] == 0
+    rewrite_articles(project, DECORATED.replace("OPTIONS", after))
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "articles_dtos.py is stale" in out
+
+
+def test_a_decorators_input_type_lets_the_write_dto_take_it(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_source(
+        project / "articles.py",
+        DECORATED.replace("OPTIONS", ", json_schema_input_type=str | list[str]"),
+    )
+    assert sync(capsys)[0] == 0
+    Article = sys.modules["articles"].Article
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
+
+    body = ArticleWrite(tags="a,b")
+
+    assert Article(**body.model_dump()).tags == ["a", "b"]

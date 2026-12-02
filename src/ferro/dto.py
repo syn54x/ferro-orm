@@ -920,22 +920,47 @@ _NO_INPUT_TYPE = object()
 def _declared_input_type(model: type[Model], name: str) -> Any:
     """The input type the column's validators declare, as pydantic's JSON schema shows it.
 
-    Pydantic applies a field's `Annotated` items in order, so the last is
-    outermost and runs first. Walking outward in, the first `BeforeValidator`
-    or `WrapValidator` that sets `json_schema_input_type` gives the input; one
-    that does not passes the question to the item inside it. A
-    `PlainValidator` replaces everything inside it, so it ends the walk: its
-    own input type when set (pydantic's default for it is `Any`), else none.
-    A `@field_validator(mode="before")` cannot declare one.
+    Walking from the validator that runs first inward, the first before or
+    wrap validator that sets `json_schema_input_type` gives the input; one
+    that does not passes the question to the validator inside it. A plain
+    validator replaces everything inside it, so it ends the walk: its own
+    input type when set (pydantic's default for it is `Any`), else none,
+    and the field keeps its declared type.
     """
-    for item in reversed(model.model_fields[name].metadata):
-        if isinstance(item, PlainValidator):
-            given = item.json_schema_input_type
+    for mode, given in reversed(_input_validators(model, name)):
+        if mode == "plain":
             return _NO_INPUT_TYPE if given is Any else given
-        if isinstance(item, (BeforeValidator, WrapValidator)):
-            if item.json_schema_input_type is not PydanticUndefined:
-                return item.json_schema_input_type
+        if given is not PydanticUndefined:
+            return given
     return _NO_INPUT_TYPE
+
+
+_INPUT_MODES = {
+    BeforeValidator: "before",
+    WrapValidator: "wrap",
+    PlainValidator: "plain",
+}
+"""Each `Annotated` validator class that runs before the type check, by mode."""
+
+
+def _input_validators(model: type[Model], name: str) -> list[tuple[str, Any]]:
+    """Each validator over the column that runs before its type check, innermost first.
+
+    Pydantic applies the field's `Annotated` items in order, then the model's
+    `@field_validator`s over the field (one over `"*"` included) in the order
+    the model declares them, each wrapping what came before; so the last
+    listed runs first. Each is its mode and its `json_schema_input_type`.
+    """
+    validators = [
+        (_INPUT_MODES[type(item)], item.json_schema_input_type)
+        for item in model.model_fields[name].metadata
+        if type(item) in _INPUT_MODES
+    ]
+    for decorator in model.__pydantic_decorators__.field_validators.values():
+        info = decorator.info
+        if (name in info.fields or "*" in info.fields) and info.mode != "after":
+            validators.append((info.mode, info.json_schema_input_type))
+    return validators
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:

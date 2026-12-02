@@ -678,3 +678,118 @@ def test_the_outermost_declared_input_type_types_the_write_field(validators, exp
 
     (column,) = Article.dtos()["ArticleWrite"].columns
     assert column.field_type == expected
+
+
+def _keep(value):
+    return value
+
+
+def _wrap(value, handler):
+    return handler(value)
+
+
+def _decorator(mode: str, input_type=None, fields=("tags",)):
+    """A `@field_validator` over `fields`, as a class body would declare it."""
+    from pydantic import field_validator
+
+    if mode == "wrap":
+
+        def method(cls, value, handler):
+            return handler(value)
+
+    else:
+
+        def method(cls, value):
+            return value
+
+    options = {} if input_type is None else {"json_schema_input_type": input_type}
+    return field_validator(*fields, mode=mode, **options)(classmethod(method))
+
+
+def _annotated(kind: str, input_type=None):
+    from pydantic import BeforeValidator, PlainValidator, WrapValidator
+
+    cls = {"before": BeforeValidator, "wrap": WrapValidator, "plain": PlainValidator}[
+        kind
+    ]
+    options = {} if input_type is None else {"json_schema_input_type": input_type}
+    return cls(_wrap if kind == "wrap" else _keep, **options)
+
+
+_TEXT_OR_LIST = str | list[str]
+
+_INPUT_CASES = {
+    "no-validator": ([], {}),
+    "annotated-before": ([_annotated("before")], {}),
+    "annotated-before-with-input": ([_annotated("before", _TEXT_OR_LIST)], {}),
+    "annotated-wrap": ([_annotated("wrap")], {}),
+    "annotated-wrap-with-input": ([_annotated("wrap", _TEXT_OR_LIST)], {}),
+    "annotated-plain": ([_annotated("plain")], {}),
+    "annotated-plain-with-input": ([_annotated("plain", _TEXT_OR_LIST)], {}),
+    "decorator-before": ([], {"v": ("before", None)}),
+    "decorator-before-with-input": ([], {"v": ("before", _TEXT_OR_LIST)}),
+    "decorator-wrap": ([], {"v": ("wrap", None)}),
+    "decorator-wrap-with-input": ([], {"v": ("wrap", _TEXT_OR_LIST)}),
+    "decorator-plain": ([], {"v": ("plain", None)}),
+    "decorator-plain-with-input": ([], {"v": ("plain", _TEXT_OR_LIST)}),
+    "decorator-over-annotated": (
+        [_annotated("before", int)],
+        {"v": ("before", _TEXT_OR_LIST)},
+    ),
+    "two-stacked-decorators": (
+        [],
+        {"first": ("before", int), "second": ("before", _TEXT_OR_LIST)},
+    ),
+    "star-decorator": ([], {"v": ("before", _TEXT_OR_LIST, ("*",))}),
+}
+
+
+@pytest.mark.parametrize("case", list(_INPUT_CASES))
+def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(case):
+    """Pin the input-type rule against pydantic's own JSON schema of the model's input."""
+    from typing import Annotated
+
+    from pydantic import create_model
+
+    from ferro.dto import column, config
+
+    annotated, decorators = _INPUT_CASES[case]
+    namespace = {
+        "__module__": __name__,
+        "__annotations__": {
+            "id": int | None,
+            "tags": Annotated[list[str], *annotated] if annotated else list[str],
+        },
+        "__ferro_dtos__": {"ArticleWrite": Write(lambda article: (article.tags,))},
+        "id": Field(default=None, primary_key=True),
+        "tags": Field(default_factory=list, max_length=3),
+    }
+    for name, spec in decorators.items():
+        namespace[name] = _decorator(*spec)
+    Article = type("Article", (Model,), namespace)
+
+    (tags,) = Article.dtos()["ArticleWrite"].columns
+    ArticleWrite = create_model(
+        "ArticleWrite",
+        __config__=config(Article, extra="forbid"),
+        tags=(tags.field_type, column(Article, "tags")),
+    )
+
+    def shown(model):
+        schema = dict(model.model_json_schema(mode="validation")["properties"]["tags"])
+        schema.pop("title", None)
+        schema.pop("default", None)
+        return schema
+
+    model_input, dto_input = shown(Article), shown(ArticleWrite)
+    if case in ("annotated-plain", "decorator-plain"):
+        # Pydantic shows any input for a plain validator that declares none;
+        # a DTO keeps the declared type, with its constraint.
+        assert model_input == {}
+        assert dto_input == {
+            "items": {"type": "string"},
+            "maxItems": 3,
+            "type": "array",
+        }
+    else:
+        assert dto_input == model_input
