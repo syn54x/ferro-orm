@@ -240,20 +240,12 @@ class DtoColumn:
     """The field's annotation, as `model_fields[name].annotation` gives it."""
     field: FieldInfo
     """The model's `FieldInfo` for the column."""
-    field_type: Any = None
-    """The type the DTO's field has. On a read DTO, the annotation with every
-    constraint and validator left behind, at any depth, and the key without
-    `None`. On a write or update DTO, the annotation with every validator and
-    serializer function left behind, at any depth, its constraints kept; an
-    update field adds `None`."""
+    field_type: Any
+    """The type the DTO's field has, as the generated class writes it."""
     serializers: tuple[Any, ...] = ()
-    """On a read DTO, the serializers `field_type` keeps from the column's
-    `Annotated` metadata, each where it sat. A serializer says how a value
-    is sent out, so a write or update DTO carries none: empty there."""
+    """On a read DTO, the serializers `field_type` keeps; empty on a write or update DTO."""
     field_serializer: str | None = None
-    """On a read DTO, the model's `@field_serializer` method that sends the
-    column, by name, which the field sends its value through; `None` when
-    the model declares none, and on a write or update DTO."""
+    """On a read DTO, the name of the model's `@field_serializer` the field sends through."""
 
 
 @dataclass(frozen=True)
@@ -282,10 +274,15 @@ class Dto:
     """The model that declares it."""
     columns: tuple[DtoColumn, ...]
     """The columns it lists, in the lambda's order."""
-    nested: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    """Each nested forward relation's name, mapped to the target's read DTO name."""
     nested_fields: tuple[DtoNested, ...] = ()
-    """Each nested forward relation with its target model, in `nested`'s order."""
+    """Each nested forward relation, with its target model, in declared order."""
+
+    @property
+    def nested(self) -> Mapping[str, str]:
+        """Each nested forward relation's name, mapped to the target's read DTO name."""
+        return MappingProxyType(
+            {nested.name: nested.target for nested in self.nested_fields}
+        )
 
 
 class _Listed:
@@ -426,9 +423,6 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             kind=wrapper.kind,
             model=model,
             columns=columns,
-            nested=MappingProxyType(
-                {nested.name: nested.target for nested in nested_fields}
-            ),
             nested_fields=nested_fields,
         )
     return resolved
@@ -772,8 +766,19 @@ def _column(
         name=name,
         annotation=field_info.annotation,
         field=field_info,
-        field_type=_write_type(model, name),
+        field_type=_update_type(_write_type(model, name))
+        if wrapper.kind == "update"
+        else _write_type(model, name),
     )
+
+
+def _update_type(written: Any) -> Any:
+    """`written` admitting `None`, as an update field types a column it may leave unsent."""
+    admits_none = typing.get_origin(written) in (
+        typing.Union,
+        types.UnionType,
+    ) and type(None) in typing.get_args(written)
+    return written if admits_none else typing.Union[written, None]
 
 
 @dataclass(frozen=True)

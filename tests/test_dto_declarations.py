@@ -464,6 +464,7 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
                 nested={"writer": "WriterRead", "editor": "WriterRead"},
             ),
             "ArticleWrite": Write(lambda article: (article.title, article.price)),
+            "ArticleUpdate": Update(lambda article: (article.title, article.editor_id)),
         }
 
         id: int | None = Field(default=None, primary_key=True)
@@ -497,6 +498,9 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         (str, ()),
         (int, ()),
     ]
+    update = Article.dtos()["ArticleUpdate"]
+    assert [column.field_type for column in update.columns] == [str | None, int | None]
+    assert read.nested == {"writer": "WriterRead", "editor": "WriterRead"}
 
 
 @pytest.mark.parametrize(

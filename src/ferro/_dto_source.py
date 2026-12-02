@@ -366,8 +366,6 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         )
         reference = f'{column_}({model}, "{column.name}")'
         if dto.kind == "update":
-            if not _admits_none(column.field_type):
-                annotation += " | None"
             lines.append(f"    {column.name}: {annotation} = {reference}")
         elif column.field.is_required():
             annotated = imports.need("typing", "Annotated")
@@ -427,14 +425,6 @@ def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     helper = imports.need("ferro.dto", "serializer_of")
     model = imports.name(dto.model)
     return f'{annotated}[{written}, {helper}({model}, "{column.name}")]'
-
-
-def _admits_none(annotation: Any) -> bool:
-    """Whether a field's type already lists `None`, so an update field adds no second one."""
-    return annotation is None or (
-        typing.get_origin(annotation) in (typing.Union, types.UnionType)
-        and type(None) in typing.get_args(annotation)
-    )
 
 
 def dtos_path(module_name: str) -> Path:
