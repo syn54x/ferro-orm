@@ -384,7 +384,9 @@ def _nested_target(
             else f"declare a Forward relation on {model.__name__}, or drop "
             f"{name!r} from nested="
         )
-        raise DtoRefusal(f"{nests}, but {model.__name__} has no relation {name!r}; {fix}")
+        raise DtoRefusal(
+            f"{nests}, but {model.__name__} has no relation {name!r}; {fix}"
+        )
     if not isinstance(relation, ForwardRelation):
         kind = (
             "a reverse relation"
@@ -415,7 +417,9 @@ def _nested_target(
     )
     wrapper = declared.get(target)
     if wrapper is None:
-        raise DtoRefusal(f"{nests}, but {to.__name__} declares no DTO {target!r}; {fix}")
+        raise DtoRefusal(
+            f"{nests}, but {to.__name__} declares no DTO {target!r}; {fix}"
+        )
     if not isinstance(wrapper, Read):
         kind = wrapper.kind if isinstance(wrapper, _Wrapper) else "malformed"
         raise DtoRefusal(

@@ -286,7 +286,10 @@ def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():
         ({"title": "AuthorRead"}, ["'title'", "AuthorRead", "author"]),
         ({"comments": "CommentRead"}, ["'comments'", "CommentRead", "query per"]),
         ({"tags": "TagRead"}, ["'tags'", "TagRead", "query per"]),
-        ({"author": "AuthorView"}, ["'author'", "AuthorView", "AuthorRead, AuthorBrief"]),
+        (
+            {"author": "AuthorView"},
+            ["'author'", "AuthorView", "AuthorRead, AuthorBrief"],
+        ),
         (
             {"author": "AuthorWrite"},
             ["'author'", "AuthorWrite", "write DTO", "AuthorRead, AuthorBrief"],

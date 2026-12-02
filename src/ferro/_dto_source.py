@@ -287,7 +287,9 @@ class _Imports:
         The generated module may not be written yet, so the class stands as
         a marker of its own.
         """
-        return self._spell(module, name, self._late.setdefault((module, name), object()))
+        return self._spell(
+            module, name, self._late.setdefault((module, name), object())
+        )
 
     def name(self, target: Any) -> str:
         """Spell `target`, a class or a type alias, importing it."""

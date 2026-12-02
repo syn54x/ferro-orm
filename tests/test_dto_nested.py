@@ -119,9 +119,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def write_project(project: Path, **modules: str) -> None:
     listed = ", ".join(f'"{name}"' for name in modules)
-    (project / "ferro.toml").write_text(
-        f"models = [{listed}]\ndialects = [\"sqlite\"]\n"
-    )
+    (project / "ferro.toml").write_text(f'models = [{listed}]\ndialects = ["sqlite"]\n')
     for name, body in modules.items():
         (project / f"{name}.py").write_text(textwrap.dedent(body))
 
@@ -260,9 +258,10 @@ def test_two_modules_whose_read_dtos_nest_each_other_both_import(
         }
     )
 
-    assert "from articles_dtos import ArticleBrief\n" in (
-        project / "authors_dtos.py"
-    ).read_text()
+    assert (
+        "from articles_dtos import ArticleBrief\n"
+        in (project / "authors_dtos.py").read_text()
+    )
     assert isinstance(read.author, authors_dtos.AuthorRead)
     assert isinstance(read.author.featured, articles_dtos.ArticleBrief)
 
