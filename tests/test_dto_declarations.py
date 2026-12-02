@@ -19,7 +19,7 @@ from ferro import (
     Write,
     fn,
 )
-from ferro.dto import Dto, DtoColumn
+from ferro.dto import Dto, DtoColumn, DtoRefusal
 
 _REPO = Path(__file__).resolve().parents[1]
 _CITATION = re.compile(r"ADR-\d+|#\d+")
@@ -27,6 +27,12 @@ _CITATION = re.compile(r"ADR-\d+|#\d+")
 
 def _article(dtos: dict) -> type[Model]:
     class Author(Model):
+        __ferro_dtos__ = {
+            "AuthorRead": Read(lambda author: (author.id, author.name)),
+            "AuthorBrief": Read(lambda author: (author.name,)),
+            "AuthorWrite": Write(lambda author: (author.name,)),
+        }
+
         id: int | None = Field(default=None, primary_key=True)
         name: str
 
@@ -255,6 +261,63 @@ def test_a_malformed_declaration_is_refused_when_read(dtos, says):
 
     with pytest.raises(TypeError, match=re.escape(says)):
         Article.dtos()
+
+
+def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():
+    Article = _article(
+        {
+            "ArticleRead": Read(
+                lambda article: (article.id, article.title),
+                nested={"author": "AuthorRead"},
+            ),
+        }
+    )
+
+    read = Article.dtos()["ArticleRead"]
+
+    assert read.nested == {"author": "AuthorRead"}
+    assert [column.name for column in read.columns] == ["id", "title"]
+
+
+@pytest.mark.parametrize(
+    "nested, says",
+    [
+        ({"writer": "AuthorRead"}, ["'writer'", "AuthorRead", "author"]),
+        ({"title": "AuthorRead"}, ["'title'", "AuthorRead", "author"]),
+        ({"comments": "CommentRead"}, ["'comments'", "CommentRead", "query per"]),
+        ({"tags": "TagRead"}, ["'tags'", "TagRead", "query per"]),
+        (
+            {"author": "AuthorView"},
+            ["'author'", "AuthorView", "AuthorRead, AuthorBrief"],
+        ),
+        (
+            {"author": "AuthorWrite"},
+            ["'author'", "AuthorWrite", "write DTO", "AuthorRead, AuthorBrief"],
+        ),
+        ({"author": 3}, ["'author'", "nested="]),
+    ],
+)
+def test_a_bad_nested_target_is_refused_naming_the_relation_target_and_fix(
+    nested, says
+):
+    Article = _article(
+        {"ArticleRead": Read(lambda article: (article.id,), nested=nested)}
+    )
+
+    with pytest.raises(DtoRefusal) as caught:
+        Article.dtos()
+
+    message = str(caught.value)
+    assert "Article.__ferro_dtos__['ArticleRead']" in message
+    for said in says:
+        assert said in message, message
+    assert not _CITATION.search(message), message
+
+
+@pytest.mark.parametrize("wrapper", [Write, Update])
+def test_a_write_or_update_dto_takes_no_nested(wrapper):
+    with pytest.raises(TypeError, match="nested"):
+        wrapper(lambda article: (article.title,), nested={"author": "AuthorRead"})  # type: ignore[call-arg]  # ty: ignore[unknown-argument]
 
 
 def test_a_wrapper_refuses_a_columns_argument_that_is_not_callable():
