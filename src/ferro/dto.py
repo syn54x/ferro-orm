@@ -246,7 +246,13 @@ class DtoColumn:
     the model declares none, and on a write or update DTO."""
     validators: tuple[str, ...] = ()
     """On a write or update DTO, the model's `@field_validator` methods over
-    the column that the field runs, by name; empty on a read DTO."""
+    the column that the field runs, by name: those that take no `info`
+    argument. Empty on a read DTO."""
+    left_to_model: tuple[str, ...] = ()
+    """On a write or update DTO, the model's `@field_validator` methods over
+    the column that take `info`, by name. They may read other fields, which
+    a DTO does not hold, so the field leaves them to the model, which runs
+    them on the whole row. Empty on a read DTO."""
 
 
 @dataclass(frozen=True)
@@ -756,6 +762,7 @@ def _column(
         annotation=field_info.annotation,
         field=field_info,
         validators=tuple(_carried_validators(model, name)),
+        left_to_model=tuple(_validators_left_to_model(model, name)),
     )
 
 
@@ -824,6 +831,8 @@ def column(model: type[Model], name: str) -> Any:
     so a constraint, a default, an `Annotated` validator or serializer, or a
     `@field_validator` the model has over the field (one from a mixin
     included) is read from the model when the generated file is imported.
+    A `@field_validator` that takes an `info` argument may read other
+    fields, which the DTO does not hold, so it is left to the model.
     A required field uses it inside `Annotated`, a defaulted one as the
     default. A model validator is never carried.
 
@@ -891,12 +900,43 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
 
 
 def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
-    """The model's `@field_validator`s over the field, by method name, as a write or update field carries them."""
+    """The model's `@field_validator`s over the field that a write or update field runs, by method name.
+
+    A validator that takes no `info` argument reads the value alone, so a
+    DTO field runs it as the model would. One that takes `info` may read
+    other fields through `info.data`, which a DTO does not hold, so it is
+    left to the model, which runs it on the whole row.
+    """
+    return {
+        key: validator
+        for key, validator in _field_validators(model, name).items()
+        if not _takes_info(validator)
+    }
+
+
+def _validators_left_to_model(model: type[Model], name: str) -> dict[str, Any]:
+    """The model's `@field_validator`s over the field that take `info`, which only the model runs."""
+    return {
+        key: validator
+        for key, validator in _field_validators(model, name).items()
+        if _takes_info(validator)
+    }
+
+
+def _field_validators(model: type[Model], name: str) -> dict[str, Any]:
+    """The model's `@field_validator`s over the field, by method name."""
     return {
         key: validator
         for key, validator in model.__pydantic_decorators__.field_validators.items()
         if name in validator.info.fields or "*" in validator.info.fields
     }
+
+
+def _takes_info(validator: Any) -> bool:
+    """Whether a field validator takes an `info` argument, as pydantic reads its signature."""
+    from pydantic._internal._decorators import inspect_validator
+
+    return inspect_validator(validator.func, mode=validator.info.mode, type="field")
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:

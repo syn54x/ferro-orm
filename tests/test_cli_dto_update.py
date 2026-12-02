@@ -251,3 +251,83 @@ def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
             ArticleUpdate(headline=value)
         assert [error["loc"] for error in refused.value.errors()] == [("headline",)]
         assert refused.value.errors()[0]["type"] == kind
+
+
+ACCOUNTS = """
+from pydantic import ValidationInfo, field_validator
+
+from ferro import Field, Model, Update
+
+
+class Account(Model):
+    __ferro_dtos__ = {
+        "AccountUpdate": Update(
+            lambda account: (account.password, account.starts, account.ends)
+        ),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    password: str = ""
+    starts: int = 0
+    ends: int = 10
+
+    @field_validator("password")
+    @classmethod
+    def hash_password(cls, password: str) -> str:
+        return f"hash({password})"
+
+    @field_validator("ends")
+    @classmethod
+    def ends_after_starts(cls, ends: int, info: ValidationInfo) -> int:
+        if ends < info.data["starts"]:
+            raise ValueError("an account ends after it starts")
+        return ends
+"""
+
+
+@pytest.fixture
+def accounts(project: Path, capsys: pytest.CaptureFixture[str]) -> tuple[type, type]:
+    (project / "articles.py").write_text(ACCOUNTS)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    dtos = importlib.import_module("articles_dtos")
+    return sys.modules["articles"].Account, dtos.AccountUpdate
+
+
+def test_a_field_validator_that_takes_info_is_left_to_the_model(
+    project: Path, accounts: tuple[type, type]
+):
+    _, AccountUpdate = accounts
+    text = (project / "articles_dtos.py").read_text()
+
+    assert AccountUpdate(ends=5).ends == 5
+    assert "# Runs Account's field validators: hash_password on password\n" in text
+    assert (
+        "# Leaves to Account, which validates the whole row: ends_after_starts "
+        "on ends\n"
+    ) in text
+
+
+def test_patch_runs_the_validator_left_to_the_model_on_the_whole_row(
+    accounts: tuple[type, type],
+):
+    Account, AccountUpdate = accounts
+    account = Account(id=1, starts=3, ends=10)
+
+    with pytest.raises(ValidationError, match="an account ends after it starts"):
+        account.patch(AccountUpdate(ends=2))
+    assert account.patch(AccountUpdate(ends=4)) == {"ends"}
+    assert account.ends == 4
+
+
+def test_a_carried_validator_runs_once_whether_patch_gets_a_dto_or_a_mapping(
+    accounts: tuple[type, type],
+):
+    Account, AccountUpdate = accounts
+    by_dto = Account(id=1, password="old")
+    by_mapping = Account(id=2, password="old")
+
+    by_dto.patch(AccountUpdate(password="new"))
+    by_mapping.patch({"password": "new"})
+
+    assert (by_dto.password, by_mapping.password) == ("hash(new)", "hash(new)")

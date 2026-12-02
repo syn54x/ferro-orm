@@ -283,9 +283,20 @@ def _validators_note(dto: Dto) -> list[str]:
             for validator in column.validators
         ]
         said = "Runs {model}'s field validators: "
-    if not carried:
-        return []
-    return ["    # " + said.format(model=dto.model.__name__) + ", ".join(carried)]
+    model = dto.model.__name__
+    left = [
+        f"{validator} on {column.name}"
+        for column in dto.columns
+        for validator in column.left_to_model
+    ]
+    lines = (
+        ["    # " + said.format(model=model) + ", ".join(carried)] if carried else []
+    )
+    if left:
+        lines.append(
+            f"    # Leaves to {model}, which validates the whole row: {', '.join(left)}"
+        )
+    return lines
 
 
 def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
