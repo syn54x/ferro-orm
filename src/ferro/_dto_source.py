@@ -158,7 +158,7 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
 
 
 _FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
-"""The call after a generated file's imports, holding the fingerprint it was written from."""
+"""The call after a generated file's header, holding the fingerprint it was written from."""
 
 
 def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
@@ -259,17 +259,17 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         DtoRefusal: A field's type cannot be written as source; the message
             names the fix.
     """
-    head, rest, require = _source(module_name, dtos)
-    digest = _digest(head + rest)
-    check = f'{_CURRENT_NOTE}{require}("{module_name}", "{digest}")'
-    return f"{head}\n{check}\n\n\n{rest}"
+    header, imports, rest = _source(module_name, dtos)
+    digest = _digest(header + imports + rest)
+    check = f'{_CURRENT_NOTE}require_current("{module_name}", "{digest}")'
+    return f"{header}\n{_CHECK_IMPORT}\n{check}\n\n{imports}\n\n{rest}"
 
 
 def source_digest(dtos: list[Dto]) -> str:
     """The digest of the file `dtos` give, as its `require_current` call holds it."""
     module_name = dtos[0].model.__module__ if dtos else ""
-    head, rest, _ = _source(module_name, dtos)
-    return _digest(head + rest)
+    header, imports, rest = _source(module_name, dtos)
+    return _digest(header + imports + rest)
 
 
 def _digest(body: str) -> str:
@@ -277,10 +277,11 @@ def _digest(body: str) -> str:
 
 
 def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str, str]:
-    """The file's header and imports, its classes, and how it spells `require_current`.
+    """The file's header, its imports, and its classes.
 
-    The `require_current` call stands between the two, so a stale file is
-    refused before a class body reads a column the model no longer has.
+    The `require_current` call stands after the header, ahead of the
+    imports, so a stale file is refused before it imports a model the
+    module no longer has or a class body reads a column that left it.
     """
     imports = _Imports(
         {dto.name for dto in dtos}
@@ -294,16 +295,17 @@ def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str, str]:
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
-    require = imports.need("ferro.dto", "require_current")
     late = imports.render_late()
-    head = _HEADER.format(module=module_name) + "\n" + imports.render()
     rest = "\n\n".join([*classes, *([_LATE_NOTE + late] if late else [])])
-    return head, rest, require
+    return _HEADER.format(module=module_name), imports.render(), rest
 
+
+_CHECK_IMPORT = "from ferro.dto import require_current\n"
+"""The import the staleness check runs on, ahead of every other import."""
 
 _CURRENT_NOTE = """\
-# Refuses this file, before any class below is built, once sync would write
-# any other line of it differently.
+# Refuses this file, before it imports a model or builds a class, once sync
+# would write any other line of it differently.
 """
 
 _LATE_NOTE = """\

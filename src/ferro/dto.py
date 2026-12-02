@@ -13,6 +13,7 @@ settings are read from the model when the generated file is imported.
 from __future__ import annotations
 
 import difflib
+import importlib
 import inspect
 import keyword
 import sys
@@ -1050,8 +1051,9 @@ def require_current(module_name: str, fingerprint: str) -> None:
     """Refuse a generated file whose models' DTOs no longer give its fingerprint.
 
     `ferro dto sync` writes this call right after each generated file's
-    imports, so a file written from an older declaration is refused before
-    any of its classes is built, and never serves a request.
+    header, ahead of its imports, so a file written from an older
+    declaration is refused before it imports a model or builds a class, and
+    never serves a request. It imports the models module itself.
 
     Args:
         module_name: The models module the file was written from.
@@ -1065,6 +1067,7 @@ def require_current(module_name: str, fingerprint: str) -> None:
     """
     from ._dto_source import dtos_path
 
+    importlib.import_module(module_name)
     dtos = module_dtos(module_name)
     if dtos and _fingerprint_of(dtos) == fingerprint:
         return

@@ -96,7 +96,7 @@ If you take `summary` out of `ArticleUpdate` and do not run sync, check names th
 blog/models_dtos.py is stale: its models' DTOs changed since it was written; run `ferro dto sync`
 ```
 
-The `require_current(...)` call after the file's imports holds a fingerprint of the declarations it was written from. Importing the stale file is refused there, before any class is built, so an old class never serves a request, even one whose column the model no longer has:
+The `require_current(...)` call ahead of the file's imports holds a fingerprint of the declarations it was written from. Importing the stale file is refused there, before it imports a model or builds a class, so an old class never serves a request, even after its model or one of its columns was renamed:
 
 <!-- prints: dtos.py:stale-import -->
 ```text

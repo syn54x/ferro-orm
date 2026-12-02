@@ -239,6 +239,7 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
             ('            nested={"author": "AuthorRead"},\n', ""),
             ('    author: Relation[Author] = Forward("author_id")\n', ""),
         ],
+        [("class Article(Model):", "class Story(Model):")],
     ],
     ids=[
         "column-added",
@@ -254,6 +255,7 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         "column-removed",
         "column-renamed",
         "relation-removed",
+        "model-renamed",
     ],
 )
 def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(
@@ -275,7 +277,7 @@ def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(
     assert imported.returncode == 1
     assert "ImportError" in imported.stderr
     assert "articles_dtos.py is stale" in imported.stderr
-    assert "Article" in imported.stderr
+    assert "(on " in imported.stderr and "Author" in imported.stderr
     assert "ferro dto sync" in imported.stderr
     assert code == 3
     assert "articles_dtos.py is stale" in out and "ferro dto sync" in out

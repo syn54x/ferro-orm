@@ -3,14 +3,16 @@
 # fmt: off
 # ruff: noqa
 
+from ferro.dto import require_current
+
+# Refuses this file, before it imports a model or builds a class, once sync
+# would write any other line of it differently.
+require_current("articles", "e0f31c88b47ba862")
+
 from articles import Article
-from ferro.dto import column, config, require_current, update_column
+from ferro.dto import column, config, update_column
 from pydantic import BaseModel, SecretStr
 from typing import Annotated
-
-# Refuses this file, before any class below is built, once sync would write
-# any other line of it differently.
-require_current("articles", "d13706aac8ce2690")
 
 
 class ArticleWrite(BaseModel):
