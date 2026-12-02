@@ -127,7 +127,7 @@ def leftover_files(settings: FerroSettings) -> list[Path]:
 def pending_files(settings: FerroSettings) -> dict[Path, str]:
     """Return each generated file that differs from what `ferro dto sync` writes, and why.
 
-    Nothing is written, and no generated file is imported.
+    Nothing is written, and no generated file on disk is run.
 
     Args:
         settings: The project configuration that names the models modules.
@@ -140,7 +140,8 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        DtoRefusal: A declaration is refused; the message names the fix.
+        DtoRefusal: A declaration is refused, or a file sync did not write
+            stands where a module's DTOs go; the message names the fix.
     """
     pending: dict[Path, str] = {}
     for path, text in planned_files(settings).items():

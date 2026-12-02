@@ -361,7 +361,7 @@ On a terminal the line is a green tick and a bold `re-recorded`, with the step's
 
 ## `ferro dto sync`
 
-Write the DTO classes the models declare in `__ferro_dtos__` as source, one file beside each models module: `blog/models.py` gets `blog/models_dtos.py`, and a package's `models/__init__.py` gets `models_dtos.py` beside the `models` directory. It imports the models every configured database names and connects to none, so it takes no flag of its own, and `--database` and `--url` are refused. A file sync wrote for a module that declares no DTO any more is removed; a hand-written file of the same name is left alone. A refused declaration is printed with its fix (exit 1), and no file is written. The [DTOs guide](../guide/dtos.md#generating-the-classes) shows a generated file.
+Write the DTO classes the models declare in `__ferro_dtos__` as source, one file beside each models module: `blog/models.py` gets `blog/models_dtos.py`, and a package's `models/__init__.py` gets `models_dtos.py` beside the `models` directory. It imports the models every configured database names and connects to none, so it takes no flag of its own, and `--database` and `--url` are refused. A file sync wrote for a module that declares no DTO any more is removed, and a hand-written file of the same name beside such a module is left alone. A refused declaration, or a file sync did not write standing where a declaring module's file goes, is printed with its fix (exit 1), and no file is written; for the second, the fix is to move or rename that file. When the models' imports reach a generated file, sync builds it from what it would write now rather than running the file on disk, so a stale or missing file does not stop it. The [DTOs guide](../guide/dtos.md#generating-the-classes) shows a generated file.
 
 <!-- prints: dtos.py:sync -->
 ```text
@@ -372,7 +372,7 @@ A removed file prints `Removed blog/models_dtos.py, as its models module declare
 
 ## `ferro dto check`
 
-Check, writing nothing, that every DTO file is what `ferro dto sync` would write. It takes no flag of its own, and `--database` and `--url` are refused. No generated file is imported. Exits 0 when every file matches:
+Check, writing nothing, that every DTO file is what `ferro dto sync` would write. It takes no flag of its own, and `--database` and `--url` are refused. No generated file on disk is run: when the models' imports reach one, it is built from what sync would write. Exits 0 when every file matches:
 
 <!-- prints: dtos.py:check -->
 ```text
@@ -386,7 +386,7 @@ Otherwise it exits 3 with one line per file sync would change: one that is missi
 blog/models_dtos.py is stale: its models' DTOs changed since it was written; run `ferro dto sync`
 ```
 
-A refused declaration is printed as sync prints it (exit 1).
+A refused declaration, or a file sync did not write standing where a declaring module's file goes, is printed as sync prints it (exit 1).
 
 ## Configuration refusals
 

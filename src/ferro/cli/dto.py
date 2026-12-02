@@ -75,8 +75,8 @@ def check(*, glob: Annotated[Global, Parameter(parse=False)]) -> int:
     Exits 0 when it is, 3 naming each file sync would change otherwise: one
     missing, one whose models' DTOs changed since it was written, one edited
     by hand, or one left over for a module that declares no DTO. No
-    generated file is imported. A refused declaration is printed as sync
-    prints it.
+    generated file on disk is run. A refused declaration, or a hand-written
+    file where sync would write, is printed as sync prints it (exit 1).
     """
     from .._dto_source import pending_files
     from ..dto import DtoRefusal
