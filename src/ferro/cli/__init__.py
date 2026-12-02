@@ -11,8 +11,8 @@ without it `main` prints the install line and exits 2. Importing this module
 never imports cyclopts: `app` is built on first access, so `import ferro`
 costs nothing for the CLI.
 
-Every verb lives on the `migrate` sub-app (`ferro.cli.migrate`) and
-receives the three global options as one `Global`, given before or after
+Every verb lives on a sub-app, `migrate` (`ferro.cli.migrate`) or `dto`
+(`ferro.cli.dto`), and receives the three global options as one `Global`, given before or after
 the verb (`ferro --database app migrate up` or
 `ferro migrate up --database app`). A [`FerroError`][ferro.FerroError]
 raised by a verb is a refusal: `render_refusal` prints its message, which
@@ -55,7 +55,7 @@ class Global:
     """`--url`: the database URL, in place of the `url_env` variable."""
 
 
-def render_refusal(err: FerroError, verb: str | None = None) -> int:
+def render_refusal(err: FerroError | TypeError, verb: str | None = None) -> int:
     """Print a refusal's message to stderr and return the refused exit code.
 
     The message is printed as it is; on a terminal it sits under a red
@@ -63,7 +63,9 @@ def render_refusal(err: FerroError, verb: str | None = None) -> int:
     verb was running). Every verb prints its refusals through here.
 
     Args:
-        err: The refusal to print; its message names the fix.
+        err: The refusal to print; its message names the fix. A
+            `TypeError` is a refused model declaration, as `ferro dto sync`
+            reads them.
         verb: The verb that refused, or `None` when no verb was running.
 
     Returns:
@@ -149,6 +151,7 @@ def _build() -> "App":
 
     from cyclopts import App, Parameter
 
+    from .dto import dto
     from .migrate import migrate
 
     try:
@@ -159,12 +162,15 @@ def _build() -> "App":
     root = App(
         help_format="plaintext",
         name="ferro",
-        help="Ferro's command line: schema migrations for Ferro models.",
+        help=(
+            "Ferro's command line: schema migrations and DTO classes for Ferro models."
+        ),
         version=ferro_version,
         result_action="return_value",
         exit_on_error=False,
     )
     root.command(migrate)
+    root.command(dto)
 
     @root.meta.default
     def ferro(
