@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .dto import (
+    DTOS_SUFFIX,
     FERRO_DTOS,
     Dto,
     DtoColumn,
@@ -47,9 +48,6 @@ from .dto import (
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
-
-DTOS_SUFFIX = "_dtos"
-"""What a models module's name gains to name its generated module."""
 
 _HEADER = """\
 # Written by `ferro dto sync` from the DTOs declared in {module}. Do not edit
@@ -77,8 +75,7 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        DtoRefusal: A declaration is refused, or two DTOs of one module would
-            share a class name; the message names the fix.
+        DtoRefusal: A declaration is refused; the message names the fix.
     """
     return {
         _dtos_path(module): render_module(module, dtos)
@@ -183,9 +180,8 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         The text of `<module_name>_dtos.py`.
 
     Raises:
-        DtoRefusal: Two DTOs share a class name, a DTO is named as a model,
-            or a field's type cannot be written as source; the message names
-            the fix.
+        DtoRefusal: A field's type cannot be written as source; the message
+            names the fix.
     """
     body, require = _source(module_name, dtos)
     digest = _digest(body)
@@ -204,7 +200,6 @@ def _digest(body: str) -> str:
 
 def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
     """The file's text but its last line, and how it spells `require_current`."""
-    _refuse_clashing_names(module_name, dtos)
     imports = _Imports(
         {dto.name for dto in dtos}
         | {
@@ -326,39 +321,6 @@ def _admits_none(annotation: Any) -> bool:
         typing.get_origin(annotation) in (typing.Union, types.UnionType)
         and type(None) in typing.get_args(annotation)
     )
-
-
-def _refuse_clashing_names(module_name: str, dtos: list[Dto]) -> None:
-    """Refuse a DTO name used twice in the module, or equal to one of its models' names."""
-    from .models import Model
-
-    models = {dto.model.__name__: dto.model for dto in dtos}
-    module = sys.modules.get(module_name)
-    for value in vars(module).values() if module is not None else ():
-        if (
-            isinstance(value, type)
-            and issubclass(value, Model)
-            and value.__module__ == module_name
-        ):
-            models.setdefault(value.__name__, value)
-    first: dict[str, Dto] = {}
-    for dto in dtos:
-        declares = f"{dto.model.__name__}.__ferro_dtos__"
-        if dto.name in models:
-            raise DtoRefusal(
-                f"{declares} declares the DTO {dto.name!r}, the name of the model "
-                f"{module_name}.{dto.name}, and both are imported into "
-                f"{module_name}{DTOS_SUFFIX}; rename the DTO, as "
-                f"'{dto.model.__name__}{dto.kind.capitalize()}'"
-            )
-        earlier = first.setdefault(dto.name, dto)
-        if earlier is not dto:
-            raise DtoRefusal(
-                f"{declares} and {earlier.model.__name__}.__ferro_dtos__ both "
-                f"declare the DTO {dto.name!r}, and one module's DTOs are classes "
-                f"of one file, {module_name}{DTOS_SUFFIX}; rename one of them, as "
-                f"'{dto.model.__name__}{dto.kind.capitalize()}'"
-            )
 
 
 def _dtos_path(module_name: str) -> Path:

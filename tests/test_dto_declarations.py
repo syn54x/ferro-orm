@@ -442,6 +442,37 @@ def test_a_column_rule_holds_for_a_field_declared_with_an_alias(wrapper, column,
     assert says in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "first, second, refused, said",
+    [
+        ("TitleWrite", "TitleWrite", "Article", ["'TitleWrite'", "Article", "Draft"]),
+        ("ArticleWrite", "Article", "Draft", ["'Article'", "the name of the model"]),
+    ],
+    ids=["name-used-twice", "name-of-a-model"],
+)
+def test_a_dto_name_another_class_of_the_module_takes_is_refused(
+    first, second, refused, said
+):
+    class Article(Model):
+        __ferro_dtos__ = {first: Write(lambda article: (article.title,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    class Draft(Model):
+        __ferro_dtos__ = {second: Write(lambda draft: (draft.title,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    model = {"Article": Article, "Draft": Draft}[refused]
+    with pytest.raises(DtoRefusal) as caught:
+        model.dtos()
+
+    for words in said:
+        assert words in str(caught.value), caught.value
+
+
 def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():
     Article = _article(
         {

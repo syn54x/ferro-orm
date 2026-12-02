@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import inspect
 import keyword
+import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
@@ -48,6 +49,9 @@ if TYPE_CHECKING:
 
 FERRO_DTOS = "__ferro_dtos__"
 """The class attribute a model declares its DTOs in."""
+
+DTOS_SUFFIX = "_dtos"
+"""What a models module's name gains to name its generated module."""
 
 DtoKind = Literal["read", "write", "update"]
 """What a DTO carries: a saved row out, a new row in, or a change to a row."""
@@ -333,9 +337,10 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         class body declares none.
 
     Raises:
-        DtoRefusal: The declaration is malformed, or a DTO lists a column its
-            kind may not carry. The message names the model, the DTO and the
-            column, and says what to do.
+        DtoRefusal: The declaration is malformed, a DTO lists a column its
+            kind may not carry, or a DTO takes the name of a model of its
+            module or of another model's DTO there. The message names the
+            model, the DTO and the column, and says what to do.
     """
     declared = model.__dict__.get(FERRO_DTOS)
     if declared is None:
@@ -347,6 +352,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             f"Update, not {type(declared).__name__}"
         )
     resolved: dict[str, Dto] = {}
+    neighbours = _module_models(model.__module__)
     for name, wrapper in declared.items():
         where = f"{owner}[{name!r}]"
         if (
@@ -359,6 +365,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
                 f"a Python identifier that is not a keyword, such as "
                 f"'{model.__name__}Read'"
             )
+        _refuse_clashing_name(model, name, wrapper, neighbours)
         if not isinstance(wrapper, _Wrapper):
             row = (
                 _row_name(wrapper, model)
@@ -383,6 +390,52 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             nested=MappingProxyType(targets),
         )
     return resolved
+
+
+def _module_models(module_name: str) -> dict[str, type[Model]]:
+    """Every model of a module by class name: the registered ones and those its namespace holds."""
+    from .models import Model
+    from .registry import REGISTRY
+
+    candidates = [*REGISTRY.models().values()]
+    module = sys.modules.get(module_name)
+    candidates += list(vars(module).values()) if module is not None else []
+    return {
+        value.__name__: value
+        for value in candidates
+        if isinstance(value, type)
+        and issubclass(value, Model)
+        and value.__module__ == module_name
+    }
+
+
+def _refuse_clashing_name(
+    model: type[Model], name: str, wrapper: object, neighbours: dict[str, type[Model]]
+) -> None:
+    """Refuse a DTO name another class of the model's generated module would take.
+
+    One module's DTOs are classes of one file, which also imports the
+    module's models, so a DTO may share its name with neither.
+    """
+    module_name = model.__module__
+    generated = f"{module_name}{DTOS_SUFFIX}"
+    declares = f"{model.__name__}.{FERRO_DTOS}"
+    kind = wrapper.kind if isinstance(wrapper, _Wrapper) else "read"
+    rename = f"'{model.__name__}{kind.capitalize()}'"
+    if name in neighbours:
+        raise DtoRefusal(
+            f"{declares} declares the DTO {name!r}, the name of the model "
+            f"{module_name}.{name}, and both are imported into {generated}; "
+            f"rename the DTO, as {rename}"
+        )
+    for other in neighbours.values():
+        theirs = other.__dict__.get(FERRO_DTOS)
+        if other is not model and isinstance(theirs, dict) and name in theirs:
+            raise DtoRefusal(
+                f"{declares} and {other.__name__}.{FERRO_DTOS} both declare the "
+                f"DTO {name!r}, and one module's DTOs are classes of one file, "
+                f"{generated}; rename one of them, as {rename}"
+            )
 
 
 def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
