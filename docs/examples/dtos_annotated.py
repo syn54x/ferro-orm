@@ -172,7 +172,8 @@ async def demo() -> None:
         try:
             ArticleWrite.model_validate({"author_id": 1, "title": "Draft", "id": 7})
         except ValidationError as error:
-            print(error)
+            for problem in error.errors():
+                print(problem["loc"], problem["msg"])
         # --8<-- [end:write-refused]
 
         # --8<-- [start:read]

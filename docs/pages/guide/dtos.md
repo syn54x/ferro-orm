@@ -116,10 +116,7 @@ It prints:
 
 <!-- prints: dtos.py:write-refused -->
 ```text
-1 validation error for ArticleWrite
-id
-  Extra inputs are not permitted [type=extra_forbidden, input_value=7, input_type=int]
-    For further information visit https://errors.pydantic.dev/2.12/v/extra_forbidden
+('id',) Extra inputs are not permitted
 ```
 
 A write or update DTO runs the model's field validators over the fields it lists, and copies the model's own Pydantic settings, such as `str_strip_whitespace`, so it treats input as the model does.

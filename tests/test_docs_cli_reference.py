@@ -42,9 +42,7 @@ POSITIONAL = re.compile(
 ``NAME --name``."""
 
 
-def _help_flags(
-    group: str, verb: str, capsys: pytest.CaptureFixture[str]
-) -> set[str]:
+def _help_flags(group: str, verb: str, capsys: pytest.CaptureFixture[str]) -> set[str]:
     """The verb's flags as ``--help`` prints them, bar the global options and
     the keyword spellings of its positional arguments (the heading names
     those, as ``ferro migrate new NAME``)."""
