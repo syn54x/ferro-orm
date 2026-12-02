@@ -756,3 +756,29 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
             ["c", "d"],
             [1, 2],
         )
+
+
+SIZED = """
+from typing import Annotated
+
+from ferro import Field, Model, Update
+
+
+class Item(Model):
+    __ferro_dtos__ = {"ItemUpdate": Update(lambda item: (item.sizes,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    sizes: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list)
+"""
+
+
+def test_an_update_fields_refusal_quotes_the_type_as_the_model_declares_it(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_source(project / "articles.py", SIZED)
+
+    code, out, err = sync(capsys)
+
+    assert code == 1, out
+    assert "Item.sizes: ferro dto sync cannot write the field's type list[" in err
+    assert "| None as source" not in err
