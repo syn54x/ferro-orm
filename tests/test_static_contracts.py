@@ -552,6 +552,42 @@ def test_pk_reads_as_the_keys_own_type():
     assert "Found 1 diagnostic" in result.stdout, result.stdout
 
 
+DTO_PROJECT = FIXTURES / "dto_project"
+
+
+def test_a_generated_write_dto_passes_the_type_checker():
+    """A generated write DTO's field reads as its own type, and the class
+    names a hand-written route's parameter with no ignore comment (#1038)."""
+    fixture = DTO_PROJECT / "good_dtos.py"
+    assert "ignore" not in fixture.read_text(encoding="utf-8")
+
+    result = _run_ty(fixture)
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    revealed = [line for line in result.stdout.splitlines() if "revealed-type" in line]
+    assert len(revealed) == 1 and revealed[0].endswith("`str`"), result.stdout
+    assert "Found 1 diagnostic" in result.stdout, result.stdout
+
+
+def test_a_generated_write_dto_refuses_a_missing_field_and_an_unknown_keyword():
+    """Leaving out a required field is a `missing-argument` and passing a
+    field the DTO does not list an `unknown-argument` (#1038)."""
+    result = _run_ty(DTO_PROJECT / "bad_dtos.py")
+
+    assert result.returncode != 0, "bad_dtos.py must fail ty"
+    for line, rule, name in (
+        (13, "missing-argument", "`token`"),
+        (14, "unknown-argument", "`featured`"),
+    ):
+        found = [
+            diagnostic
+            for diagnostic in result.stdout.splitlines()
+            if f"bad_dtos.py:{line}:" in diagnostic and f"error[{rule}]" in diagnostic
+        ]
+        assert len(found) == 1 and name in found[0], result.stdout
+    assert "Found 2 diagnostics" in result.stdout, result.stdout
+
+
 def test_a_str_pk_fails_the_type_checker_as_an_int_foreign_key():
     """`Note(account_id=article.pk)` with a `str` key is an
     `invalid-argument-type` (#906)."""

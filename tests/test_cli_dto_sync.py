@@ -1,0 +1,411 @@
+"""`ferro dto sync`: a module's write DTOs written as source beside it.
+
+```text
+$ ferro dto sync
+Wrote articles_dtos.py
+```
+
+Every test runs the command in-process (`ferro.cli.main([...])`) inside a
+throwaway project under `tmp_path` whose `ferro.toml` names `articles`, then
+imports the file it wrote, as a developer's application would.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+from pydantic import SecretStr, ValidationError
+
+from tests.conftest import imports_isolated_under
+
+pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
+
+FIXTURE_PROJECT = Path(__file__).parent / "static_fixtures" / "dto_project"
+
+ARTICLES = """
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr
+from pydantic import field_validator, model_validator
+
+from ferro import Field, Model, Write
+
+
+class Titled(BaseModel):
+    @field_validator("title", check_fields=False)
+    @classmethod
+    def title_is_not_shouted(cls, title: str) -> str:
+        if title.isupper():
+            raise ValueError("a title is not written in capitals")
+        return title
+
+
+class Article(Titled, Model):
+    __ferro_dtos__ = {
+        "ArticleWrite": Write(
+            lambda article: (article.title, article.token, article.tags, article.slug)
+        ),
+    }
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    id: int | None = Field(default=None, primary_key=True)
+    slug: Annotated[str, AfterValidator(lambda slug: slug.lower())] = "draft"
+    title: str = Field(unique=True, max_length=120)
+    tags: list[str] = Field(default_factory=list)
+    token: SecretStr
+    featured: bool = False
+
+    @field_validator("slug")
+    @classmethod
+    def slug_is_not_reserved(cls, slug: str) -> str:
+        if slug == "admin":
+            raise ValueError("the slug admin is reserved")
+        return slug
+
+    @model_validator(mode="after")
+    def slug_differs_from_title(self) -> "Article":
+        if self.slug == self.title:
+            raise ValueError("the slug repeats the title")
+        return self
+"""
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("FERRO_CONFIG", raising=False)
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    (root / "ferro.toml").write_text('models = ["articles"]\ndialects = ["sqlite"]\n')
+    return root
+
+
+def sync(capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
+    from ferro.cli import main
+
+    capsys.readouterr()
+    code = main(["dto", "sync"])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def write_articles(project: Path, body: str = ARTICLES) -> None:
+    (project / "articles.py").write_text(textwrap.dedent(body))
+
+
+def article_write(project: Path, capsys: pytest.CaptureFixture[str]) -> type:
+    write_articles(project)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return importlib.import_module("articles_dtos").ArticleWrite
+
+
+# -- happy paths -------------------------------------------------------------------
+
+
+def test_sync_writes_the_dtos_module_beside_the_models_module(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(project)
+
+    code, out, err = sync(capsys)
+
+    assert code == 0, err
+    assert (project / "articles_dtos.py").is_file()
+    assert "articles_dtos.py" in out
+
+
+def test_the_written_class_lists_the_lambdas_fields_with_the_models_defaults(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    write = ArticleWrite(title="On sorting", token=SecretStr("t"))
+
+    assert list(ArticleWrite.model_fields) == ["title", "token", "tags", "slug"]
+    assert ArticleWrite.model_fields["title"].is_required()
+    assert ArticleWrite.model_fields["token"].is_required()
+    assert write.tags == [] and write.slug == "draft"
+    assert ArticleWrite(title="b", token="t").tags is not write.tags
+
+
+def test_the_written_class_runs_the_models_field_rules(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+    body = {"title": "On sorting", "token": "t"}
+
+    assert ArticleWrite(**body, slug="On-Sorting").slug == "on-sorting"
+    for field, value, message in (
+        ("title", "x" * 121, "at most 120 characters"),
+        ("slug", "admin", "the slug admin is reserved"),
+        ("title", "SHOUTED", "a title is not written in capitals"),
+    ):
+        with pytest.raises(ValidationError) as refused:
+            ArticleWrite(**{**body, field: value})
+        assert refused.value.errors()[0]["loc"] == (field,)
+        assert message in str(refused.value)
+
+
+def test_the_written_class_runs_no_model_validator(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    write = ArticleWrite(title="same", token="t", slug="same")
+
+    assert write.slug == write.title == "same"
+
+
+def test_a_secret_column_is_a_secret_field(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    write = ArticleWrite(title="On sorting", token="sk_live")
+
+    assert isinstance(write.token, SecretStr)
+    assert write.token.get_secret_value() == "sk_live"
+
+
+# -- edge cases --------------------------------------------------------------------
+
+
+def test_a_second_sync_leaves_the_file_byte_for_byte_the_same(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(project)
+    assert sync(capsys)[0] == 0
+    first = (project / "articles_dtos.py").read_bytes()
+
+    assert sync(capsys)[0] == 0
+
+    assert (project / "articles_dtos.py").read_bytes() == first
+
+
+def test_the_file_is_marked_as_written_by_sync_and_left_alone_by_tools(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+    text = (project / "articles_dtos.py").read_text()
+
+    lines = text.splitlines()
+    assert lines[0].startswith("# Written by `ferro dto sync`")
+    assert "Do not edit" in text.split("# fmt: off")[0]
+    assert "\n# fmt: off\n# ruff: noqa\n" in text
+    assert "import articles" not in (project / "articles.py").read_text()
+    assert ArticleWrite.__ferro_dto__ == (
+        sys.modules["articles"].Article,
+        "ArticleWrite",
+    )
+
+
+def test_the_users_own_settings_are_copied_and_the_models_four_are_not(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    assert ArticleWrite(title="  x ", token="t").title == "x"
+    config = ArticleWrite.model_config
+    assert config["extra"] == "forbid"
+    assert config["str_strip_whitespace"] is True
+    for key in (
+        "from_attributes",
+        "use_attribute_docstrings",
+        "arbitrary_types_allowed",
+    ):
+        assert key not in config
+
+
+def test_the_json_schema_carries_the_constraint_and_no_ferro_option(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    title = ArticleWrite.model_json_schema()["properties"]["title"]
+
+    assert title == {"maxLength": 120, "title": "Title", "type": "string"}
+
+
+def test_a_models_package_gets_its_dtos_module_beside_the_package(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "ferro.toml").write_text('models = ["models"]\ndialects = ["sqlite"]\n')
+    (project / "models").mkdir()
+    (project / "models" / "__init__.py").write_text(textwrap.dedent(ARTICLES))
+
+    code, out, err = sync(capsys)
+
+    assert code == 0, err
+    assert (project / "models_dtos.py").is_file()
+    assert "models_dtos.py" in out
+    ArticleWrite = importlib.import_module("models_dtos").ArticleWrite
+    assert ArticleWrite(title="On sorting", token="t").slug == "draft"
+
+
+# -- error paths -------------------------------------------------------------------
+
+
+def test_a_field_the_class_does_not_list_is_refused_by_name(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleWrite = article_write(project, capsys)
+
+    with pytest.raises(ValidationError) as refused:
+        ArticleWrite(title="On sorting", token="t", featured=True)
+
+    assert refused.value.errors()[0]["loc"] == ("featured",)
+    assert refused.value.errors()[0]["type"] == "extra_forbidden"
+
+
+TWO_MODELS = """
+from ferro import Field, Model, Write
+
+
+class Article(Model):
+    __ferro_dtos__ = {{"{first}": Write(lambda article: (article.title,))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+
+
+class Draft(Model):
+    __ferro_dtos__ = {{"{second}": Write(lambda draft: (draft.title,))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        (
+            TWO_MODELS.format(first="TitleWrite", second="TitleWrite"),
+            ["'TitleWrite'", "Article", "Draft"],
+        ),
+        (
+            TWO_MODELS.format(first="ArticleWrite", second="Article"),
+            ["'Article'", "Article", "Draft", "rename"],
+        ),
+        (
+            TWO_MODELS.format(first="ArticleWrite", second="DraftWrite").replace(
+                "draft.title,", "draft.titel,"
+            ),
+            ["draft.titel", "Did you mean draft.title?"],
+        ),
+        (
+            TWO_MODELS.format(first="ArticleWrite", second="DraftWrite")
+            .replace("Write(lambda draft", "Read(lambda draft")
+            .replace("import Field, Model, Write", "import Field, Model, Read, Write"),
+            ["'DraftWrite'", "does not write read DTOs yet"],
+        ),
+    ],
+    ids=["name-used-twice", "name-of-a-model", "resolver-refusal", "read-dto"],
+)
+def test_sync_refuses_naming_the_fix_and_writes_nothing(
+    project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]
+):
+    write_articles(project, body)
+
+    code, out, err = sync(capsys)
+
+    assert code == 1
+    for words in said:
+        assert words in err
+    assert "Traceback" not in err + out
+    assert not (project / "articles_dtos.py").exists()
+
+
+TYPES = """
+import datetime
+import enum
+from typing import Annotated, Literal
+
+from annotated_types import Gt
+
+from pydantic import BaseModel
+
+from ferro import Field, Model, Write
+
+
+class Status(enum.StrEnum):
+    DRAFT = "draft"
+    LIVE = "live"
+
+
+class date(BaseModel):
+    day: int
+
+
+type Scores = list[Annotated[int, Gt(0)]]
+
+
+class Article(Model):
+    __ferro_dtos__ = {{"ArticleWrite": Write(lambda article: ({listed}))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    status: Status = Status.DRAFT
+    stage: Literal[Status.LIVE, "draft", 3, None] = None
+    published: datetime.date | None = None
+    alias: date | None = None
+    meta: dict[str, list[int | None]] = Field(default_factory=dict)
+    scores: Scores = Field(default_factory=list)
+    ranks: list[Annotated[int, Gt(0)]] = Field(default_factory=list)
+"""
+
+
+def test_each_kind_of_type_is_written_as_source_that_imports(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    columns = "status, stage, published, alias, meta, scores"
+    listed = ", ".join(f"article.{name}" for name in columns.split(", "))
+    write_articles(project, TYPES.format(listed=listed))
+
+    code, _, err = sync(capsys)
+
+    assert code == 0, err
+    text = (project / "articles_dtos.py").read_text()
+    assert '    status: Status = column(Article, "status")' in text
+    assert "    stage: Literal[Status.LIVE, 'draft', 3, None] = " in text
+    assert "    published: date | None = " in text
+    assert "    alias: articles.date | None = " in text
+    assert "\nimport articles\n" in text
+    assert "    meta: dict[str, list[int | None]] = " in text
+    assert "    scores: Scores = " in text
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
+    assert ArticleWrite(scores=[1], meta={"a": [None]}).scores == [1]
+    with pytest.raises(ValidationError):
+        ArticleWrite(scores=[0])
+
+
+def test_a_type_with_annotated_metadata_inside_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(project, TYPES.format(listed="article.ranks,"))
+
+    code, _, err = sync(capsys)
+
+    assert code == 1
+    assert "Article.ranks" in err and "`type PositiveInt = " in err
+    assert not (project / "articles_dtos.py").exists()
+
+
+# -- the checked-in fixture --------------------------------------------------------
+
+
+def test_the_checked_in_generated_fixture_is_what_sync_writes():
+    from ferro._dto_source import render_module
+    from ferro.dto import resolve
+
+    with imports_isolated_under(FIXTURE_PROJECT):
+        sys.path.insert(0, str(FIXTURE_PROJECT))
+        articles = importlib.import_module("articles")
+        dtos = [dto for dto in resolve(articles.Article).values()]
+        rendered = render_module("articles", dtos)
+
+    assert rendered == (FIXTURE_PROJECT / "articles_dtos.py").read_text()
