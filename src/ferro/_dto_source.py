@@ -25,13 +25,19 @@ bytes.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import enum
 import hashlib
+import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import re
 import sys
 import types
 import typing
 from pathlib import Path
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from .dto import (
@@ -160,11 +166,75 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
     if not settings.databases:
         settings.database()  # raises the refusal that says where it searched
     modules: dict[str, None] = {}
-    for database in settings.databases.values():
-        models = database.import_models()
-        modules.update(dict.fromkeys(database.models))
-        modules.update(dict.fromkeys(model.__module__ for model in models))
+    with _current_dtos():
+        for database in settings.databases.values():
+            models = database.import_models()
+            modules.update(dict.fromkeys(database.models))
+            modules.update(dict.fromkeys(model.__module__ for model in models))
     return {module: module_dtos(module) for module in modules}
+
+
+@contextlib.contextmanager
+def _current_dtos() -> Iterator[None]:
+    """While the models are imported, a generated module is what sync would write now.
+
+    The application the models live in may import its generated files on
+    the way to the models (a package `__init__` that imports its routes,
+    which import `app.models_dtos`). The file on disk may be stale, which
+    refuses its import, or not written yet, so sync and check could not
+    run. Within this block an import of a generated file, or of a missing
+    `<module>_dtos` beside a models module, runs the source sync would
+    write from the current declarations instead, so code that reads the
+    classes at import sees the classes sync is about to write. The modules
+    it ran are removed after the block, so a later import reads the disk.
+    """
+    finder = _CurrentDtosFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in finder.made:
+            sys.modules.pop(name, None)
+
+
+class _CurrentDtosFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Finds a generated module and runs the source sync would write for it."""
+
+    def __init__(self) -> None:
+        self.made: list[str] = []
+        """Each module this finder ran, to remove when the import is done."""
+
+    def find_spec(
+        self, fullname: str, path: Any, target: Any = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if not fullname.endswith(DTOS_SUFFIX):
+            return None
+        on_disk = importlib.machinery.PathFinder.find_spec(fullname, path)
+        origin = on_disk.origin if on_disk is not None else None
+        if origin is not None and not _is_generated(Path(origin)):
+            return None
+        models = fullname.removesuffix(DTOS_SUFFIX)
+        if origin is None and importlib.util.find_spec(models) is None:
+            return None
+        return importlib.util.spec_from_loader(fullname, self, origin=origin)
+
+    def create_module(self, spec: importlib.machinery.ModuleSpec) -> None:
+        return None
+
+    def exec_module(self, module: types.ModuleType) -> None:
+        name = module.__name__
+        models = name.removesuffix(DTOS_SUFFIX)
+        importlib.import_module(models)
+        dtos = module_dtos(models)
+        if not dtos:
+            raise ModuleNotFoundError(
+                f"No module named {name!r}: {models} declares no DTO", name=name
+            )
+        self.made.append(name)
+        source = render_module(models, dtos)
+        where = module.__spec__.origin if module.__spec__ else None
+        exec(compile(source, where or f"<{name}>", "exec"), module.__dict__)
 
 
 def _is_generated(path: Path) -> bool:

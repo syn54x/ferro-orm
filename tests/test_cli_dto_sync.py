@@ -313,6 +313,84 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
 # -- error paths -------------------------------------------------------------------
 
 
+APP_MODELS = """
+from ferro import Field, Model, Update
+
+
+class Article(Model):
+    __ferro_dtos__ = {{"ArticleUpdate": Update(lambda article: ({columns}))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = ""
+    views: int = 0
+"""
+
+APP_ROUTES = """
+from app.models_dtos import ArticleUpdate
+
+UPDATE_FIELDS = list(ArticleUpdate.model_fields)
+"""
+
+
+def _app_project(project: Path, columns: str) -> None:
+    """A package whose __init__ imports routes, which import the generated file."""
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    for module in [name for name in sys.modules if name.split(".")[0] == "app"]:
+        del sys.modules[module]
+    clear_registry()
+    REGISTRY.reset_for_test()
+    (project / "ferro.toml").write_text(
+        'models = ["app.models"]\ndialects = ["sqlite"]\n'
+    )
+    app = project / "app"
+    app.mkdir(exist_ok=True)
+    (app / "__init__.py").write_text("from app import routes\n")
+    (app / "routes.py").write_text(APP_ROUTES)
+    (app / "models.py").write_text(APP_MODELS.format(columns=columns))
+
+
+def test_sync_and_check_run_when_the_models_package_imports_the_generated_file(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    generated = project / "app" / "models_dtos.py"
+    _app_project(project, "article.title,")
+
+    first = sync(capsys)
+    _app_project(project, "article.title, article.views")
+    stale = check(capsys)
+    _app_project(project, "article.title, article.views")
+    again = sync(capsys)
+    _app_project(project, "article.title, article.views")
+    current = check(capsys)
+
+    assert first[0] == 0, first[2]
+    assert stale[0] == 3, stale[1]
+    assert "app/models_dtos.py is stale" in stale[1]
+    assert again[0] == 0, again[2]
+    assert "views: int | None" in generated.read_text()
+    assert current[0] == 0, current[1]
+    assert sys.modules["app.routes"].UPDATE_FIELDS == ["title", "views"]
+    for output in (first[1] + first[2], stale[1], again[1] + again[2]):
+        assert "Traceback" not in output
+
+
+def test_another_command_still_refuses_the_stale_generated_file(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from ferro.cli import main
+
+    _app_project(project, "article.title,")
+    assert sync(capsys)[0] == 0
+    _app_project(project, "article.title, article.views")
+
+    with pytest.raises(ImportError, match="run `ferro dto sync`"):
+        main(["migrate", "check"])
+
+
 def test_sync_and_check_refuse_a_hand_written_file_where_sync_would_write(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
