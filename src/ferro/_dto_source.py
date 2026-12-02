@@ -38,7 +38,7 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -151,7 +151,7 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
         written = path.read_text(encoding="utf-8", errors="replace")
         if written == text:
             continue
-        if _FINGERPRINT.findall(written) != _FINGERPRINT.findall(text):
+        if read_check_call(written) != read_check_call(text):
             pending[path] = "is stale: its models' DTOs changed since it was written"
         else:
             pending[path] = "was edited by hand"
@@ -160,8 +160,32 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
     return dict(sorted(pending.items()))
 
 
-_FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
-"""The call after a generated file's header, holding the fingerprint it was written from."""
+def write_check_call(module_name: str, fingerprint: str, targets: Sequence[str]) -> str:
+    """The `require_current(...)` line that refuses a stale generated file.
+
+    `read_check_call` reads it back; the two are the only code that knows
+    the line's text.
+    """
+    arguments = ", ".join(f'"{name}"' for name in (module_name, fingerprint, *targets))
+    return f"require_current({arguments})"
+
+
+_CHECK_CALL = re.compile(
+    r'^require_current\(("[^"\n]*"(?:, "[^"\n]*")*)\)$', re.MULTILINE
+)
+"""The line `write_check_call` writes, its quoted arguments captured."""
+
+
+def read_check_call(text: str) -> tuple[str, str, tuple[str, ...]] | None:
+    """Return the models module, fingerprint and target modules a generated file's check line holds.
+
+    Returns `None` when `text` holds no line `write_check_call` writes.
+    """
+    match = _CHECK_CALL.search(text)
+    if match is None:
+        return None
+    module_name, fingerprint, *targets = re.findall(r'"([^"]*)"', match.group(1))
+    return module_name, fingerprint, tuple(targets)
 
 
 def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
@@ -290,8 +314,7 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
             if nested.model.__module__ != module_name
         }
     )
-    arguments = ", ".join(f'"{name}"' for name in (module_name, digest, *targets))
-    check = f"{_CURRENT_NOTE}require_current({arguments})"
+    check = _CURRENT_NOTE + write_check_call(module_name, digest, targets)
     return f"{header}\n{_CHECK_IMPORT}\n{check}\n\n{imports}\n\n{rest}"
 
 

@@ -371,3 +371,19 @@ def test_check_reports_a_refused_declaration_as_sync_does(
     assert code == 1
     assert "article.slugg" in out
     assert "Traceback" not in out
+
+
+@pytest.mark.parametrize(
+    "targets", [(), ("authors",), ("app.authors", "app.tags", "app.users")]
+)
+def test_the_staleness_check_line_reads_back_what_it_writes(targets):
+    from ferro._dto_source import read_check_call, write_check_call
+
+    line = write_check_call("app.articles", "0123456789abcdef", targets)
+
+    assert read_check_call(f"# header\n\n{line}\n\nclass A: ...\n") == (
+        "app.articles",
+        "0123456789abcdef",
+        targets,
+    )
+    assert read_check_call("class A: ...\n") is None

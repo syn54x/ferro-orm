@@ -992,7 +992,9 @@ def require_current(module_name: str, fingerprint: str, *targets: str) -> None:
         try:
             importlib.import_module(name)
         except ModuleNotFoundError as missing:
-            if missing.name is None or not name.startswith(missing.name):
+            if missing.name is None or not (
+                name == missing.name or name.startswith(missing.name + ".")
+            ):
                 raise
             raise ImportError(
                 f"{module_name}{DTOS_SUFFIX} is stale: it was written from models "

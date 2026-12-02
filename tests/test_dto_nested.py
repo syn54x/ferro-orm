@@ -317,6 +317,77 @@ def test_a_file_whose_nested_targets_module_is_gone_is_refused_as_stale(
     assert "ferro dto sync" in imported.stderr
 
 
+def _next_process(project: Path, **modules: str) -> None:
+    """Rewrite models modules after a sync, as the next process would read them."""
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    for name in ("authors", "articles", "authors_dtos", "articles_dtos"):
+        sys.modules.pop(name, None)
+    clear_registry()
+    REGISTRY.reset_for_test()
+    for name, body in modules.items():
+        (project / f"{name}.py").write_text(textwrap.dedent(body))
+
+
+def test_check_calls_a_file_that_nests_another_module_stale_after_its_model_changed(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    _next_process(
+        project,
+        authors=AUTHORS.replace("(author.id, author.name)", "(author.name, author.id)"),
+    )
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "authors_dtos.py is stale" in out
+    assert "edited by hand" not in out
+
+
+def test_check_calls_a_hand_edit_of_a_file_that_nests_another_module_an_edit(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    path = project / "authors_dtos.py"
+    path.write_text(path.read_text().replace("class AuthorRead", "class AuthorReed"))
+    _next_process(project)
+
+    code, out = check(capsys)
+
+    assert code == 3, out
+    assert "authors_dtos.py was edited by hand" in out
+
+
+def test_a_missing_module_a_models_module_imports_is_its_own_error(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    import subprocess
+
+    write_project(project, authors=AUTHORS, articles=ARTICLES)
+    synced(capsys)
+    (project / "articles.py").write_text("import art\n" + textwrap.dedent(ARTICLES))
+
+    imported = subprocess.run(
+        [sys.executable, "-c", "import authors_dtos"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert imported.returncode == 1
+    assert "ModuleNotFoundError: No module named 'art'" in imported.stderr
+    assert "is stale" not in imported.stderr
+
+
 # -- error paths -------------------------------------------------------------------
 
 
