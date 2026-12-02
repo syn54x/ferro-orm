@@ -621,12 +621,37 @@ class Article(Model):
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
         (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint it holds"]),
         (DEFAULTED_KEY, ["Article.id", "Maybe", "spell", "take None out of"]),
+        (
+            RECURSIVE.replace(
+                "StringConstraints(max_length=8)", "AfterValidator(str.strip)"
+            )
+            .replace("import StringConstraints", "import AfterValidator")
+            .replace("Read(", "Write(")
+            .replace("import Field, Model, Read", "import Field, Model, Write"),
+            [
+                "Article.outline",
+                "Tree",
+                "a write or update DTO",
+                "validator or serializer",
+            ],
+        ),
+        (
+            DEFAULTED.replace(
+                "StringConstraints(max_length=120)", "AfterValidator(str.strip)"
+            )
+            .replace("import StringConstraints", "import AfterValidator")
+            .replace("Read(", "Write(")
+            .replace("import Field, Model, Read", "import Field, Model, Write"),
+            ["Article.labels", "Labels", "a write or update DTO", "spell"],
+        ),
     ],
     ids=[
         "two-different-serializers",
         "recursive-alias-with-a-constraint",
         "defaulted-parameter-with-a-constraint",
         "defaulted-parameter-on-the-key",
+        "write-recursive-alias-with-a-validator",
+        "write-defaulted-parameter-with-a-validator",
     ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
@@ -641,5 +666,7 @@ def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(
         assert words in err
     if "take None out of" in said:
         assert "constraint" not in err
+    if "a write or update DTO" in said:
+        assert "a read DTO" not in err
     assert "Traceback" not in err + out
     assert not (project / "articles_dtos.py").exists()

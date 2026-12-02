@@ -1298,31 +1298,31 @@ _VALIDATORS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
 
 
 @dataclass(frozen=True)
-class _Kind:
-    """What a DTO kind keeps of a column's `Annotated` items, and how its refusals say so."""
+class _ItemRule:
+    """Which of a column's `Annotated` items a field keeps, and how its refusals say so."""
 
     keeps: Callable[[Any], bool]
-    """Whether a field of this kind keeps an `Annotated` item."""
+    """Whether the field keeps an `Annotated` item."""
     left: str
     """What the kind leaves behind, as a refusal names it."""
-    dto: str
-    """The kind, as a refusal names it."""
+    named: str
+    """The DTOs the rule is for, as a refusal names them."""
     fix: str
     """Where the left-behind item goes instead, as a refusal says it."""
 
 
-_READ = _Kind(
+_READ = _ItemRule(
     keeps=lambda item: isinstance(item, _SERIALIZERS),
     left="a constraint",
-    dto="a read DTO",
+    named="a read DTO",
     fix="check the rule in a field validator on the model",
 )
 """A read field checks types only and keeps the serializers, which say how a value is sent."""
 
-_WRITE = _Kind(
+_WRITE = _ItemRule(
     keeps=lambda item: not isinstance(item, (*_VALIDATORS, *_SERIALIZERS)),
     left="a validator or serializer",
-    dto="a write or update DTO",
+    named="a write or update DTO",
     fix="put the function on the model's field, as `Annotated[<alias>, "
     "AfterValidator(<function>)]`",
 )
@@ -1345,7 +1345,7 @@ def _write_type(model: type[Model], name: str) -> Any:
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
     written = _type_only(declared.annotation, where, frozenset(), set(), _WRITE)
-    if written != declared.annotation and _serializer_sets(written):
+    if written != declared.annotation and _annotated_items(written):
         raise DtoRefusal(
             f"{where}: the field's type {declared.annotation!r} holds a validator "
             "or serializer beside a constraint, and a write or update DTO keeps "
@@ -1380,7 +1380,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
         read = Annotated[read, *on_field]
     if _column_facts(model, name).primary_key:
         read = _without_none(read, where)
-    found = _serializer_sets(read)
+    found = _annotated_items(read)
     if any(serializers != found[0] for serializers in found):
         raise DtoRefusal(
             f"{where}: the field's type {declared.annotation!r} holds two "
@@ -1393,9 +1393,13 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
 
 
 def _type_only(
-    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any], kind: _Kind
+    annotation: Any,
+    where: str,
+    seen: frozenset[Any],
+    recursed: set[Any],
+    rule: _ItemRule,
 ) -> Any:
-    """`annotation` with every `Annotated` item `kind` does not keep left behind, at any depth.
+    """`annotation` with every `Annotated` item `rule` does not keep left behind, at any depth.
 
     A `type` alias, generic or not, is expanded with its arguments; it is
     returned by name only when nothing in the expansion was left behind.
@@ -1412,28 +1416,30 @@ def _type_only(
             if param.has_default()
         ]
         if all(
-            _type_only(part, where, inside, recursed, kind) == part
+            _type_only(part, where, inside, recursed, rule) == part
             for part in (alias.__value__, *args, *defaults)
         ):
             return annotation
         if alias in recursed:
             raise DtoRefusal(
                 f"{where}: the type alias {alias.__name__} refers to itself and "
-                f"holds {kind.left}, so {kind.dto} cannot write it without "
+                f"holds {rule.left}, so {rule.named} cannot write it without "
                 f"that; declare `type {alias.__name__}` without it, and "
-                f"{kind.fix}"
+                f"{rule.fix}"
             )
-        expanded = _expand(alias, args, where, f"to leave behind {kind.left} it holds")
-        return _type_only(expanded, where, inside, recursed, kind)
+        expanded = _expand(
+            alias, args, where, rule.named, f"to leave behind {rule.left} it holds"
+        )
+        return _type_only(expanded, where, inside, recursed, rule)
     origin = typing.get_origin(annotation)
     if origin is Annotated:
-        inner = _type_only(annotation.__origin__, where, seen, recursed, kind)
-        kept = [item for item in annotation.__metadata__ if kind.keeps(item)]
+        inner = _type_only(annotation.__origin__, where, seen, recursed, rule)
+        kept = [item for item in annotation.__metadata__ if rule.keeps(item)]
         return Annotated[inner, *kept] if kept else inner
     args = typing.get_args(annotation)
     if origin is None or origin is Literal or not args:
         return annotation
-    rebuilt = tuple(_type_only(arg, where, seen, recursed, kind) for arg in args)
+    rebuilt = tuple(_type_only(arg, where, seen, recursed, rule) for arg in args)
     if rebuilt == args:
         return annotation
     if origin in (typing.Union, types.UnionType):
@@ -1452,11 +1458,12 @@ def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...
 
 
 def _expand(
-    alias: typing.TypeAliasType, args: tuple[Any, ...], where: str, why: str
+    alias: typing.TypeAliasType, args: tuple[Any, ...], where: str, named: str, why: str
 ) -> Any:
     """The alias's value, each of its type parameters replaced by its own argument.
 
-    `why` says what the read DTO spells the value out for, in the refusal.
+    `named` is the DTO the refusal names, such as "a read DTO", and `why`
+    says what it spells the value out for.
 
     Raises:
         DtoRefusal: The alias's parameters are not plain type variables
@@ -1473,7 +1480,7 @@ def _expand(
         names = ", ".join(param.__name__ for param in params)
         raise DtoRefusal(
             f"{where}: the type alias {alias.__name__}[{names}] is given "
-            f"{len(args)} argument(s), and a read DTO spells its value out only "
+            f"{len(args)} argument(s), and {named} spells its value out only "
             "when each parameter is a plain type variable given its own "
             f"argument, {why}; spell the type "
             f"out on the field, as {alias.__name__}'s value with each argument "
@@ -1492,7 +1499,9 @@ def _without_none(annotation: Any, where: str) -> Any:
     """`annotation` without `None` among its union's members, looking through aliases."""
     alias, args = _alias(annotation)
     if alias is not None:
-        expanded = _expand(alias, args, where, "to take None out of the key's type")
+        expanded = _expand(
+            alias, args, where, _READ.named, "to take None out of the key's type"
+        )
         kept = _without_none(expanded, where)
         return annotation if kept == expanded else kept
     origin = typing.get_origin(annotation)
@@ -1510,8 +1519,8 @@ def _without_none(annotation: Any, where: str) -> Any:
     return members[0] if len(members) == 1 else typing.Union[members]
 
 
-def _serializer_sets(annotation: Any) -> list[tuple[Any, ...]]:
-    """The serializers of each `Annotated` form in a read type, outside any alias it names."""
+def _annotated_items(annotation: Any) -> list[tuple[Any, ...]]:
+    """The items of each `Annotated` form in a type, outside any alias it names."""
     if _alias(annotation)[0] is not None:
         return []
     found = []
@@ -1519,7 +1528,7 @@ def _serializer_sets(annotation: Any) -> list[tuple[Any, ...]]:
         found.append(tuple(annotation.__metadata__))
         annotation = annotation.__origin__
     for arg in typing.get_args(annotation):
-        found += _serializer_sets(arg)
+        found += _annotated_items(arg)
     return found
 
 

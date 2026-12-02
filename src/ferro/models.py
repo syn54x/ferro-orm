@@ -861,8 +861,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a frozen field, a column of a frozen model
                 or no column of the model; the message names the field and
                 the fix.
-            ValidationError: A sent field breaks its field's rules, or the
-                row with the sent fields merged in breaks a model validator.
+            ValidationError: The row with the sent fields merged in does not
+                validate, whichever column breaks.
 
         Examples:
             ```python {test=run prelude=reference}
