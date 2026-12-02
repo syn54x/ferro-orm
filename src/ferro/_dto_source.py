@@ -151,9 +151,11 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
         written = path.read_text(encoding="utf-8", errors="replace")
         if written == text:
             continue
-        if read_check_call(written) != read_check_call(text):
+        found = read_check_call(written)
+        if found is not None and found != read_check_call(text):
             pending[path] = "is stale: its models' DTOs changed since it was written"
         else:
+            # The same check line, or one sync never writes: a person edited it.
             pending[path] = "was edited by hand"
     for path in leftover_files(settings):
         pending[path] = "is left over: its models module declares no DTO any more"
@@ -179,12 +181,16 @@ _CHECK_CALL = re.compile(
 def read_check_call(text: str) -> tuple[str, str, tuple[str, ...]] | None:
     """Return the models module, fingerprint and target modules a generated file's check line holds.
 
-    Returns `None` when `text` holds no line `write_check_call` writes.
+    Returns `None` when `text` holds no line `write_check_call` writes, such
+    as one a hand edit left with fewer than its two arguments.
     """
     match = _CHECK_CALL.search(text)
     if match is None:
         return None
-    module_name, fingerprint, *targets = re.findall(r'"([^"]*)"', match.group(1))
+    arguments = re.findall(r'"([^"]*)"', match.group(1))
+    if len(arguments) < 2:
+        return None
+    module_name, fingerprint, *targets = arguments
     return module_name, fingerprint, tuple(targets)
 
 
