@@ -1,0 +1,275 @@
+# ruff: noqa: E402 - the models come first, as the docs page shows them
+"""Runnable companion to the DTOs guide (docs/pages/guide/dtos.md).
+
+The models below are ``blog/models.py`` of a throwaway project. ``main()``
+writes them there, runs ``ferro dto sync`` and ``ferro dto check``, and holds
+the file sync wrote to ``GENERATED``, byte for byte, so the page shows the
+file as sync writes it. It then imports the models and the generated classes
+from that project and builds a write, a read and an update DTO, patches a row
+and saves it, on SQLite in memory.
+"""
+
+# --8<-- [start:models]
+from ferro import Field, Forward, Model, Read, Relation, Update, Write
+
+
+class Author(Model):
+    __ferro_dtos__ = {
+        "AuthorRead": Read(lambda author: (author.id, author.name)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    email: str = Field(unique=True)
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleRead": Read(
+            lambda article: (article.id, article.title, article.summary),
+            nested={"author": "AuthorRead"},
+        ),
+        "ArticleWrite": Write(
+            lambda article: (article.author_id, article.title, article.summary)
+        ),
+        "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(max_length=120)
+    summary: str | None = None
+    author_id: int = Field(foreign_key=Author)
+
+    author: Relation[Author] = Forward("author_id")
+
+
+# --8<-- [end:models]
+
+import asyncio
+import inspect
+import subprocess
+import sys
+from typing import Annotated
+
+from pydantic import BaseModel, ValidationError
+
+from _migrations_project import project
+from ferro import connect, engines
+from ferro.dto import column, config, nested, update_column
+
+
+# The classes `ferro dto sync` writes into blog/models_dtos.py, as it writes
+# them; main() holds them to the file it wrote.
+class AuthorRead(BaseModel):
+    model_config = config(Author, kind="read")
+    __ferro_dto__ = (Author, "AuthorRead")
+
+    id: int
+    name: str
+
+
+class ArticleRead(BaseModel):
+    model_config = config(Article, kind="read")
+    __ferro_dto__ = (Article, "ArticleRead")
+
+    id: int
+    title: str
+    summary: str | None
+    author: Annotated["AuthorRead", nested(Article, "author")]
+
+
+class ArticleWrite(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleWrite")
+
+    author_id: Annotated[int, column(Article, "author_id")]
+    title: Annotated[str, column(Article, "title")]
+    summary: str | None = column(Article, "summary")
+
+
+class ArticleUpdate(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleUpdate")
+
+    title: str | None = update_column(Article, "title")
+    summary: str | None = update_column(Article, "summary")
+
+
+GENERATED = """\
+# --8<-- [start:generated]
+# Written by `ferro dto sync` from the DTOs declared in blog.models. Do not edit
+# this file: change __ferro_dtos__ there and run `ferro dto sync` again.
+# fmt: off
+# ruff: noqa
+
+from blog.models import Article, Author
+from ferro.dto import column, config, nested, require_current, update_column
+from pydantic import BaseModel
+from typing import Annotated
+
+
+class AuthorRead(BaseModel):
+    model_config = config(Author, kind="read")
+    __ferro_dto__ = (Author, "AuthorRead")
+
+    id: int
+    name: str
+
+
+class ArticleRead(BaseModel):
+    model_config = config(Article, kind="read")
+    __ferro_dto__ = (Article, "ArticleRead")
+
+    id: int
+    title: str
+    summary: str | None
+    author: Annotated["AuthorRead", nested(Article, "author")]
+
+
+class ArticleWrite(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleWrite")
+
+    author_id: Annotated[int, column(Article, "author_id")]
+    title: Annotated[str, column(Article, "title")]
+    summary: str | None = column(Article, "summary")
+
+
+class ArticleUpdate(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleUpdate")
+
+    title: str | None = update_column(Article, "title")
+    summary: str | None = update_column(Article, "summary")
+
+
+# Refuses this file once sync would write any line above differently.
+require_current("blog.models", "6369d88c83d931dd")
+# --8<-- [end:generated]
+"""
+GENERATED = "".join(GENERATED.splitlines(keepends=True)[1:-1])
+
+
+async def demo() -> None:
+    await connect("sqlite::memory:", auto_migrate=True)
+
+    async with engines.session():
+        ada = await Author.create(name="Ada Lovelace", email="ada@example.com")
+
+        # --8<-- [start:write]
+        body = ArticleWrite.model_validate_json(
+            '{"author_id": 1, "title": "Notes on the Engine"}'
+        )
+        article = await Article.create(**body.model_dump())
+        assert (article.id, article.summary) == (1, None)
+        # --8<-- [end:write]
+
+        # --8<-- [start:write-refused]
+        try:
+            ArticleWrite.model_validate({"author_id": 1, "title": "Draft", "id": 7})
+        except ValidationError as error:
+            print(error)
+        # --8<-- [end:write-refused]
+
+        # --8<-- [start:read]
+        article = await (
+            Article.where(lambda article: article.id == 1)
+            .include(lambda article: article.author)
+            .first()
+        )
+        print(ArticleRead.model_validate(article).model_dump_json())
+        # --8<-- [end:read]
+        assert article is not None and article.author is ada
+
+        # --8<-- [start:update]
+        body = ArticleUpdate.model_validate({"summary": "A first look."})
+        assert body.model_fields_set == {"summary"}
+        assert body.title is None  # left out: unchanged, not cleared
+
+        try:
+            ArticleUpdate.model_validate({"title": None})
+        except ValidationError as error:
+            print(error)
+        # --8<-- [end:update]
+
+        # --8<-- [start:patch]
+        sent = article.patch(body)
+        assert sent == {"summary"}
+        await article.save(only=sent)
+
+        stored = await Article.get(1)
+        assert (stored.title, stored.summary) == (
+            "Notes on the Engine",
+            "A first look.",
+        )
+        assert article.patch({}) == frozenset()  # nothing sent, nothing to save
+        # --8<-- [end:patch]
+
+        # --8<-- [start:patch-refused]
+        try:
+            article.patch({"id": 9})
+        except TypeError as error:
+            print(f"{type(error).__name__}: {error}")
+        assert article.id == 1
+        # --8<-- [end:patch-refused]
+
+        # --8<-- [start:route]
+        async def update_article(article_id: int, body: ArticleUpdate) -> ArticleRead:
+            article = await (
+                Article.where(lambda article: article.id == article_id)
+                .include(lambda article: article.author)
+                .first()
+            )
+            if article is None:
+                raise LookupError(f"no article {article_id}")
+            sent = article.patch(body)
+            if sent:
+                await article.save(only=sent)
+            return ArticleRead.model_validate(article)
+
+        body = ArticleUpdate.model_validate_json(
+            '{"title": "Notes on the Analytical Engine"}'
+        )
+        updated = await update_article(1, body)
+        print(updated.model_dump_json())
+        # --8<-- [end:route]
+
+
+def main() -> None:
+    with project(__file__) as app:
+        app.models_after()
+        # --8<-- [start:sync]
+        print(app.ferro("dto", "sync"), end="")
+        # --8<-- [end:sync]
+        written = (app.root / "blog" / "models_dtos.py").read_text(encoding="utf-8")
+        assert written == GENERATED, written
+        classes = (AuthorRead, ArticleRead, ArticleWrite, ArticleUpdate)
+        assert "\n\n".join(inspect.getsource(dto) for dto in classes) in GENERATED
+        # --8<-- [start:check]
+        print(app.ferro("dto", "check"), end="")
+        # --8<-- [end:check]
+
+        # summary leaves ArticleUpdate, and nobody runs sync
+        models = app.root / "blog" / "models.py"
+        listed = "(article.title, article.summary))"
+        assert listed in app.region
+        models.write_text(app.region.replace(listed, "(article.title,))"))
+        # --8<-- [start:stale]
+        print(app.ferro("dto", "check", exit_code=3), end="")
+        # --8<-- [end:stale]
+        # --8<-- [start:stale-import]
+        imported = subprocess.run(
+            [sys.executable, "-c", "import blog.models_dtos"],
+            cwd=app.root,
+            capture_output=True,
+            text=True,
+        )
+        refusal = imported.stderr.splitlines()[-1]
+        print(refusal.replace(f"{app.root.resolve()}/", ""))  # the project's path
+        # --8<-- [end:stale-import]
+
+    asyncio.run(demo())
+
+
+if __name__ == "__main__":
+    main()
