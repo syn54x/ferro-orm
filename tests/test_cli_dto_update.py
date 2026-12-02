@@ -1,0 +1,154 @@
+"""`ferro dto sync` writes update DTOs: every field optional, a null refused where the column is not nullable.
+
+```python
+class ArticleUpdate(BaseModel):
+    model_config = config(Article, extra="forbid")
+    __ferro_dto__ = (Article, "ArticleUpdate")
+
+    title: str | None = update_column(Article, "title")
+    summary: str | None = update_column(Article, "summary")
+```
+
+Every test runs the command in-process inside a throwaway project under
+`tmp_path` whose `ferro.toml` names `articles`, then imports the file it
+wrote, as a developer's application would.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from tests.test_cli_dto_sync import sync
+
+pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
+
+ARTICLES = """
+from pydantic import ConfigDict, field_validator
+
+from ferro import Field, Model, Update
+
+CHECKED: list[object] = []
+
+
+class Article(Model):
+    __ferro_dtos__ = {
+        "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
+    }
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(max_length=120)
+    summary: str | None = None
+    featured: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def title_is_not_blank(cls, title: str) -> str:
+        CHECKED.append(title)
+        if not title.strip():
+            raise ValueError("a title is not blank")
+        return title
+"""
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.delenv("FERRO_CONFIG", raising=False)
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    (root / "ferro.toml").write_text('models = ["articles"]\ndialects = ["sqlite"]\n')
+    return root
+
+
+@pytest.fixture
+def ArticleUpdate(project: Path, capsys: pytest.CaptureFixture[str]) -> type:
+    (project / "articles.py").write_text(textwrap.dedent(ARTICLES))
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    return importlib.import_module("articles_dtos").ArticleUpdate
+
+
+# -- happy paths -------------------------------------------------------------------
+
+
+def test_every_field_is_written_nullable_and_none_is_required(
+    project: Path, ArticleUpdate: type
+):
+    text = (project / "articles_dtos.py").read_text()
+
+    assert '    title: str | None = update_column(Article, "title")\n' in text
+    assert '    summary: str | None = update_column(Article, "summary")\n' in text
+    assert list(ArticleUpdate.model_fields) == ["title", "summary"]
+    assert not any(field.is_required() for field in ArticleUpdate.model_fields.values())
+
+
+def test_an_omitted_field_is_unset(ArticleUpdate: type):
+    assert ArticleUpdate().model_dump(exclude_unset=True) == {}
+    assert ArticleUpdate(title="x").model_fields_set == {"title"}
+
+
+def test_a_null_for_a_nullable_column_is_sent(ArticleUpdate: type):
+    update = ArticleUpdate(summary=None)
+
+    assert update.model_fields_set == {"summary"}
+    assert update.model_dump(exclude_unset=True) == {"summary": None}
+
+
+def test_the_models_settings_and_rules_hold_on_a_sent_field(ArticleUpdate: type):
+    assert ArticleUpdate(title="  x ").title == "x"
+    for value, message in (
+        ("x" * 130, "at most 120 characters"),
+        ("   ", "a title is not blank"),
+    ):
+        with pytest.raises(ValidationError) as refused:
+            ArticleUpdate(title=value)
+        assert refused.value.errors()[0]["loc"] == ("title",)
+        assert message in str(refused.value)
+    assert ArticleUpdate.model_config["extra"] == "forbid"
+    assert ArticleUpdate.model_config["str_strip_whitespace"] is True
+
+
+# -- error paths -------------------------------------------------------------------
+
+
+def test_a_null_for_a_non_nullable_column_is_refused_before_any_validator(
+    ArticleUpdate: type,
+):
+    checked = sys.modules["articles"].CHECKED
+
+    with pytest.raises(ValidationError) as refused:
+        ArticleUpdate(title=None)
+
+    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
+    assert "title" in str(refused.value)
+    assert checked == []
+
+
+def test_a_field_the_class_does_not_list_is_refused_by_name(ArticleUpdate: type):
+    with pytest.raises(ValidationError) as refused:
+        ArticleUpdate(featured=True)
+
+    assert refused.value.errors()[0]["loc"] == ("featured",)
+    assert refused.value.errors()[0]["type"] == "extra_forbidden"
+
+
+# -- edge cases --------------------------------------------------------------------
+
+
+def test_the_json_schema_types_a_non_nullable_field_without_null(ArticleUpdate: type):
+    schema = ArticleUpdate.model_json_schema()
+
+    assert schema["properties"]["title"] == {
+        "maxLength": 120,
+        "title": "Title",
+        "type": "string",
+    }
+    assert {"type": "null"} in schema["properties"]["summary"]["anyOf"]
+    assert "required" not in schema

@@ -42,7 +42,7 @@ _HEADER = """\
 # ruff: noqa
 """
 
-_KINDS_WRITTEN = ("write",)
+_KINDS_WRITTEN = ("write", "update")
 """The DTO kinds this generator writes a class for."""
 
 _LITERALS = (str, int, bool, bytes, type(None))
@@ -105,7 +105,7 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
             column.name
             for dto in dtos
             for column in dto.columns
-            if not column.field.is_required()
+            if dto.kind == "update" or not column.field.is_required()
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
@@ -119,12 +119,14 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         raise DtoRefusal(
             f"{dto.model.__name__}.__ferro_dtos__[{dto.name!r}] is a {dto.kind} "
             f"DTO, and ferro dto sync does not write {dto.kind} DTOs yet; remove "
-            f"it from __ferro_dtos__ to write the module's write DTOs"
+            f"it from __ferro_dtos__ to write the module's write and update DTOs"
         )
     model = imports.name(dto.model)
     base = imports.need("pydantic", "BaseModel")
     config = imports.need("ferro.dto", "config")
-    column_ = imports.need("ferro.dto", "column")
+    column_ = imports.need(
+        "ferro.dto", "update_column" if dto.kind == "update" else "column"
+    )
     lines = [
         f"class {dto.name}({base}):",
         f'    model_config = {config}({model}, extra="forbid")',
@@ -135,12 +137,24 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         where = f"{dto.model.__name__}.{column.name}"
         annotation = imports.type(column.annotation, where)
         reference = f'{column_}({model}, "{column.name}")'
-        if column.field.is_required():
+        if dto.kind == "update":
+            if not _admits_none(column.annotation):
+                annotation += " | None"
+            lines.append(f"    {column.name}: {annotation} = {reference}")
+        elif column.field.is_required():
             annotated = imports.need("typing", "Annotated")
             lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
     return "\n".join(lines) + "\n"
+
+
+def _admits_none(annotation: Any) -> bool:
+    """Whether a field's type already lists `None`, so an update field adds no second one."""
+    return annotation is None or (
+        typing.get_origin(annotation) in (typing.Union, types.UnionType)
+        and type(None) in typing.get_args(annotation)
+    )
 
 
 def _refuse_clashing_names(module_name: str, dtos: list[Dto]) -> None:
