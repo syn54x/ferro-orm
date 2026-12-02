@@ -4,9 +4,12 @@
 The models below are ``blog/models.py`` of a throwaway project. ``main()``
 writes them there, runs ``ferro dto sync`` and ``ferro dto check``, and holds
 the file sync wrote to ``GENERATED``, byte for byte, so the page shows the
-file as sync writes it. It then imports the models and the generated classes
-from that project and builds a write, a read and an update DTO, patches a row
-and saves it, on SQLite in memory.
+file as sync writes it. The DTO classes are also written out in this script,
+as sync writes them, and ``main()`` checks that their source is in that file.
+``demo()`` then builds a write, a read and an update DTO from those classes,
+patches a row and saves it, on SQLite in memory. It cannot import the
+generated module instead: that module imports the models again as
+``blog.models``, and Ferro refuses two models over one table.
 """
 
 # --8<-- [start:models]
@@ -236,6 +239,22 @@ async def demo() -> None:
         updated = await update_article(1, body)
         print(updated.model_dump_json())
         # --8<-- [end:route]
+
+        # --8<-- [start:frozen-refused]
+        class Invoice(Model):
+            __ferro_dtos__ = {
+                "InvoiceUpdate": Update(lambda invoice: (invoice.number, invoice.memo)),
+            }
+
+            id: int | None = Field(default=None, primary_key=True)
+            number: str = Field(frozen=True)
+            memo: str | None = None
+
+        try:
+            Invoice.dtos()
+        except TypeError as error:
+            print(f"TypeError: {error}")
+        # --8<-- [end:frozen-refused]
 
 
 def main() -> None:

@@ -45,6 +45,16 @@ What a lambda may list depends on the kind:
 | the primary key | listed | listed, for an upsert | refused: an update never changes a row's key |
 | a `SecretStr` or `SecretBytes` column | refused: it would read as stars | listed | listed |
 | a relation | refused: nest it with `nested=` | refused | refused |
+| a frozen field (`Field(frozen=True)`), or a column of a model whose `model_config` sets `frozen=True` | listed | listed | refused: an update never changes it |
+
+A model `Invoice` whose `number` is declared `Field(frozen=True)`, and whose `InvoiceUpdate` lists `invoice.number`, is refused when its DTOs are read:
+
+<!-- prints: dtos.py:frozen-refused -->
+```text
+TypeError: Invoice.__ferro_dtos__['InvoiceUpdate'] lists invoice.number, a frozen field, which an update never changes: remove invoice.number from the Update lambda, and list it in a Write DTO to set it on a new row
+```
+
+A column of a frozen model is refused the same way, and the fix it names is to remove the column from the lambda or drop `frozen=True` from the model's `model_config`.
 
 A refused declaration raises `TypeError` naming the DTO, the column and the fix, when [`Model.dtos`][ferro.Model.dtos] reads it and when `ferro dto sync` does. Both read the declaration through the same function, so they cannot disagree. `Model.dtos()` returns every DTO with its kind and columns as data, for a library that renders them for a framework Ferro has no generator for.
 
