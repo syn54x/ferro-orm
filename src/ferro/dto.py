@@ -267,6 +267,43 @@ class _Listed:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise _Misuse(f"calls the column {self._column!r}")
 
+    def __getitem__(self, key: Any) -> Any:
+        raise _Misuse(f"indexes the column {self._column!r}")
+
+    def __bool__(self) -> bool:
+        raise _Misuse(f"tests the column {self._column!r} as a condition")
+
+    def __iter__(self) -> Any:
+        raise _Misuse(f"iterates over the column {self._column!r}")
+
+    def __contains__(self, item: Any) -> bool:
+        raise _Misuse(f"iterates over the column {self._column!r}")
+
+
+def _refuse_operator(symbol: str) -> Callable[..., Any]:
+    def refuse(self: _Listed, *_: Any) -> Any:
+        raise _Misuse(f"applies {symbol} to the column {self._column!r}")
+
+    return refuse
+
+
+# Each binary operator from either side; a reflected comparison is named as
+# Python swaps it (`1 < article.title` calls `__gt__`).
+_BINARY = {
+    "add": "+", "sub": "-", "mul": "*", "matmul": "@", "truediv": "/",
+    "floordiv": "//", "mod": "%", "pow": "**", "lshift": "<<", "rshift": ">>",
+    "and": "&", "xor": "^", "or": "|",
+}  # fmt: skip
+for _name, _symbol in _BINARY.items():
+    setattr(_Listed, f"__{_name}__", _refuse_operator(_symbol))
+    setattr(_Listed, f"__r{_name}__", _refuse_operator(_symbol))
+_OTHER = {
+    "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
+    "neg": "-", "pos": "+", "invert": "~",
+}  # fmt: skip
+for _name, _symbol in _OTHER.items():
+    setattr(_Listed, f"__{_name}__", _refuse_operator(_symbol))
+
 
 class _Row:
     """The lambda's parameter: each attribute read names one listed column."""
@@ -575,7 +612,19 @@ def _column(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
         )
-    spec = model.__ferro_columns__.get(name)
+    if wrapper.kind == "update" and field_info.frozen:
+        raise DtoRefusal(
+            f"{listed}, a frozen field, which an update never changes: {drop}, "
+            "and list it in a Write DTO to set it on a new row"
+        )
+    if wrapper.kind == "update" and model.model_config.get("frozen"):
+        raise DtoRefusal(
+            f"{listed}, a column of the frozen model "
+            f"{model.__name__}, whose rows an update never changes: {drop}, or "
+            f"drop frozen=True from {model.__name__}'s model_config to update "
+            "its rows"
+        )
+    spec =model.__ferro_columns__.get(name)
     secret = getattr(spec, "secret_class", None)
     if wrapper.kind == "read" and secret is not None:
         raise DtoRefusal(

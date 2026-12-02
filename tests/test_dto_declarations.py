@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
-from pydantic import SecretBytes, SecretStr
+from pydantic import ConfigDict, SecretBytes, SecretStr
 
 import ferro
 from ferro import (
@@ -261,6 +261,111 @@ def test_a_malformed_declaration_is_refused_when_read(dtos, says):
 
     with pytest.raises(TypeError, match=re.escape(says)):
         Article.dtos()
+
+
+_MISUSES = [
+    (lambda article: (article.id, article.title + 1), "applies + to"),
+    (lambda article: (article.id, 1 + article.title), "applies + to"),
+    (lambda article: (article.id, article.title == 1), "applies == to"),
+    (lambda article: (article.id, article.title < 1), "applies < to"),
+    (lambda article: (article.id, -article.title), "applies - to"),
+    (lambda article: (article.id, article.title[0]), "indexes"),
+    (lambda article: (article.id, not article.title), "tests"),
+    (lambda article: (article.id, *article.title), "iterates over"),
+    (lambda article: (article.id, article.title()), "calls"),
+]
+_MISUSE_SAYS = {
+    "applies + to": "applies + to the column 'title'",
+    "applies == to": "applies == to the column 'title'",
+    "applies < to": "applies < to the column 'title'",
+    "applies - to": "applies - to the column 'title'",
+    "indexes": "indexes the column 'title'",
+    "tests": "tests the column 'title' as a condition",
+    "iterates over": "iterates over the column 'title'",
+    "calls": "calls the column 'title'",
+}
+
+
+@pytest.mark.parametrize("wrapper", [Read, Write, Update])
+@pytest.mark.parametrize("columns, says", _MISUSES)
+def test_an_operator_on_a_column_is_refused_naming_the_column_and_fix(
+    wrapper, columns, says
+):
+    dto_name = f"Article{wrapper.__name__}"
+    Article = _article({dto_name: wrapper(columns)})
+
+    with pytest.raises(TypeError) as caught:
+        Article.dtos()
+
+    message = str(caught.value)
+    assert message.startswith(f"Article.__ferro_dtos__['{dto_name}']: the lambda")
+    assert _MISUSE_SAYS[says] in message
+    assert message.endswith(
+        "list each column bare, as lambda article: (article.id, article.title)"
+    )
+    assert "_Listed" not in message
+
+
+def _frozen_article(dtos: dict, *, model_frozen: bool) -> type[Model]:
+    class Article(Model):
+        model_config = ConfigDict(frozen=model_frozen)
+        __ferro_dtos__ = dtos
+
+        id: int | None = Field(default=None, primary_key=True)
+        slug: str = Field(frozen=True)
+        title: str = ""
+
+    return Article
+
+
+@pytest.mark.parametrize(
+    "model_frozen, columns, message",
+    [
+        (
+            False,
+            lambda article: (article.slug,),
+            "Article.__ferro_dtos__['ArticleUpdate'] lists article.slug, a frozen "
+            "field, which an update never changes: remove article.slug from the "
+            "Update lambda, and list it in a Write DTO to set it on a new row",
+        ),
+        (
+            True,
+            lambda article: (article.title,),
+            "Article.__ferro_dtos__['ArticleUpdate'] lists article.title, a column "
+            "of the frozen model Article, whose rows an update never changes: "
+            "remove article.title from the Update lambda, or drop frozen=True "
+            "from Article's model_config to update its rows",
+        ),
+    ],
+)
+def test_an_update_refuses_a_frozen_field_and_any_column_of_a_frozen_model(
+    model_frozen, columns, message
+):
+    Article = _frozen_article(
+        {"ArticleUpdate": Update(columns)},
+        model_frozen=model_frozen,
+    )
+
+    with pytest.raises(TypeError) as caught:
+        Article.dtos()
+
+    assert str(caught.value) == message
+
+
+@pytest.mark.parametrize("model_frozen", [False, True])
+def test_a_read_and_a_write_may_list_a_frozen_column(model_frozen):
+    Article = _frozen_article(
+        {
+            "ArticleRead": Read(lambda article: (article.id, article.slug)),
+            "ArticleWrite": Write(lambda article: (article.slug, article.title)),
+        },
+        model_frozen=model_frozen,
+    )
+
+    dtos = Article.dtos()
+
+    assert [c.name for c in dtos["ArticleRead"].columns] == ["id", "slug"]
+    assert [c.name for c in dtos["ArticleWrite"].columns] == ["slug", "title"]
 
 
 def test_a_read_dto_nests_a_forward_relation_by_the_targets_read_dto_name():
