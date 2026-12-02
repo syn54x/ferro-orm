@@ -11,9 +11,11 @@ class ArticleWrite(BaseModel):
 ```
 
 The file holds what a type checker reads: each class's name, its fields in
-the lambda's order, their types, and which are required. Every rule is read
-from the model at import, through `ferro.dto.column` (`ferro.dto.update_column`
-in an update class) and `ferro.dto.config`. A read class checks types only:
+the lambda's order, their types, and which are required. Each field's type
+checks and constraints are read from the model at import, through
+`ferro.dto.column` (`ferro.dto.update_column` in an update class) and
+`ferro.dto.config`; no validator function is carried, since the model runs
+every validator once, on the whole row. A read class checks types only:
 `config(Article, kind="read")` leaves out every setting that constrains or
 changes a value, and each field is required, typed as `ferro.dto` decides
 (no constraint at any depth, the key without `None`), with a serializer on
@@ -323,7 +325,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
-        *_validators_note(dto),
+        *_serializers_note(dto),
         "",
     ]
     for column in dto.columns:
@@ -350,36 +352,19 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _validators_note(dto: Dto) -> list[str]:
-    """The comment naming the model's field validators or serializers the class carries."""
-    if dto.kind == "read":
-        carried = [
-            f"{column.field_serializer} on {column.name}"
-            for column in dto.columns
-            if column.field_serializer is not None
-        ]
-        said = "Sends values through {model}'s field serializers: "
-    else:
-        carried = [
-            f"{validator} on {column.name}"
-            for column in dto.columns
-            for validator in column.validators
-        ]
-        said = "Runs {model}'s field validators: "
-    model = dto.model.__name__
-    left = [
-        f"{validator} on {column.name}"
+def _serializers_note(dto: Dto) -> list[str]:
+    """The comment naming the model's field serializers a read class sends values through."""
+    sent = [
+        f"{column.field_serializer} on {column.name}"
         for column in dto.columns
-        for validator in column.left_to_model
+        if column.field_serializer is not None
     ]
-    lines = (
-        ["    # " + said.format(model=model) + ", ".join(carried)] if carried else []
-    )
-    if left:
-        lines.append(
-            f"    # Leaves to {model}, which validates the whole row: {', '.join(left)}"
-        )
-    return lines
+    if not sent:
+        return []
+    return [
+        f"    # Sends values through {dto.model.__name__}'s field serializers: "
+        + ", ".join(sent)
+    ]
 
 
 def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:

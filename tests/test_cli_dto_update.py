@@ -101,16 +101,18 @@ def test_a_null_for_a_nullable_column_is_sent(ArticleUpdate: type):
     assert update.model_dump(exclude_unset=True) == {"summary": None}
 
 
-def test_the_models_settings_and_rules_hold_on_a_sent_field(ArticleUpdate: type):
+def test_the_models_settings_and_constraints_hold_and_no_validator_runs(
+    ArticleUpdate: type,
+):
+    checked = sys.modules["articles"].CHECKED
+
     assert ArticleUpdate(title="  x ").title == "x"
-    for value, message in (
-        ("x" * 130, "at most 120 characters"),
-        ("   ", "a title is not blank"),
-    ):
-        with pytest.raises(ValidationError) as refused:
-            ArticleUpdate(title=value)
-        assert refused.value.errors()[0]["loc"] == ("title",)
-        assert message in str(refused.value)
+    assert ArticleUpdate(title="   ").title == ""
+    with pytest.raises(ValidationError) as refused:
+        ArticleUpdate(title="x" * 130)
+    assert refused.value.errors()[0]["loc"] == ("title",)
+    assert "at most 120 characters" in str(refused.value)
+    assert checked == []
     assert ArticleUpdate.model_config["extra"] == "forbid"
     assert ArticleUpdate.model_config["str_strip_whitespace"] is True
 
@@ -198,7 +200,7 @@ def test_an_omitted_field_is_never_validated_when_the_model_validates_defaults(
 
     assert ArticleUpdate().model_dump(exclude_unset=True) == {}
     assert ArticleUpdate(title="x").model_fields_set == {"title"}
-    assert checked == ["x"]
+    assert checked == []
     with pytest.raises(ValidationError) as refused:
         ArticleUpdate(title=None)
     assert [error["loc"] for error in refused.value.errors()] == [("title",)]
@@ -256,7 +258,7 @@ def test_an_update_over_a_field_declared_with_an_alias_imports_and_validates(
 ACCOUNTS = """
 from pydantic import ValidationInfo, field_validator
 
-from ferro import Field, Model, Read, Update, Write
+from ferro import Field, Model, Update, Write
 
 
 class Account(Model):
@@ -267,13 +269,12 @@ class Account(Model):
         "AccountWrite": Write(
             lambda account: (account.password, account.starts, account.ends)
         ),
-        "AccountRead": Read(lambda account: (account.id, account.starts)),
     }
 
     id: int | None = Field(default=None, primary_key=True)
     password: str = ""
     starts: int = Field(default=0, ge=0)
-    ends: int = 10
+    ends: int = Field(default=10, ge=0)
 
     @field_validator("password")
     @classmethod
@@ -286,13 +287,6 @@ class Account(Model):
         if ends < info.data["starts"]:
             raise ValueError("an account ends after it starts")
         return ends
-
-
-class Ledger(Model):
-    __ferro_dtos__ = {"LedgerWrite": Write(lambda ledger: (ledger.label,))}
-
-    id: int | None = Field(default=None, primary_key=True)
-    label: str = ""
 """
 
 
@@ -305,47 +299,75 @@ def accounts(project: Path, capsys: pytest.CaptureFixture[str]) -> tuple[type, t
     return sys.modules["articles"].Account, dtos.AccountUpdate
 
 
-def test_a_field_validator_that_takes_info_is_left_to_the_model(
+def test_an_update_dto_runs_no_validator_of_the_model(
     project: Path, accounts: tuple[type, type]
 ):
     _, AccountUpdate = accounts
     text = (project / "articles_dtos.py").read_text()
 
     assert AccountUpdate(ends=5).ends == 5
-    assert "# Runs Account's field validators: hash_password on password\n" in text
-    assert (
-        "# Leaves to Account, which validates the whole row: ends_after_starts "
-        "on ends\n"
-    ) in text
+    assert AccountUpdate(password="pw").password == "pw"
+    assert "validator" not in text
 
 
-def test_patch_runs_the_validator_left_to_the_model_on_the_whole_row(
+def test_a_transforming_validator_runs_once_on_create_and_on_patch(
     accounts: tuple[type, type],
 ):
     Account, AccountUpdate = accounts
-    account = Account(id=1, starts=3, ends=10)
+    AccountWrite = sys.modules["articles_dtos"].AccountWrite
+    by_dto = Account(id=1, password="old")
+    by_mapping = Account(id=2, password="old")
 
-    with pytest.raises(ValidationError, match="an account ends after it starts"):
-        account.patch(AccountUpdate(ends=2))
-    assert account.patch(AccountUpdate(ends=4)) == {"ends"}
-    assert account.ends == 4
+    created = Account(**AccountWrite(password="pw").model_dump())
+    by_dto.patch(AccountUpdate(password="new"))
+    by_mapping.patch({"password": "new"})
+
+    assert created.password == "hash(pw)"
+    assert (by_dto.password, by_mapping.password) == ("hash(new)", "hash(new)")
+
+
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "mapping"])
+def test_patch_runs_a_cross_field_validator_on_an_unsent_column(
+    accounts: tuple[type, type], as_dto: bool
+):
+    Account, AccountUpdate = accounts
+    account = Account(id=1, starts=3, ends=10)
+    before = dict(account.__dict__)
+
+    with pytest.raises(ValidationError) as refused:
+        account.patch(AccountUpdate(starts=50) if as_dto else {"starts": 50})
+
+    assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
+    assert "an account ends after it starts" in str(refused.value)
+    assert account.__dict__ == before
+
+
+def test_an_unsent_column_keeps_the_value_its_validator_stored(
+    accounts: tuple[type, type],
+):
+    Account, _ = accounts
+    account = Account(id=1, password="old", starts=3)
+
+    account.patch({"starts": 4})
+
+    assert (account.password, account.starts) == ("hash(old)", 4)
 
 
 def _changed_after_validation(AccountUpdate: type) -> object:
-    update = AccountUpdate(starts=1)
-    update.starts = "abc"
+    update = AccountUpdate(ends=11)
+    update.ends = "abc"
     return update
 
 
 def _built_without_validation(AccountUpdate: type) -> object:
-    return AccountUpdate.model_construct(starts=-1)
+    return AccountUpdate.model_construct(ends=-1)
 
 
 def _subclass_retyping_the_field(AccountUpdate: type) -> object:
     class Loose(AccountUpdate):
-        starts: str | None = None
+        ends: str | None = None
 
-    return Loose(starts="abc")
+    return Loose(ends="abc")
 
 
 @pytest.mark.parametrize(
@@ -357,6 +379,7 @@ def _subclass_retyping_the_field(AccountUpdate: type) -> object:
     ],
     ids=["assigned-after-validation", "model-construct", "subclass"],
 )
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
     accounts: tuple[type, type], build
 ):
@@ -366,77 +389,5 @@ def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
     with pytest.raises(ValidationError) as refused:
         account.patch(build(AccountUpdate))
 
-    assert [error["loc"] for error in refused.value.errors()] == [("starts",)]
-    assert account.starts == 3
-
-
-def test_a_carried_validator_runs_once_whether_patch_gets_a_dto_or_a_mapping(
-    accounts: tuple[type, type],
-):
-    Account, AccountUpdate = accounts
-    by_dto = Account(id=1, password="old")
-    by_mapping = Account(id=2, password="old")
-
-    by_dto.patch(AccountUpdate(password="new"))
-    by_mapping.patch({"password": "new"})
-
-    assert (by_dto.password, by_mapping.password) == ("hash(new)", "hash(new)")
-
-
-def test_from_dto_builds_an_unsaved_instance_running_a_carried_validator_once(
-    accounts: tuple[type, type],
-):
-    Account, _ = accounts
-    AccountWrite = sys.modules["articles_dtos"].AccountWrite
-
-    account = Account.from_dto(AccountWrite(password="pw", starts=1, ends=5))
-
-    assert isinstance(account, Account)
-    assert (account.id, account.password, account.starts) == (None, "hash(pw)", 1)
-
-
-def test_from_dto_checks_types_and_runs_what_the_dto_left_to_the_model(
-    accounts: tuple[type, type],
-):
-    Account, _ = accounts
-    AccountWrite = sys.modules["articles_dtos"].AccountWrite
-
-    with pytest.raises(ValidationError) as refused:
-        Account.from_dto(AccountWrite.model_construct(password=123))
-    assert [error["loc"] for error in refused.value.errors()] == [("password",)]
-    with pytest.raises(ValidationError, match="an account ends after it starts"):
-        Account.from_dto(AccountWrite(starts=5, ends=2))
-
-
-@pytest.mark.parametrize(
-    ("sent", "said"),
-    [
-        ("AccountUpdate", ["AccountUpdate", "update DTO", "patch("]),
-        ("AccountRead", ["AccountRead", "read DTO", "Write("]),
-        ("LedgerWrite", ["LedgerWrite", "Ledger", "Ledger.from_dto("]),
-        ("plain", ["ferro dto sync", "Write("]),
-    ],
-)
-def test_from_dto_refuses_anything_but_the_models_own_write_dto(
-    accounts: tuple[type, type], sent: str, said: list[str]
-):
-    from pydantic import BaseModel
-
-    Account, _ = accounts
-    dtos = sys.modules["articles_dtos"]
-
-    class Plain(BaseModel):
-        password: str = ""
-
-    body = {
-        "AccountUpdate": lambda: dtos.AccountUpdate(starts=1),
-        "AccountRead": lambda: dtos.AccountRead(id=1, starts=1),
-        "LedgerWrite": lambda: dtos.LedgerWrite(label="x"),
-        "plain": lambda: Plain(password="pw"),
-    }[sent]()
-
-    with pytest.raises(TypeError) as refused:
-        Account.from_dto(body)
-
-    for words in said:
-        assert words in str(refused.value), refused.value
+    assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
+    assert account.ends == 10

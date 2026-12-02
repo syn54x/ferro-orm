@@ -182,11 +182,21 @@ def _post_saved_before_a_rule_tightened() -> Model:
     return Post.model_construct(id=1, title="Longer than five", views=0)
 
 
-def test_an_unsent_column_breaking_a_tightened_rule_keeps_its_stored_value():
+def test_a_row_breaking_a_tightened_rule_is_refused_naming_the_column():
     post = _post_saved_before_a_rule_tightened()
 
-    assert post.patch({"views": 1}) == {"views"}
-    assert (post.title, post.views) == ("Longer than five", 1)
+    with pytest.raises(ValidationError) as refused:
+        post.patch({"views": 1})
+
+    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
+    assert (post.title, post.views) == ("Longer than five", 0)
+
+
+def test_a_row_breaking_a_tightened_rule_is_repaired_in_the_same_patch():
+    post = _post_saved_before_a_rule_tightened()
+
+    assert post.patch({"views": 1, "title": "Short"}) == {"views", "title"}
+    assert (post.title, post.views) == ("Short", 1)
 
 
 def test_a_sent_column_is_held_to_the_tightened_rule():
@@ -211,7 +221,6 @@ def test_a_model_validator_reads_the_unsent_column():
     [
         ("patch", "the method that applies a partial update"),
         ("dtos", "the method that returns the model's DTOs"),
-        ("from_dto", "the method that builds an instance from a write DTO"),
     ],
 )
 def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, what):
@@ -230,54 +239,6 @@ def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, wha
     assert str(refusal.value) == (
         f"Release.{field}: {field} is {what} and cannot be a field. Rename the field."
     )
-
-
-def _validator_functions(node) -> list:
-    if isinstance(node, list):
-        return [found for item in node for found in _validator_functions(item)]
-    if not isinstance(node, dict):
-        return []
-    function = node.get("function")
-    found = [function["function"]] if isinstance(function, dict) else []
-    return found + [
-        item for key, value in node.items() for item in _validator_functions(value)
-    ]
-
-
-def test_the_pydantic_core_schema_shape_patch_reads_holds():
-    """Fails by name when a pydantic release moves the schema shape `_patch` relies on."""
-    from pydantic import field_validator
-
-    from ferro._patch import own_fields
-
-    class Branch(BaseModel):
-        twigs: list["Branch"] = []
-
-    class Tree(Model):
-        id: int | None = Field(default=None, primary_key=True)
-        title: str = Field(default="", max_length=5)
-        branch: Branch | None = None
-
-        @field_validator("title")
-        @classmethod
-        def _trimmed(cls, title: str) -> str:
-            return title.strip()
-
-        @model_validator(mode="after")
-        def _whole(self):
-            return self
-
-    model, fields = own_fields(Tree.__pydantic_core_schema__, Tree)
-
-    assert model["cls"] is Tree
-    assert model["config"]["title"] == "Tree"
-    assert list(fields) == list(Tree.model_fields)
-    assert fields["title"]["schema"]["type"] == "default"
-    validator = Tree.__pydantic_decorators__.field_validators["_trimmed"].func
-    assert any(found is validator for found in _validator_functions(fields["title"]))
-    with pytest.raises(ValidationError) as refused:
-        Tree(id=1).patch({"title": "far too long"})
-    assert refused.value.title == "Tree"
 
 
 def test_an_empty_patch_changes_nothing():

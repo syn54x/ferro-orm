@@ -6,8 +6,11 @@ refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
 
 A class `ferro dto sync` writes points at the model through `column` (or
-`update_column`) and `config`, so each field's rules and the model's
-settings are read from the model when the generated file is imported.
+`update_column`) and `config`, so each field's type, constraints and
+default and the model's settings are read from the model when the
+generated file is imported. A DTO checks the shape of a request and
+carries no validator; the model runs every validator once, on the whole
+row.
 """
 
 from __future__ import annotations
@@ -248,15 +251,6 @@ class DtoColumn:
     """On a read DTO, the model's `@field_serializer` method that sends the
     column, by name, which the field sends its value through; `None` when
     the model declares none, and on a write or update DTO."""
-    validators: tuple[str, ...] = ()
-    """On a write or update DTO, the model's `@field_validator` methods over
-    the column that the field runs, by name: those that take no `info`
-    argument. Empty on a read DTO."""
-    left_to_model: tuple[str, ...] = ()
-    """On a write or update DTO, the model's `@field_validator` methods over
-    the column that take `info`, by name. They may read other fields, which
-    a DTO does not hold, so the field leaves them to the model, which runs
-    them on the whole row. Empty on a read DTO."""
 
 
 @dataclass(frozen=True)
@@ -771,13 +765,7 @@ def _column(
             serializers=kept,
             field_serializer=_carried_serializer(model, name),
         )
-    return DtoColumn(
-        name=name,
-        annotation=field_info.annotation,
-        field=field_info,
-        validators=tuple(carried_validators(model, name)),
-        left_to_model=tuple(_validators_left_to_model(model, name)),
-    )
+    return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
 
 
 @dataclass(frozen=True)
@@ -846,26 +834,20 @@ def _relation_fix(
     return f"list its foreign-key column {foreign_key} instead"
 
 
-_INPUT_VALIDATOR_MODES: dict[
-    str, type[BeforeValidator] | type[PlainValidator] | type[WrapValidator]
-] = {
-    "before": BeforeValidator,
-    "plain": PlainValidator,
-    "wrap": WrapValidator,
-}
-
-
 def column(model: type[Model], name: str) -> Any:
     """Return a model field's definition with its database options left behind.
 
     A generated DTO class points each field at the model through this call,
-    so a constraint, a default, an `Annotated` validator or serializer, or a
-    `@field_validator` the model has over the field (one from a mixin
-    included) is read from the model when the generated file is imported.
-    A `@field_validator` that takes an `info` argument may read other
-    fields, which the DTO does not hold, so it is left to the model.
-    A required field uses it inside `Annotated`, a defaulted one as the
-    default. A model validator is never carried.
+    so the field's type checks, its constraints (`max_length=120`, an
+    `annotated_types` bound, `StringConstraints`) and its default are read
+    from the model when the generated file is imported. A DTO checks the
+    shape of a request and the model checks the rules of a row, so no
+    function that validates or transforms a value is carried: not a
+    `@field_validator` or `@model_validator`, and not an `AfterValidator`,
+    `BeforeValidator`, `WrapValidator` or `PlainValidator` in the column's
+    `Annotated` metadata. Each runs once, on the model, when the row is
+    built or patched. A required field uses this call inside `Annotated`, a
+    defaulted one as the default.
 
     Args:
         model: The model that declares the field.
@@ -873,8 +855,8 @@ def column(model: type[Model], name: str) -> Any:
 
     Returns:
         A new `FieldInfo` built from the model's field, without the
-            options `Field()` keeps for the database, and with the model's
-            field validators over it appended.
+            options `Field()` keeps for the database and without its
+            validator functions.
 
     Raises:
         KeyError: `model` has no field called `name`.
@@ -909,92 +891,17 @@ def column(model: type[Model], name: str) -> Any:
     return _rebuilt(declared, _carried_metadata(model, name))
 
 
+_VALIDATOR_FUNCTIONS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
+"""The `Annotated` items that run a user function on a value, which a DTO never carries."""
+
+
 def _carried_metadata(model: type[Model], name: str) -> list[Any]:
-    """The field's metadata without its database options, then the model's validators over it."""
-    metadata = [
+    """The field's metadata a DTO field carries: its constraints, without database options or validator functions."""
+    return [
         item
         for item in model.model_fields[name].metadata
-        if not isinstance(item, FerroField)
+        if not isinstance(item, (FerroField, *_VALIDATOR_FUNCTIONS))
     ]
-    for validator in carried_validators(model, name).values():
-        info = validator.info
-        if info.mode == "after":
-            metadata.append(AfterValidator(validator.func))
-        else:
-            metadata.append(
-                _INPUT_VALIDATOR_MODES[info.mode](
-                    validator.func,
-                    json_schema_input_type=info.json_schema_input_type,
-                )
-            )
-    return metadata
-
-
-def carried_validators(model: type[Model], name: str) -> dict[str, Any]:
-    """Return the model's `@field_validator`s over a field that a write or update DTO runs.
-
-    A validator that takes no `info` argument reads the value alone, so a
-    DTO field runs it as the model would. One that takes `info` may read
-    other fields through `info.data`, which a DTO does not hold, so it is
-    left to the model, which runs it on the whole row. `Model.patch` and
-    `Model.from_dto` skip these for a value a generated DTO carried.
-
-    Args:
-        model: The model that declares the field.
-        name: The field's name on the model.
-
-    Returns:
-        Each such validator's pydantic decorator, by method name, in the
-            order the model declares them.
-    """
-    return {
-        key: validator
-        for key, validator in _field_validators(model, name).items()
-        if not _takes_info(validator)
-    }
-
-
-def _validators_left_to_model(model: type[Model], name: str) -> dict[str, Any]:
-    """The model's `@field_validator`s over the field that take `info`, which only the model runs."""
-    return {
-        key: validator
-        for key, validator in _field_validators(model, name).items()
-        if _takes_info(validator)
-    }
-
-
-def _field_validators(model: type[Model], name: str) -> dict[str, Any]:
-    """The model's `@field_validator`s over the field, by method name."""
-    return {
-        key: validator
-        for key, validator in model.__pydantic_decorators__.field_validators.items()
-        if name in validator.info.fields or "*" in validator.info.fields
-    }
-
-
-def _takes_info(validator: Any) -> bool:
-    """Whether a field validator takes an `info` argument, as pydantic reads its signature.
-
-    Pydantic counts the required positional parameters, the first one always
-    (`cls` is already bound): a wrap validator takes `info` with three, any
-    other with two.
-    """
-    try:
-        parameters = inspect.signature(validator.func).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    positional = [
-        parameter
-        for parameter in parameters
-        if parameter.kind
-        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    required = [
-        parameter
-        for index, parameter in enumerate(positional)
-        if index == 0 or parameter.default is inspect.Parameter.empty
-    ]
-    return len(required) == (3 if validator.info.mode == "wrap" else 2)
 
 
 def fingerprint(dtos: Iterable[Dto]) -> str:
@@ -1004,7 +911,7 @@ def fingerprint(dtos: Iterable[Dto]) -> str:
     `require_current` call that holds it and the comment above that call. So it changes exactly when a line of the
     file would: a DTO's name, kind, model, order or columns, a field's type,
     whether it is required, a nested target and whether it may be `None`,
-    or the field validators the file says it runs. A constraint or a default
+    or the field serializer a read field says it sends through. A constraint or a default
     value is read from the model at import, so changing one changes no line
     and needs no new file.
 
@@ -1120,8 +1027,8 @@ def update_column(model: type[Model], name: str) -> Any:
     A generated update class types each field `<type> | None` and points it
     at the model through this call, so a field the client leaves out is
     unset. A null clears a nullable column. For a column the model declares
-    non-nullable, the field refuses a null before any validator carried from
-    the model sees it, and its JSON schema has no `null`.
+    non-nullable, the field refuses a null, and its JSON schema has no
+    `null`.
 
     Args:
         model: The model that declares the field.

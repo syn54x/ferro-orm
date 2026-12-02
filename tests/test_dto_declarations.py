@@ -493,9 +493,9 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         ("writer", "WriterRead", Writer, False),
         ("editor", "WriterRead", Writer, True),
     ]
-    assert [column.validators for column in write.columns] == [
-        ("title_is_trimmed",),
-        (),
+    assert [(column.name, column.read_type) for column in write.columns] == [
+        ("title", None),
+        ("price", None),
     ]
 
 

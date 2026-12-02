@@ -148,32 +148,41 @@ def test_the_written_class_lists_the_lambdas_fields_with_the_models_defaults(
     assert ArticleWrite(title="b", token="t").tags is not write.tags
 
 
-def test_the_written_class_runs_the_models_field_rules(
+def test_the_written_class_checks_constraints_and_runs_no_validator(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     ArticleWrite = article_write(project, capsys)
     body = {"title": "On sorting", "token": "t"}
 
-    assert ArticleWrite(**body, slug="On-Sorting").slug == "on-sorting"
-    for field, value, message in (
-        ("title", "x" * 121, "at most 120 characters"),
-        ("slug", "admin", "the slug admin is reserved"),
-        ("title", "SHOUTED", "a title is not written in capitals"),
-    ):
-        with pytest.raises(ValidationError) as refused:
-            ArticleWrite(**{**body, field: value})
-        assert refused.value.errors()[0]["loc"] == (field,)
-        assert message in str(refused.value)
+    with pytest.raises(ValidationError) as refused:
+        ArticleWrite(**{**body, "title": "x" * 121})
+    assert refused.value.errors()[0]["loc"] == ("title",)
+    assert "at most 120 characters" in str(refused.value)
+    assert ArticleWrite(**body, slug="On-Sorting").slug == "On-Sorting"
+    assert ArticleWrite(**body, slug="admin").slug == "admin"
+    assert ArticleWrite(**{**body, "title": "SHOUTED"}).title == "SHOUTED"
+    assert ArticleWrite(title="same", token="t", slug="same").slug == "same"
 
 
-def test_the_written_class_runs_no_model_validator(
+def test_the_model_runs_every_validator_once_on_the_written_body(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     ArticleWrite = article_write(project, capsys)
+    Article = sys.modules["articles"].Article
 
-    write = ArticleWrite(title="same", token="t", slug="same")
+    article = Article(
+        **ArticleWrite(title="On sorting", token="t", slug="On-Sorting").model_dump()
+    )
 
-    assert write.slug == write.title == "same"
+    assert article.slug == "on-sorting"
+    for field, value, message in (
+        ("slug", "admin", "the slug admin is reserved"),
+        ("title", "SHOUTED", "a title is not written in capitals"),
+        ("slug", "same", "the slug repeats the title"),
+    ):
+        body = {"title": "same" if value == "same" else "On sorting", "token": "t"}
+        with pytest.raises(ValidationError, match=message):
+            Article(**ArticleWrite(**{**body, field: value}).model_dump())
 
 
 def test_a_secret_column_is_a_secret_field(

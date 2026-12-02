@@ -151,15 +151,15 @@ def test_the_file_just_written_imports_in_a_fresh_interpreter(
 # -- edge cases --------------------------------------------------------------------
 
 
-def test_a_changed_constraint_or_default_value_needs_no_new_file(
+def test_a_changed_constraint_default_or_field_validator_needs_no_new_file(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     synced(project, capsys)
     rewrite_articles(
         project,
-        ARTICLES.replace("max_length=120", "max_length=5").replace(
-            'slug: str = "draft"', 'slug: str = "post"'
-        ),
+        ARTICLES.replace("max_length=120", "max_length=5")
+        .replace('slug: str = "draft"', 'slug: str = "post"')
+        .replace("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation"),
     )
 
     imported = fresh_import(
@@ -221,7 +221,6 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         [("(article.title, article.slug)", "(article.slug, article.title)")],
         [('slug: str = "draft"', 'slug: str | None = "draft"')],
         [('"ArticleWrite": Write(', '"ArticleWrite": Update(')],
-        [("    author: Relation", TITLE_VALIDATOR + "\n    author: Relation")],
         [('nested={"author": "AuthorRead"}', 'nested={"author": "AuthorBrief"}')],
         [(RELATION, NULLABLE_RELATION)],
         [('slug: str = "draft"', "slug: str")],
@@ -246,7 +245,6 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         "columns-reordered",
         "type-changed",
         "kind-changed",
-        "validator-added",
         "nested-target-changed",
         "relation-made-nullable",
         "default-removed",

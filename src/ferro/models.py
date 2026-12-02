@@ -50,8 +50,8 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
-from ._patch import PatchPlan, generated_dto_kind, validate_patch
 from .metaclass import (
+    WRITTEN_COLUMNS,
     ModelMetaclass,
     clear_stale_generated,
     forward_spec,
@@ -173,38 +173,6 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             f"{where}: {model} is a frozen model, whose instances never change. "
             f"Drop frozen=True from {model}'s model_config to patch its rows."
         )
-
-
-def _from_dto_refusal(model_cls: type, body: object, kind: str | None) -> str:
-    """Why `from_dto` refuses `body`, and what to pass instead."""
-    from .relations import _snake
-
-    model = model_cls.__name__
-    row = _snake(model)
-    shown = type(body).__name__
-    takes = f"{model}.from_dto() takes a write DTO `ferro dto sync` wrote for {model}"
-    declare = (
-        f'declare one in {model}.__ferro_dtos__, as "{model}Write": '
-        f"Write(lambda {row}: ({row}.<column>,)), and run `ferro dto sync`"
-    )
-    if kind == "update":
-        return (
-            f"{takes}, and {shown} is an update DTO, which changes a saved row: "
-            f"fetch the row and apply it with patch(body), then save it"
-        )
-    if kind == "read":
-        return (
-            f"{takes}, and {shown} is a read DTO, which carries a saved row out; "
-            f"{declare}"
-        )
-    marker = type(body).__dict__.get("__ferro_dto__")
-    owner = marker[0] if isinstance(marker, tuple) and marker else None
-    if isinstance(owner, type) and owner is not model_cls:
-        return (
-            f"{takes}, and {shown} is a DTO of {owner.__name__}; build that row "
-            f"with {owner.__name__}.from_dto(body)"
-        )
-    return f"{takes}, not {shown}; {declare}, or build the instance with {model}(...)"
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -864,14 +832,13 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """Apply a partial update to the instance, validated as a whole row.
 
         The sent fields are merged into the instance's current values and the
-        result is validated through the model. Each sent field is held to its
-        field's rules (its type, constraints and field validators); a field
-        not sent keeps its stored value unchecked, so a row saved before a
-        rule was tightened can still be patched. Every model validator sees
-        the whole row. A field sent on a write or update DTO that `ferro dto
-        sync` wrote for this model has its type and constraints checked
-        again, since the DTO may have changed after it was built, but the
-        field validators the DTO already ran are not run twice.
+        whole row is validated through the model, so every field validator
+        and model validator runs once and sees every column. A row saved
+        before a rule was tightened is refused until the patch repairs it;
+        the error names the column. A value a validator derived, such as one
+        column computed from another, is not recomputed for a column the
+        patch does not send. An unsent column that holds a retired enum
+        label keeps it, since the patch does not write it.
 
         On success the sent fields are set and the instance stays saved; on
         any refusal it is left as it was. Write the change with
@@ -910,11 +877,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         _unloaded.require_loaded(self)
         model_cls = type(self)
         if isinstance(sent, BaseModel):
-            values = {name: getattr(sent, name) for name in sent.model_fields_set}
+            values = sent.model_dump(exclude_unset=True)
         else:
             values = dict(sent)
-        carried_by_dto = generated_dto_kind(model_cls, sent) in ("write", "update")
-        from_dto = frozenset(values) if carried_by_dto else ()
         for name in sorted(values):
             _refuse_patch_name(model_cls, name)
         if not values:
@@ -927,10 +892,13 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             for name in model_cls.model_fields
             if name in self.__dict__ and name not in generated
         }
-        validated = validate_patch(
-            model_cls,
+        # As `BaseModel.__init__` validates, since a custom `__init__` drops
+        # the context that says which columns the patch writes.
+        validated = model_cls.__new__(model_cls)
+        model_cls.__pydantic_validator__.validate_python(
             row | values,
-            PatchPlan(written=frozenset(values), from_dto=frozenset(from_dto)),
+            self_instance=validated,
+            context={WRITTEN_COLUMNS: frozenset(values)},
         )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
@@ -981,72 +949,6 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             ```
         """
         return resolve_dtos(cls)
-
-    @classmethod
-    def from_dto(cls, body: BaseModel) -> Self:
-        """Build an unsaved instance from one of the model's own write DTOs.
-
-        The DTO already ran the model's field validators it carries, so they
-        are not run again, and a validator that transforms a value, such as
-        one that hashes a password, applies once. Each value's type and
-        constraints are checked again, since a DTO may change after it is
-        built, and every validator the DTO left to the model runs, on the
-        whole row. `Model(**body.model_dump())` would run a carried
-        validator twice, because a dict does not say where it came from.
-
-        Args:
-            body: A write DTO `ferro dto sync` wrote for this model.
-
-        Returns:
-            A new instance holding the DTO's fields, not yet saved; save it
-                with `await instance.save()`.
-
-        Raises:
-            TypeError: `body` is not a write DTO `ferro dto sync` wrote for
-                this model: a read or update DTO, another model's DTO or
-                any other object. The message names the fix.
-            ValidationError: A value breaks its field's rules, or the row
-                breaks a model validator.
-
-        Examples:
-            ```python {test=run prelude=reference}
-            from typing import Annotated
-
-            from pydantic import BaseModel, field_validator
-
-            from ferro import Field, Model, Write
-            from ferro.dto import column, config
-
-
-            class Login(Model):
-                __ferro_dtos__ = {"LoginWrite": Write(lambda login: (login.email,))}
-
-                id: int | None = Field(default=None, primary_key=True)
-                email: str
-
-                @field_validator("email")
-                @classmethod
-                def lowered(cls, email: str) -> str:
-                    return email.lower()
-
-
-            class LoginWrite(BaseModel):
-                model_config = config(Login, extra="forbid")
-                __ferro_dto__ = (Login, "LoginWrite")
-
-                email: Annotated[str, column(Login, "email")]
-
-
-            login = Login.from_dto(LoginWrite(email="Ada@Example.com"))
-            assert (login.id, login.email) == (None, "ada@example.com")
-            ```
-        """
-        kind = generated_dto_kind(cls, body)
-        if kind != "write":
-            raise TypeError(_from_dto_refusal(cls, body, kind))
-        row = {name: getattr(body, name) for name in type(body).model_fields}
-        written = frozenset(row)
-        return validate_patch(cls, row, PatchPlan(written=written, from_dto=written))
 
     @classmethod
     async def all(
