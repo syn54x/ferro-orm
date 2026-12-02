@@ -72,13 +72,22 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        DtoRefusal: A declaration is refused; the message names the fix.
+        DtoRefusal: A declaration is refused, or a file sync did not write
+            stands where a module's DTOs go; the message names the fix.
     """
-    return {
+    planned = {
         dtos_path(module): render_module(module, dtos)
         for module, dtos in _declared(settings).items()
         if dtos
     }
+    for path in planned:
+        if path.exists() and not _is_generated(path):
+            raise DtoRefusal(
+                f"{path} was not written by `ferro dto sync`, and sync writes the "
+                f"DTOs its models module declares there; move or rename it, so "
+                f"sync can write that file without losing yours"
+            )
+    return planned
 
 
 def leftover_files(settings: FerroSettings) -> list[Path]:

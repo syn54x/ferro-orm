@@ -43,7 +43,8 @@ def sync(*, glob: Annotated[Global, Parameter(parse=False)]) -> int:
     models declare __ferro_dtos__ gets one file, which imports the models
     module; a package models/__init__.py gets models_dtos.py beside the
     models directory. A file sync wrote for a module that declares no DTO
-    any more is removed; a hand-written one is left alone. A refused
+    any more is removed; a hand-written one is left alone. A hand-written
+    file where sync would write is refused, naming the fix. A refused
     declaration writes no file.
     """
     from .._dto_source import leftover_files, planned_files

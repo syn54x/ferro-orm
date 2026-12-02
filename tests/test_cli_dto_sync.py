@@ -212,7 +212,7 @@ def test_the_file_is_marked_as_written_by_sync_and_left_alone_by_tools(
     assert lines[0].startswith("# Written by `ferro dto sync`")
     assert "Do not edit" in text.split("# fmt: off")[0]
     assert "\n# fmt: off\n# ruff: noqa\n" in text
-    assert "import articles" not in (project / "articles.py").read_text()
+    assert "\nimport articles\n" not in text
     assert ArticleWrite.__ferro_dto__ == (
         sys.modules["articles"].Article,
         "ArticleWrite",
@@ -311,6 +311,29 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
 
 
 # -- error paths -------------------------------------------------------------------
+
+
+def test_sync_and_check_refuse_a_hand_written_file_where_sync_would_write(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from tests.test_cli_dto_check import check
+
+    write_articles(project)
+    hand_written = "class MyHandWritten:\n    pass\n"
+    (project / "articles_dtos.py").write_text(hand_written)
+
+    code, out, err = sync(capsys)
+    checked, said = check(capsys)
+
+    assert code == 1
+    assert "articles_dtos.py" in err
+    assert "not written by `ferro dto sync`" in err
+    assert "move or rename it" in err
+    assert "Traceback" not in out + err
+    assert (project / "articles_dtos.py").read_text() == hand_written
+    assert checked == 1
+    assert "not written by `ferro dto sync`" in said
+    assert "stale" not in said and "edited" not in said
 
 
 def test_a_field_the_class_does_not_list_is_refused_by_name(
