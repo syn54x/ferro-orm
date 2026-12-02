@@ -92,7 +92,10 @@ def check(*, glob: Annotated[Global, Parameter(parse=False)]) -> int:
         return exit_codes.OK
     out.problems(
         "DTO files out of date",
-        [f"{_shown(path)} {why}; run `ferro dto sync`" for path, why in pending.items()],
+        [
+            f"{_shown(path)} {why}; run `ferro dto sync`"
+            for path, why in pending.items()
+        ],
     )
     return exit_codes.PENDING
 

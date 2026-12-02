@@ -101,7 +101,9 @@ def check(capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
     return code, captured.out + captured.err
 
 
-def fresh_import(project: Path, code: str = "import articles_dtos") -> subprocess.CompletedProcess[str]:
+def fresh_import(
+    project: Path, code: str = "import articles_dtos"
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code)],
         cwd=project,
@@ -184,7 +186,10 @@ def test_a_changed_constraint_or_default_needs_no_new_file(
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        ("(article.title, article.slug)", "(article.title, article.slug, article.views)"),
+        (
+            "(article.title, article.slug)",
+            "(article.title, article.slug, article.views)",
+        ),
         ("(article.title, article.slug)", "(article.slug, article.title)"),
         ('slug: str = "draft"', 'slug: str | None = "draft"'),
         ('"ArticleWrite": Write(', '"ArticleWrite": Update('),
@@ -256,7 +261,9 @@ def test_check_reports_a_file_edited_by_one_byte(
 ):
     synced(project, capsys)
     path = project / "articles_dtos.py"
-    path.write_text(path.read_text().replace("class ArticleWrite", "class ArticleWritf"))
+    path.write_text(
+        path.read_text().replace("class ArticleWrite", "class ArticleWritf")
+    )
     before = snapshot(project)
 
     code, out = check(capsys)

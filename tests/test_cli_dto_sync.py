@@ -297,7 +297,9 @@ def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
             """
         )
     )
-    hand_written = "from pydantic import BaseModel\n\n\nclass NoteIn(BaseModel):\n    body: str\n"
+    hand_written = (
+        "from pydantic import BaseModel\n\n\nclass NoteIn(BaseModel):\n    body: str\n"
+    )
     (project / "notes_dtos.py").write_text(hand_written)
 
     code, out, err = sync(capsys)
