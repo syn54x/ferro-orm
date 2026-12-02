@@ -58,7 +58,9 @@ def _declare() -> SimpleNamespace:
         low: int = 0
         high: int = 10
         author_id: int = Field(foreign_key=Author)
-        spread: int = Field(generated=lambda article: fn.abs(article.high - article.low))
+        spread: int = Field(
+            generated=lambda article: fn.abs(article.high - article.low)
+        )
 
         author: Relation[Author] = Forward("author_id")
 
