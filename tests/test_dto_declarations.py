@@ -7,7 +7,18 @@ import pytest
 from pydantic import SecretBytes, SecretStr
 
 import ferro
-from ferro import Field, Forward, Model, Read, Relation, Update, Write, fn
+from ferro import (
+    Field,
+    Forward,
+    ManyToMany,
+    Model,
+    Read,
+    Relation,
+    Reverse,
+    Update,
+    Write,
+    fn,
+)
 from ferro.dto import Dto, DtoColumn
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -18,6 +29,10 @@ def _article(dtos: dict) -> type[Model]:
     class Author(Model):
         id: int | None = Field(default=None, primary_key=True)
         name: str
+
+    class Tag(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        label: str
 
     class Article(Model):
         __ferro_dtos__ = dtos
@@ -32,6 +47,14 @@ def _article(dtos: dict) -> type[Model]:
         author_id: int = Field(foreign_key=Author)
 
         author: Relation[Author] = Forward("author_id")
+        comments: Relation[list["Comment"]] = Reverse("article_id")
+        tags: Relation[list[Tag]] = ManyToMany(through="article_tags")
+
+    class Comment(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        article_id: int = Field(foreign_key=Article)
+
+        article: Relation[Article] = Forward("article_id")
 
     return Article
 
@@ -162,20 +185,69 @@ def test_each_bad_declaration_is_refused_naming_model_dto_column_and_fix(
         Article.dtos()
 
     message = str(caught.value)
-    assert "Article" in message
-    assert dto_name in message
+    assert f"Article.__ferro_dtos__['{dto_name}']" in message
     assert f"article.{column}" in message
     assert says in message
     assert not _CITATION.search(message), message
 
 
 @pytest.mark.parametrize(
+    "wrapper, says, never",
+    [
+        (Read(lambda article: (article.author,)), 'nested={"author"', None),
+        (Read(lambda article: (article.author,)), "article.author_id", None),
+        (Update(lambda article: (article.author,)), "article.author_id", "nested="),
+        (
+            Read(lambda article: (article.comments,)),
+            "forward relations only",
+            "nested=",
+        ),
+        (
+            Write(lambda article: (article.comments,)),
+            "remove article.comments",
+            "nested=",
+        ),
+        (Read(lambda article: (article.tags,)), "forward relations only", "nested="),
+        (Update(lambda article: (article.tags,)), "remove article.tags", "nested="),
+    ],
+)
+def test_a_listed_relation_is_refused_with_the_fix_its_kind_allows(
+    wrapper, says, never
+):
+    Article = _article({"ArticleDto": wrapper})
+
+    with pytest.raises(TypeError) as caught:
+        Article.dtos()
+
+    message = str(caught.value)
+    assert "a relation, not a column" in message
+    assert says in message
+    assert never is None or never not in message, message
+
+
+@pytest.mark.parametrize(
     "dtos, says",
     [
         ([Read(lambda article: (article.id,))], "dict"),
-        ({"ArticleRead": lambda article: (article.id,)}, "Read, Write or Update"),
+        (
+            {"ArticleRead": lambda article: (article.id,)},
+            "Read(lambda article: (article.id,))",
+        ),
         ({"ArticleRead": Read(lambda article: article.id)}, "tuple"),
         ({"ArticleRead": Read(lambda article: (article.id.upper(),))}, "column"),
+        (
+            {"ArticleRead": Read(lambda article: (article.author.name,))},
+            "reads 'name' on the column 'author'",
+        ),
+        (
+            {
+                "ArticleRead": Read(
+                    lambda article: (article.id, article.title, article.id)
+                )
+            },
+            "lists article.id twice",
+        ),
+        ({"class": Read(lambda article: (article.id,))}, "'class'"),
     ],
 )
 def test_a_malformed_declaration_is_refused_when_read(dtos, says):

@@ -9,6 +9,7 @@ disagree. It runs when the declaration is read, never at class definition.
 from __future__ import annotations
 
 import difflib
+import keyword
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -18,7 +19,7 @@ from pydantic.fields import FieldInfo
 
 from .base import ForwardRelation
 from .columns import retired_clause
-from .query.nodes import _row_name
+from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
     from .models import Model
@@ -188,19 +189,25 @@ class Dto:
     """Each nested forward relation's name, mapped to the target's read DTO name."""
 
 
-@dataclass(frozen=True)
 class _Listed:
-    """A column the lambda reached, by name; anything more is refused."""
+    """A column the lambda reached, by name; anything more is refused.
 
-    name: str
+    It holds no public attribute, so reading any name on it (`.name`
+    included) reaches `__getattr__` and is refused.
+    """
+
+    __slots__ = ("_column",)
+
+    def __init__(self, column: str) -> None:
+        self._column = column
 
     def __getattr__(self, item: str) -> Any:
         if item.startswith("__"):
             raise AttributeError(item)
-        raise TypeError(f"reads {item!r} on the column {self.name!r}")
+        raise TypeError(f"reads {item!r} on the column {self._column!r}")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        raise TypeError(f"calls the column {self.name!r}")
+        raise TypeError(f"calls the column {self._column!r}")
 
 
 class _Row:
@@ -239,15 +246,25 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
     resolved: dict[str, Dto] = {}
     for name, wrapper in declared.items():
         where = f"{owner}[{name!r}]"
-        if not isinstance(name, str) or not name.isidentifier():
+        if (
+            not isinstance(name, str)
+            or not name.isidentifier()
+            or keyword.iskeyword(name)
+        ):
             raise TypeError(
                 f"{owner} has the key {name!r}: key each DTO by its class name, "
-                "a Python identifier such as 'ArticleRead'"
+                f"a Python identifier that is not a keyword, such as "
+                f"'{model.__name__}Read'"
             )
         if not isinstance(wrapper, _Wrapper):
+            row = (
+                _row_name(wrapper, model)
+                if callable(wrapper)
+                else _snake(model.__name__)
+            )
             raise TypeError(
                 f"{where} is {type(wrapper).__name__}: wrap the column lambda in "
-                "Read, Write or Update, as Read(lambda row: (row.id,))"
+                f"Read, Write or Update, as Read(lambda {row}: ({row}.id,))"
             )
         row = _row_name(wrapper.columns, model)
         resolved[name] = Dto(
@@ -273,7 +290,7 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
         ) from None
     if not isinstance(listed, tuple):
         returned = (
-            f"the bare column {row}.{listed.name}"
+            f"the bare column {row}.{listed._column}"
             if isinstance(listed, _Listed)
             else type(listed).__name__
         )
@@ -288,7 +305,12 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
                 f"{where}: the lambda lists {item!r}, which is no column; list "
                 f"each column as an attribute of {row}, as {shape}"
             )
-        names.append(item.name)
+        if item._column in names:
+            raise TypeError(
+                f"{where}: the lambda lists {row}.{item._column} twice; list "
+                "each column once"
+            )
+        names.append(item._column)
     return names
 
 
@@ -300,23 +322,10 @@ def _column(
     drop = f"remove {row}.{name} from the {type(wrapper).__name__} lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
     if relation is not None:
-        foreign_key = (
-            f"{row}.{relation.fk_column}"
-            if isinstance(relation, ForwardRelation)
-            else None
+        raise TypeError(
+            f"{listed}, a relation, not a column: "
+            + _relation_fix(relation, wrapper, name, row, drop)
         )
-        if wrapper.kind == "read":
-            fix = (
-                f'nest it with Read(..., nested={{"{name}": "<a read DTO of the '
-                f'related model>"}})'
-            )
-            if foreign_key:
-                fix += f", or list its foreign-key column {foreign_key}"
-        elif foreign_key:
-            fix = f"list its foreign-key column {foreign_key} instead"
-        else:
-            fix = drop
-        raise TypeError(f"{listed}, a relation, not a column: {fix}")
     if name in model.__ferro_retired_names__:
         raise TypeError(
             f"{listed}.{retired_clause(model, name)} "
@@ -351,3 +360,28 @@ def _column(
             f"as stars in place of its value: {drop}"
         )
     return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
+
+
+def _relation_fix(
+    relation: object, wrapper: _Wrapper, name: str, row: str, drop: str
+) -> str:
+    """The fix for a relation listed in a column lambda, by relation and DTO kind.
+
+    Only a forward relation has a foreign-key column on this table, and a
+    read DTO nests forward relations only, so a reverse or many-to-many
+    relation is removed from any DTO.
+    """
+    if not isinstance(relation, ForwardRelation):
+        if wrapper.kind == "read":
+            return (
+                f"{drop}; a read DTO nests forward relations only, so read these "
+                "rows from the related model's own DTO"
+            )
+        return f"{drop}; a {wrapper.kind} DTO sets this table's own columns only"
+    foreign_key = f"{row}.{relation.fk_column}"
+    if wrapper.kind == "read":
+        return (
+            f'nest it with Read(..., nested={{"{name}": "<a read DTO of the '
+            f'related model>"}}), or list its foreign-key column {foreign_key}'
+        )
+    return f"list its foreign-key column {foreign_key} instead"
