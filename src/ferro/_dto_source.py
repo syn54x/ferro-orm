@@ -32,7 +32,15 @@ import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .dto import Dto, DtoColumn, DtoRefusal, _read_type, resolve
+from .dto import (
+    FERRO_DTOS,
+    Dto,
+    DtoColumn,
+    DtoRefusal,
+    _nested_target,
+    _read_type,
+    resolve,
+)
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
@@ -113,9 +121,20 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
+    late = imports.render_late()
     return "\n\n".join(
-        [_HEADER.format(module=module_name) + "\n" + imports.render(), *classes]
+        [
+            _HEADER.format(module=module_name) + "\n" + imports.render(),
+            *classes,
+            *([_LATE_NOTE + late] if late else []),
+        ]
     )
+
+
+_LATE_NOTE = """\
+# Imported after the classes, so two generated files whose read DTOs nest
+# each other can import one another.
+"""
 
 
 def _render_class(dto: Dto, imports: _Imports) -> str:
@@ -148,7 +167,29 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
             lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
+    for relation, target in dto.nested.items():
+        lines.append(f"    {relation}: {_nested_field(dto, relation, target, imports)}")
     return "\n".join(lines) + "\n"
+
+
+def _nested_field(dto: Dto, relation: str, target: str, imports: _Imports) -> str:
+    """A nested field's source: the target's read DTO, quoted, as it may be defined later.
+
+    A target in this module is a class of this file; one in another module
+    is imported from that module's generated file at the end of this one.
+    """
+    nests = f"{dto.model.__name__}.{FERRO_DTOS}[{dto.name!r}] nests {relation!r}"
+    to, nullable = _nested_target(dto.model, relation, nests, target)
+    spelled = (
+        target
+        if to.__module__ == dto.model.__module__
+        else imports.late(to.__module__ + DTOS_SUFFIX, target)
+    )
+    annotated = imports.need("typing", "Annotated")
+    helper = imports.need("ferro.dto", "nested")
+    optional = " | None" if nullable else ""
+    reference = f'{helper}({imports.name(dto.model)}, "{relation}")'
+    return f'{annotated}["{spelled}{optional}", {reference}]'
 
 
 def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
@@ -233,10 +274,20 @@ class _Imports:
         """Each module read through its name, and how the file spells it."""
         self._serializers: str | None = None
         """While a read type is written, the source of its serializers."""
+        self._late: dict[tuple[str, str], object] = {}
+        """Each class of another generated module, imported at the file's end."""
 
     def need(self, module: str, name: str) -> str:
         """Spell `name`, an attribute of the imported `module`."""
         return self._spell(module, name, getattr(sys.modules[module], name))
+
+    def late(self, module: str, name: str) -> str:
+        """Spell `name`, a class of the generated `module`, which this file imports last.
+
+        The generated module may not be written yet, so the class stands as
+        a marker of its own.
+        """
+        return self._spell(module, name, self._late.setdefault((module, name), object()))
 
     def name(self, target: Any) -> str:
         """Spell `target`, a class or a type alias, importing it."""
@@ -346,14 +397,24 @@ class _Imports:
         )
 
     def render(self) -> str:
-        """The import lines, sorted by module, one block."""
+        """The import lines of every module but the generated ones, sorted, one block."""
+        return self._lines(late=False)
+
+    def render_late(self) -> str:
+        """The import lines of the generated modules, for the file's end; empty for none."""
+        return self._lines(late=True) if self._late else ""
+
+    def _lines(self, *, late: bool) -> str:
+        modules = {module for module, _ in self._late}
         lines = [
             f"from {module} import {', '.join(sorted(names))}"
             for module, names in self._from.items()
+            if (module in modules) == late
         ]
         lines += [
             f"import {module}" if spelled == module else f"import {module} as {spelled}"
             for module, spelled in self._modules.items()
+            if (module in modules) == late
         ]
         return "\n".join(sorted(lines, key=_import_order)) + "\n"
 

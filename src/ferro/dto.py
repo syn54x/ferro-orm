@@ -38,7 +38,8 @@ from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
-from .base import FerroField, ForwardRelation
+from ._unloaded import require_loaded
+from .base import FerroField, ForwardRelation, ReverseRelation
 from .columns import retired_clause
 from .query.nodes import _row_name, _snake
 
@@ -88,33 +89,56 @@ class Read(_Wrapper):
 
     A read DTO may list the primary key and a generated column. It may not
     list a `SecretStr` or `SecretBytes` column, which would read as stars.
+    It may nest a forward relation as one of the related model's read DTOs,
+    a field after the listed columns.
 
     Args:
         columns: A lambda over the model, its parameter named after the
             model, that returns a tuple of the columns in the order the DTO
             lists them.
+        nested: Each forward relation to nest, mapped to the name of a read
+            DTO the related model declares. Defaults to none.
 
     Raises:
         DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
-        from ferro import Field, Model, Read
+        from ferro import Field, Forward, Model, Read, Relation
+
+
+        class Writer(Model):
+            __ferro_dtos__ = {
+                "WriterRead": Read(lambda writer: (writer.id, writer.name)),
+            }
+
+            id: int | None = Field(default=None, primary_key=True)
+            name: str
 
 
         class Article(Model):
             __ferro_dtos__ = {
-                "ArticleRead": Read(lambda article: (article.id, article.title)),
+                "ArticleRead": Read(
+                    lambda article: (article.id, article.title),
+                    nested={"writer": "WriterRead"},
+                ),
             }
 
             id: int | None = Field(default=None, primary_key=True)
             title: str
+            writer_id: int = Field(foreign_key=Writer)
+
+            writer: Relation[Writer] = Forward("writer_id")
 
 
         read = Article.dtos()["ArticleRead"]
         assert [column.name for column in read.columns] == ["id", "title"]
+        assert read.nested == {"writer": "WriterRead"}
         ```
     """
+
+    nested: Mapping[str, str] | None = field(default=None, kw_only=True)
+    """Each nested forward relation's name, mapped to the target's read DTO name."""
 
     kind: ClassVar[DtoKind] = "read"
     """Always `"read"`: the DTO carries a saved row out."""
@@ -301,16 +325,177 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
                 f"Read, Write or Update, as Read(lambda {row}: ({row}.id,))"
             )
         row = _row_name(wrapper.columns, model)
+        columns = tuple(
+            _column(model, where, wrapper, column, row)
+            for column in _listed_names(where, wrapper, row)
+        )
+        targets = _nested(model, where, wrapper) if isinstance(wrapper, Read) else {}
         resolved[name] = Dto(
             name=name,
             kind=wrapper.kind,
             model=model,
-            columns=tuple(
-                _column(model, where, wrapper, column, row)
-                for column in _listed_names(where, wrapper, row)
-            ),
+            columns=columns,
+            nested=MappingProxyType(targets),
         )
     return resolved
+
+
+def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
+    """Check each relation a read DTO nests, and its target, and return them in order."""
+    declared = wrapper.nested
+    if declared is None:
+        return {}
+    if not isinstance(declared, Mapping) or not all(
+        isinstance(name, str) and isinstance(target, str)
+        for name, target in declared.items()
+    ):
+        raise DtoRefusal(
+            f"{where}: nested= maps each forward relation's name to the name of "
+            'a read DTO of its model, as nested={"author": "AuthorRead"}, not '
+            f"{declared!r}"
+        )
+    for name, target in declared.items():
+        _nested_target(model, name, f"{where} nests {name!r} as {target!r}", target)
+    return dict(declared)
+
+
+def _nested_target(
+    model: type[Model], name: str, nests: str, target: str
+) -> tuple[type[Model], bool]:
+    """Return the model a nested relation reads, and whether the relation is nullable.
+
+    The one check of a `nested=` entry: the resolver and the DTO generator
+    both read it.
+
+    Raises:
+        DtoRefusal: `name` is no forward relation of `model`, or `target` is
+            no read DTO of the model it points at; `nests` opens the
+            message, which names the fix.
+    """
+    from .relations import _resolve_target
+
+    relations = getattr(model, "__ferro_relations__", {})
+    relation = relations.get(name)
+    if relation is None:
+        forward = [n for n, r in relations.items() if isinstance(r, ForwardRelation)]
+        fix = (
+            f"key nested= by one of its forward relations: {', '.join(forward)}"
+            if forward
+            else f"declare a Forward relation on {model.__name__}, or drop "
+            f"{name!r} from nested="
+        )
+        raise DtoRefusal(f"{nests}, but {model.__name__} has no relation {name!r}; {fix}")
+    if not isinstance(relation, ForwardRelation):
+        kind = (
+            "a reverse relation"
+            if isinstance(relation, ReverseRelation)
+            else "a many-to-many relation"
+        )
+        raise DtoRefusal(
+            f"{nests}, but {name!r} is {kind}, which holds a list of rows, and "
+            "nesting it would send one query per row; drop it from nested= and "
+            "read those rows from the related model's own read DTO"
+        )
+    reference = relation.to
+    to = _resolve_target(reference, final=False)
+    if to is None:
+        shown = getattr(reference, "__forward_arg__", reference)
+        raise DtoRefusal(
+            f"{nests}, but the model {shown} the relation points at is not "
+            "defined; import the module that defines it before reading the DTOs"
+        )
+    declared = to.__dict__.get(FERRO_DTOS)
+    declared = declared if isinstance(declared, dict) else {}
+    reads = [n for n, wrapper in declared.items() if isinstance(wrapper, Read)]
+    fix = (
+        f"name one of its read DTOs: {', '.join(reads)}"
+        if reads
+        else f'declare one in {to.__name__}.{FERRO_DTOS}, as "{to.__name__}Read": '
+        f"Read(lambda {_snake(to.__name__)}: ({_snake(to.__name__)}.id,))"
+    )
+    wrapper = declared.get(target)
+    if wrapper is None:
+        raise DtoRefusal(f"{nests}, but {to.__name__} declares no DTO {target!r}; {fix}")
+    if not isinstance(wrapper, Read):
+        kind = wrapper.kind if isinstance(wrapper, _Wrapper) else "malformed"
+        raise DtoRefusal(
+            f"{nests}, but {target!r} is a {kind} DTO of {to.__name__}, and a "
+            f"nested field carries a saved row out; {fix}"
+        )
+    return to, relation.nullable
+
+
+def nested(model: type[Model], name: str) -> Any:
+    """Return a nested read field's definition, which refuses a relation nothing loaded.
+
+    A generated read class types a nested relation as the related model's
+    read DTO and points it at the model through this call. A forward
+    relation nothing loaded reads as an instance holding only its key; the
+    field refuses it with `InstanceNotLoaded`, so a read DTO never carries a
+    relation with only its key.
+
+    Args:
+        model: The model that declares the relation.
+        name: The relation's name on the model.
+
+    Returns:
+        A `FieldInfo` with no default whose validator raises
+            `InstanceNotLoaded` for an unloaded instance.
+
+    Raises:
+        KeyError: `model` has no relation called `name`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from typing import Annotated
+
+        from pydantic import BaseModel, ConfigDict
+
+        from ferro import Field, Forward, Model, Relation
+        from ferro.dto import nested
+
+
+        class Writer(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            name: str
+
+
+        class Article(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            writer_id: int = Field(foreign_key=Writer)
+
+            writer: Relation[Writer] = Forward("writer_id")
+
+
+        class WriterRead(BaseModel):
+            model_config = ConfigDict(from_attributes=True)
+
+            name: str
+
+
+        class ArticleRead(BaseModel):
+            model_config = ConfigDict(from_attributes=True)
+
+            writer: Annotated[WriterRead, nested(Article, "writer")]
+
+
+        read = ArticleRead.model_validate({"writer": {"name": "Ada"}})
+        assert read.writer.name == "Ada"
+        ```
+    """
+    model.__ferro_relations__[name]
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[Any, BeforeValidator(_refuse_unloaded), PydanticField()]
+    return FieldInfo.from_annotation(annotated)
+
+
+def _refuse_unloaded(value: Any) -> Any:
+    from .models import Model
+
+    if isinstance(value, Model):
+        require_loaded(value)
+    return value
 
 
 def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
