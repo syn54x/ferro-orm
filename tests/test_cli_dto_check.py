@@ -183,7 +183,9 @@ def test_a_changed_constraint_or_default_value_needs_no_new_file(
 
 # -- error paths -------------------------------------------------------------------
 
-RELATION = "    author_id: int = Field(foreign_key=Author)\n\n    author: Relation[Author]"
+RELATION = (
+    "    author_id: int = Field(foreign_key=Author)\n\n    author: Relation[Author]"
+)
 NULLABLE_RELATION = (
     "    author_id: int | None = Field(default=None, foreign_key=Author)\n\n"
     "    author: Relation[Author | None]"
