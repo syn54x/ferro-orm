@@ -13,6 +13,7 @@ the instance as it was.
 """
 
 import re
+from enum import StrEnum
 from types import SimpleNamespace
 
 import pytest
@@ -223,7 +224,7 @@ def test_patch_refuses_what_an_update_may_not_change(name, message):
     assert _state(article) == before
 
 
-def test_a_reverse_relation_is_refused_naming_the_column_to_set():
+def test_a_reverse_relation_is_refused_naming_the_fix():
     m = _declare()
     author = m.Author(id=1, name="Ada")
 
@@ -234,3 +235,90 @@ def test_a_reverse_relation_is_refused_naming_the_column_to_set():
         "patch() cannot write Author.articles, a relation: patch sends "
         "columns only. Drop 'articles' from the sent fields."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_patching_an_input_clears_the_generated_column_until_the_save(db_url):
+    m = await _seed(db_url)
+    async with engines.session():
+        article = await m.Article.get(1)
+        assert article.spread == 10
+
+        sent = article.patch({"low": 4})
+        assert article.__dict__["spread"] is None
+
+        await article.save(only=sent)
+        assert article.spread == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_patching_the_key_column_drops_the_cached_relation(db_url):
+    m = await _seed(db_url)
+    async with engines.session():
+        grace = await m.Author.create(name="Grace")
+        article = await (
+            m.Article.where(lambda article: article.id == 1)
+            .include(lambda article: article.author)
+            .first()
+        )
+        assert article.author.name == "Ada"
+
+        article.patch({"author_id": grace.id})
+
+        assert article.author.id == grace.id
+        assert article.author.name == "Grace"
+
+
+class TicketStatus(StrEnum):
+    __ferro_retired_labels__ = frozenset({"canceled"})
+    OPEN = "open"
+    CANCELED = "canceled"
+
+
+async def _seed_canceled_ticket(db_url: str) -> type[Model]:
+    """Ticket 1 holds the retired label "canceled", written before it retired."""
+
+    class Ticket(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        status: TicketStatus = TicketStatus.OPEN
+        note: str = ""
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Ticket.model_construct(
+            id=1, status=TicketStatus.CANCELED, note="a"
+        ).save()
+    return Ticket
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_an_unsent_column_keeps_its_stored_retired_label(db_url):
+    Ticket = await _seed_canceled_ticket(db_url)
+    async with engines.session():
+        ticket = await Ticket.get(1)
+
+        await ticket.save(only=ticket.patch({"note": "b"}))
+    async with engines.session():
+        again = await Ticket.get(1)
+        assert (again.status, again.note) == (TicketStatus.CANCELED, "b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("label", [TicketStatus.CANCELED, "canceled"])
+async def test_a_sent_retired_label_is_refused(db_url, label):
+    Ticket = await _seed_canceled_ticket(db_url)
+    async with engines.session():
+        ticket = await Ticket.get(1)
+        before = _state(ticket)
+
+        with pytest.raises(ValidationError) as refused:
+            ticket.patch({"status": label, "note": "b"})
+
+        assert [error["type"] for error in refused.value.errors()] == [
+            "retired_enum_label"
+        ]
+        assert _state(ticket) == before

@@ -51,6 +51,7 @@ from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
 from .metaclass import (
+    WRITTEN_COLUMNS,
     ModelMetaclass,
     forward_spec,
     generated_refusal,
@@ -863,17 +864,25 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         if not values:
             return frozenset()
         generated = model_cls.__ferro_generated__
-        # The constructor validates the row and refuses a generated column.
+        # A generated column holds what the database computed, or None once an
+        # input changed, so it validates as its default.
         row = {
             name: self.__dict__[name]
             for name in model_cls.model_fields
             if name in self.__dict__ and name not in generated
         }
-        validated = model_cls.model_validate(row | values).__dict__
+        # As `BaseModel.__init__` validates, since a custom `__init__` drops
+        # the context that says only the sent columns are written.
+        validated = model_cls.__new__(model_cls)
+        model_cls.__pydantic_validator__.validate_python(
+            row | values,
+            self_instance=validated,
+            context={WRITTEN_COLUMNS: frozenset(values)},
+        )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
         for name in values:
-            self.__dict__[name] = validated[name]
+            self.__dict__[name] = validated.__dict__[name]
         self.__pydantic_fields_set__.update(values)
         for name, inputs in generated.items():
             if not inputs.isdisjoint(values):
