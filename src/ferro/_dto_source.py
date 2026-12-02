@@ -317,7 +317,10 @@ def _import_order(line: str) -> tuple[str, str]:
 
 
 def _shown(annotation: Any) -> str:
-    return getattr(annotation, "__name__", None) or repr(annotation)
+    """A type as a person wrote it: `list[...]` in full, a class by its name."""
+    if typing.get_origin(annotation) is None and isinstance(annotation, type):
+        return annotation.__name__
+    return repr(annotation).replace("typing.", "")
 
 
 class _Unwritable(Exception):

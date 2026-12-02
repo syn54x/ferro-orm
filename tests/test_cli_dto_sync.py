@@ -391,7 +391,8 @@ def test_a_type_with_annotated_metadata_inside_is_refused_naming_the_fix(
     code, _, err = sync(capsys)
 
     assert code == 1
-    assert "Article.ranks" in err and "`type PositiveInt = " in err
+    assert "Article.ranks" in err and "list[Annotated[int, Gt(gt=0)]]" in err
+    assert "`type PositiveInt = " in err
     assert not (project / "articles_dtos.py").exists()
 
 
