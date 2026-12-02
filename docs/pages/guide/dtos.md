@@ -178,7 +178,7 @@ title
 
 Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Each sent field is held to its field's rules: its type, its constraints and its field validators. A field you did not send keeps its stored value unchecked, so a row saved before you tightened `max_length` can still be patched. Every model validator sees the whole row, so one that compares two fields runs on a partial update too. When validation fails, the instance is left as it was.
 
-A field sent on an update DTO already passed its field's rules when the DTO was built, so `patch` runs only the field validators the DTO left to the model. A validator that transforms a value, such as one that hashes a password, then runs once whether the change comes as a DTO or as a mapping.
+A field sent on an update DTO already ran its field validators when the DTO was built, so `patch` does not run them again; it still checks the field's type and constraints, since the DTO may have changed after it was built. A validator that transforms a value, such as one that hashes a password, then runs once whether the change comes as a DTO or as a mapping.
 
 `patch` takes an update DTO, whose fields that were set are the ones sent, or a plain mapping of column names to values, so a job or a command patches a row the same way a route does. It refuses a name an update may not change: a relation, the primary key, a generated column, a frozen field or a name that is no column:
 

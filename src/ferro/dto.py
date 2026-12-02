@@ -774,7 +774,7 @@ def _column(
         name=name,
         annotation=field_info.annotation,
         field=field_info,
-        validators=tuple(_carried_validators(model, name)),
+        validators=tuple(carried_validators(model, name)),
         left_to_model=tuple(_validators_left_to_model(model, name)),
     )
 
@@ -915,7 +915,7 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
         for item in model.model_fields[name].metadata
         if not isinstance(item, FerroField)
     ]
-    for validator in _carried_validators(model, name).values():
+    for validator in carried_validators(model, name).values():
         info = validator.info
         if info.mode == "after":
             metadata.append(AfterValidator(validator.func))
@@ -929,13 +929,22 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
     return metadata
 
 
-def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
-    """The model's `@field_validator`s over the field that a write or update field runs, by method name.
+def carried_validators(model: type[Model], name: str) -> dict[str, Any]:
+    """Return the model's `@field_validator`s over a field that a write or update DTO runs.
 
     A validator that takes no `info` argument reads the value alone, so a
     DTO field runs it as the model would. One that takes `info` may read
     other fields through `info.data`, which a DTO does not hold, so it is
-    left to the model, which runs it on the whole row.
+    left to the model, which runs it on the whole row. `Model.patch` and
+    `Model.from_dto` skip these for a value a generated DTO carried.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        Each such validator's pydantic decorator, by method name, in the
+            order the model declares them.
     """
     return {
         key: validator

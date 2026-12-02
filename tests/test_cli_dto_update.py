@@ -268,7 +268,7 @@ class Account(Model):
 
     id: int | None = Field(default=None, primary_key=True)
     password: str = ""
-    starts: int = 0
+    starts: int = Field(default=0, ge=0)
     ends: int = 10
 
     @field_validator("password")
@@ -318,6 +318,41 @@ def test_patch_runs_the_validator_left_to_the_model_on_the_whole_row(
         account.patch(AccountUpdate(ends=2))
     assert account.patch(AccountUpdate(ends=4)) == {"ends"}
     assert account.ends == 4
+
+
+def _changed_after_validation(AccountUpdate: type) -> object:
+    update = AccountUpdate(starts=1)
+    update.starts = "abc"
+    return update
+
+
+def _built_without_validation(AccountUpdate: type) -> object:
+    return AccountUpdate.model_construct(starts=-1)
+
+
+def _subclass_retyping_the_field(AccountUpdate: type) -> object:
+    class Loose(AccountUpdate):
+        starts: str | None = None
+
+    return Loose(starts="abc")
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_changed_after_validation, _built_without_validation, _subclass_retyping_the_field],
+    ids=["assigned-after-validation", "model-construct", "subclass"],
+)
+def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
+    accounts: tuple[type, type], build
+):
+    Account, AccountUpdate = accounts
+    account = Account(id=1, starts=3)
+
+    with pytest.raises(ValidationError) as refused:
+        account.patch(build(AccountUpdate))
+
+    assert [error["loc"] for error in refused.value.errors()] == [("starts",)]
+    assert account.starts == 3
 
 
 def test_a_carried_validator_runs_once_whether_patch_gets_a_dto_or_a_mapping(

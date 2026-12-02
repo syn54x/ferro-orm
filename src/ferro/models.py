@@ -50,7 +50,7 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
-from ._patch import PatchPlan, validate_patch
+from ._patch import PatchPlan, generated_dto_kind, validate_patch
 from .metaclass import (
     ModelMetaclass,
     clear_stale_generated,
@@ -173,20 +173,6 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             f"{where}: {model} is a frozen model, whose instances never change. "
             f"Drop frozen=True from {model}'s model_config to patch its rows."
         )
-
-
-def _validated_by_dto(model_cls: type, sent: object) -> bool:
-    """Whether `sent` is a write or update DTO `ferro dto sync` wrote for `model_cls`."""
-    marker = getattr(type(sent), "__ferro_dto__", None)
-    if not (isinstance(marker, tuple) and len(marker) == 2):
-        return False
-    model, name = marker
-    declared = model_cls.__dict__.get("__ferro_dtos__")
-    wrapper = declared.get(name) if isinstance(declared, dict) else None
-    return model is model_cls and getattr(wrapper, "kind", None) in (
-        "write",
-        "update",
-    )
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -851,8 +837,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         not sent keeps its stored value unchecked, so a row saved before a
         rule was tightened can still be patched. Every model validator sees
         the whole row. A field sent on a write or update DTO that `ferro dto
-        sync` wrote for this model already passed its rules on the DTO, so
-        only the field validators the DTO leaves to the model run again.
+        sync` wrote for this model has its type and constraints checked
+        again, since the DTO may have changed after it was built, but the
+        field validators the DTO already ran are not run twice.
 
         On success the sent fields are set and the instance stays saved; on
         any refusal it is left as it was. Write the change with
@@ -894,7 +881,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             values = {name: getattr(sent, name) for name in sent.model_fields_set}
         else:
             values = dict(sent)
-        from_dto = frozenset(values) if _validated_by_dto(model_cls, sent) else ()
+        carried_by_dto = generated_dto_kind(model_cls, sent) in ("write", "update")
+        from_dto = frozenset(values) if carried_by_dto else ()
         for name in sorted(values):
             _refuse_patch_name(model_cls, name)
         if not values:
