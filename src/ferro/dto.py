@@ -624,7 +624,7 @@ def _column(
             f"drop frozen=True from {model.__name__}'s model_config to update "
             "its rows"
         )
-    spec =model.__ferro_columns__.get(name)
+    spec = model.__ferro_columns__.get(name)
     secret = getattr(spec, "secret_class", None)
     if wrapper.kind == "read" and secret is not None:
         raise DtoRefusal(
