@@ -4,10 +4,15 @@ A model lists its read, write and update DTOs as wrappers around a column
 lambda. `resolve` turns that declaration into `Dto` values and raises every
 refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
+
+A class `ferro dto sync` writes points at the model through `column` and
+`config`, so each field's rules and the model's settings are read from the
+model when the generated file is imported.
 """
 
 from __future__ import annotations
 
+import copy
 import difflib
 import keyword
 from collections.abc import Callable, Mapping
@@ -15,9 +20,16 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    ConfigDict,
+    PlainValidator,
+    WrapValidator,
+)
 from pydantic.fields import FieldInfo
 
-from .base import ForwardRelation
+from .base import FerroField, ForwardRelation
 from .columns import retired_clause
 from .query.nodes import _row_name, _snake
 
@@ -31,6 +43,19 @@ DtoKind = Literal["read", "write", "update"]
 """What a DTO carries: a saved row out, a new row in, or a change to a row."""
 
 
+class DtoRefusal(TypeError):
+    """A refused DTO declaration, or a DTO `ferro dto sync` cannot write.
+
+    Its message names the model, the DTO and the fix. `ferro dto sync`
+    prints it as a refusal; any other error from a models module keeps its
+    traceback.
+    """
+
+
+class _Misuse(TypeError):
+    """The column lambda did more than read a column, which `_Listed` refuses."""
+
+
 @dataclass(frozen=True)
 class _Wrapper:
     columns: Callable[[Any], tuple[Any, ...]]
@@ -41,7 +66,7 @@ class _Wrapper:
     def __post_init__(self) -> None:
         if not callable(self.columns):
             name = type(self).__name__
-            raise TypeError(
+            raise DtoRefusal(
                 f"{name}() takes a lambda that lists columns, as "
                 f"{name}(lambda article: (article.id, article.title)), "
                 f"not {type(self.columns).__name__}"
@@ -61,7 +86,7 @@ class Read(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -99,7 +124,7 @@ class Write(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -137,7 +162,7 @@ class Update(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -204,10 +229,10 @@ class _Listed:
     def __getattr__(self, item: str) -> Any:
         if item.startswith("__"):
             raise AttributeError(item)
-        raise TypeError(f"reads {item!r} on the column {self._column!r}")
+        raise _Misuse(f"reads {item!r} on the column {self._column!r}")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        raise TypeError(f"calls the column {self._column!r}")
+        raise _Misuse(f"calls the column {self._column!r}")
 
 
 class _Row:
@@ -230,7 +255,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         class body declares none.
 
     Raises:
-        TypeError: The declaration is malformed, or a DTO lists a column its
+        DtoRefusal: The declaration is malformed, or a DTO lists a column its
             kind may not carry. The message names the model, the DTO and the
             column, and says what to do.
     """
@@ -239,7 +264,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         return {}
     owner = f"{model.__name__}.{FERRO_DTOS}"
     if not isinstance(declared, dict):
-        raise TypeError(
+        raise DtoRefusal(
             f"{owner} must be a dict from DTO class name to Read, Write or "
             f"Update, not {type(declared).__name__}"
         )
@@ -251,7 +276,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             or not name.isidentifier()
             or keyword.iskeyword(name)
         ):
-            raise TypeError(
+            raise DtoRefusal(
                 f"{owner} has the key {name!r}: key each DTO by its class name, "
                 f"a Python identifier that is not a keyword, such as "
                 f"'{model.__name__}Read'"
@@ -262,7 +287,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
                 if callable(wrapper)
                 else _snake(model.__name__)
             )
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where} is {type(wrapper).__name__}: wrap the column lambda in "
                 f"Read, Write or Update, as Read(lambda {row}: ({row}.id,))"
             )
@@ -284,8 +309,8 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
     shape = f"lambda {row}: ({row}.id, {row}.title)"
     try:
         listed = wrapper.columns(_Row())
-    except TypeError as refusal:
-        raise TypeError(
+    except _Misuse as refusal:
+        raise DtoRefusal(
             f"{where}: the lambda {refusal}; list each column bare, as {shape}"
         ) from None
     if not isinstance(listed, tuple):
@@ -294,19 +319,19 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
             if isinstance(listed, _Listed)
             else type(listed).__name__
         )
-        raise TypeError(
+        raise DtoRefusal(
             f"{where}: the lambda returns {returned}; return a tuple of columns, "
             f"as {shape}, or ({row}.id,) for one"
         )
     names = []
     for item in listed:
         if not isinstance(item, _Listed):
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where}: the lambda lists {item!r}, which is no column; list "
                 f"each column as an attribute of {row}, as {shape}"
             )
         if item._column in names:
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where}: the lambda lists {row}.{item._column} twice; list "
                 "each column once"
             )
@@ -322,12 +347,12 @@ def _column(
     drop = f"remove {row}.{name} from the {type(wrapper).__name__} lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
     if relation is not None:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a relation, not a column: "
             + _relation_fix(relation, wrapper, name, row, drop)
         )
     if name in model.__ferro_retired_names__:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}.{retired_clause(model, name)} "
             f"Remove {row}.{name} from the {type(wrapper).__name__} lambda."
         )
@@ -336,26 +361,26 @@ def _column(
         columns = list(model.model_fields)
         close = difflib.get_close_matches(name, columns, n=1)
         hint = f" Did you mean {row}.{close[0]}?" if close else ""
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, but {model.__name__} has no column {name!r}.{hint} "
             f"List one of its columns: {', '.join(columns)}"
         )
     if wrapper.kind != "read" and name in model.__ferro_generated__:
         inputs = ", ".join(sorted(model.__ferro_generated__[name]))
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a generated column the database computes from {inputs}, "
             f"which a client cannot set: {drop}, and list it in a Read DTO to "
             "send it out"
         )
     if wrapper.kind == "update" and name == model.__ferro_pk__:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
         )
     spec = model.__ferro_columns__.get(name)
     secret = getattr(spec, "secret_class", None)
     if wrapper.kind == "read" and secret is not None:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
             f"as stars in place of its value: {drop}"
         )
@@ -385,3 +410,128 @@ def _relation_fix(
             f'related model>"}}), or list its foreign-key column {foreign_key}'
         )
     return f"list its foreign-key column {foreign_key} instead"
+
+
+_INPUT_VALIDATOR_MODES: dict[
+    str, type[BeforeValidator] | type[PlainValidator] | type[WrapValidator]
+] = {
+    "before": BeforeValidator,
+    "plain": PlainValidator,
+    "wrap": WrapValidator,
+}
+
+
+def column(model: type[Model], name: str) -> Any:
+    """Return a model field's definition with its database options left behind.
+
+    A generated DTO class points each field at the model through this call,
+    so a constraint, a default, an `Annotated` validator or serializer, or a
+    `@field_validator` the model has over the field (one from a mixin
+    included) is read from the model when the generated file is imported.
+    A required field uses it inside `Annotated`, a defaulted one as the
+    default. A model validator is never carried.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        A copy of the model's `FieldInfo` for the field, without the
+            options `Field()` keeps for the database, and with the model's
+            field validators over it appended.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from typing import Annotated
+
+        from pydantic import BaseModel
+
+        from ferro import Field, Model
+        from ferro.dto import column
+
+
+        class Article(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            title: str = Field(unique=True, max_length=120)
+            tags: list[str] = Field(default_factory=list)
+
+
+        class ArticleWrite(BaseModel):
+            title: Annotated[str, column(Article, "title")]
+            tags: list[str] = column(Article, "tags")
+
+
+        schema = ArticleWrite.model_json_schema()["properties"]["title"]
+        assert schema == {"maxLength": 120, "title": "Title", "type": "string"}
+        assert ArticleWrite(title="On sorting").tags == []
+        ```
+    """
+    declared = model.model_fields[name]
+    carried = copy.copy(declared)
+    carried.metadata = [
+        item for item in declared.metadata if not isinstance(item, FerroField)
+    ]
+    for validator in model.__pydantic_decorators__.field_validators.values():
+        info = validator.info
+        if name not in info.fields and "*" not in info.fields:
+            continue
+        if info.mode == "after":
+            carried.metadata.append(AfterValidator(validator.func))
+        else:
+            carried.metadata.append(
+                _INPUT_VALIDATOR_MODES[info.mode](
+                    validator.func,
+                    json_schema_input_type=info.json_schema_input_type,
+                )
+            )
+    return carried
+
+
+def config(model: type[Model], **settings: Any) -> ConfigDict:
+    """Return a model's own Pydantic settings for a DTO class, with `settings` over them.
+
+    A generated DTO class takes its `model_config` from here, so a setting
+    the model declares, such as `str_strip_whitespace=True`, treats a DTO's
+    input as it treats the model's. The four settings every Ferro model
+    carries (`from_attributes`, `use_attribute_docstrings`,
+    `arbitrary_types_allowed` and `extra`) are left out.
+
+    Args:
+        model: The model whose settings to copy.
+        **settings: Settings the DTO's kind sets over the copy, such as
+            `extra="forbid"` for a write DTO.
+
+    Returns:
+        The model's settings without the four, updated with `settings`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from pydantic import ConfigDict
+
+        from ferro import Field, Model
+        from ferro.dto import config
+
+
+        class Article(Model):
+            model_config = ConfigDict(str_strip_whitespace=True)
+
+            id: int | None = Field(default=None, primary_key=True)
+
+
+        assert config(Article, extra="forbid") == {
+            "str_strip_whitespace": True,
+            "extra": "forbid",
+        }
+        ```
+    """
+    from .models import Model
+
+    own = {
+        key: value
+        for key, value in model.model_config.items()
+        if key not in Model.model_config
+    }
+    return ConfigDict(**{**own, **settings})
