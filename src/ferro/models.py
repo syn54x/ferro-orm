@@ -51,6 +51,7 @@ from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
 from .metaclass import (
+    WRITTEN_COLUMNS,
     ModelMetaclass,
     forward_spec,
     generated_refusal,
@@ -126,6 +127,40 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
     if not model_cls.model_fields[spec.fk_column].is_required():
         refusal += f", or set {instance}.{name} = {name} on the instance"
     raise TypeError(refusal)
+
+
+def _refuse_patch_name(model_cls: type, name: str) -> None:
+    """Refuse a name `patch()` may not write, naming its fix."""
+    where = f"patch() cannot write {model_cls.__name__}.{name}"
+    forward = model_cls.__ferro_relation_specs__
+    if name in forward:
+        raise TypeError(
+            f"{where}, a relation. Send its foreign-key column, "
+            f"{forward[name].fk_column}, instead."
+        )
+    if name in model_cls.__ferro_relations__:
+        raise TypeError(
+            f"{where}, a relation: patch sends columns only. "
+            f"Drop {name!r} from the sent fields."
+        )
+    if name == model_cls.__ferro_pk__:
+        raise TypeError(
+            f"{where}, the primary key: patch never changes a row's key. "
+            f"Drop {name!r} from the sent fields."
+        )
+    inputs = model_cls.__ferro_generated__.get(name)
+    if inputs is not None:
+        raise TypeError(
+            f"{where}: it is a generated column the database computes from "
+            f"{', '.join(sorted(inputs))}. Send those columns instead."
+        )
+    if name not in model_cls.model_fields:
+        reason = (
+            "it is retired in this release"
+            if name in model_cls.__ferro_retired_names__
+            else "the model has no such column"
+        )
+        raise TypeError(f"{where}: {reason}. Drop {name!r} from the sent fields.")
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -780,6 +815,80 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             _core_evict_instance(name, str(pk_val), route)
             # The instance is transient again: a later save() re-INSERTs.
             _set_persisted(self, False)
+
+    def patch(self, sent: Mapping[str, Any] | BaseModel) -> frozenset[str]:
+        """Apply a partial update to the instance, validated as a whole row.
+
+        The sent fields are merged into the instance's current values and the
+        result is validated through the model, so every field and model
+        validator sees a complete row. On success the sent fields are set and
+        the instance stays saved; on any refusal it is left as it was. Write
+        the change with `await instance.save(only=sent)`; an empty result
+        needs no save.
+
+        Args:
+            sent: Column names mapped to their new values, or a Pydantic
+                object, such as an update DTO, whose fields that were set are
+                sent.
+
+        Returns:
+            The names sent, fit to pass as `save(only=...)`.
+
+        Raises:
+            InstanceNotLoaded: The instance is unloaded; load it with
+                `.load()` first.
+            TypeError: A sent name is a relation, the primary key, a
+                generated column or no column of the model; the message
+                names the field and the fix.
+            ValidationError: The row with the sent fields merged in does not
+                validate.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            post = await Post.get(2)
+            sent = post.patch({"views": 1000})
+            await post.save(only=sent)
+
+            assert sent == {"views"}
+            assert (await Post.get(2)).views == 1000
+            ```
+        """
+        _unloaded.require_loaded(self)
+        model_cls = type(self)
+        if isinstance(sent, BaseModel):
+            values = {name: getattr(sent, name) for name in sent.model_fields_set}
+        else:
+            values = dict(sent)
+        for name in sorted(values):
+            _refuse_patch_name(model_cls, name)
+        if not values:
+            return frozenset()
+        generated = model_cls.__ferro_generated__
+        # A generated column holds what the database computed, or None once an
+        # input changed, so it validates as its default.
+        row = {
+            name: self.__dict__[name]
+            for name in model_cls.model_fields
+            if name in self.__dict__ and name not in generated
+        }
+        # As `BaseModel.__init__` validates, since a custom `__init__` drops
+        # the context that says only the sent columns are written.
+        validated = model_cls.__new__(model_cls)
+        model_cls.__pydantic_validator__.validate_python(
+            row | values,
+            self_instance=validated,
+            context={WRITTEN_COLUMNS: frozenset(values)},
+        )
+        # Set straight into the instance, so no assignment hook validates or
+        # refuses one field against a row the rest of the patch has not reached.
+        for name in values:
+            self.__dict__[name] = validated.__dict__[name]
+        self.__pydantic_fields_set__.update(values)
+        for name, inputs in generated.items():
+            if not inputs.isdisjoint(values):
+                self.__dict__[name] = None
+        prune_cached_relations(self)
+        return frozenset(values)
 
     @classmethod
     def dtos(cls) -> "dict[str, Dto]":
