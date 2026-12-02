@@ -17,7 +17,7 @@ import inspect
 import keyword
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
@@ -678,10 +678,8 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
         for item in model.model_fields[name].metadata
         if not isinstance(item, FerroField)
     ]
-    for validator in model.__pydantic_decorators__.field_validators.values():
+    for validator in _carried_validators(model, name).values():
         info = validator.info
-        if name not in info.fields and "*" not in info.fields:
-            continue
         if info.mode == "after":
             metadata.append(AfterValidator(validator.func))
         else:
@@ -692,6 +690,105 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
                 )
             )
     return metadata
+
+
+def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
+    """The model's `@field_validator`s over the field, by method name, as a write or update field carries them."""
+    return {
+        key: validator
+        for key, validator in model.__pydantic_decorators__.field_validators.items()
+        if name in validator.info.fields or "*" in validator.info.fields
+    }
+
+
+def fingerprint(dtos: Iterable[Dto]) -> str:
+    """Return a digest of the source `ferro dto sync` writes for `dtos`.
+
+    The digest is taken over the generated file's text apart from its last
+    line, which holds the digest. So it changes exactly when a line of the
+    file would: a DTO's name, kind, model, order or columns, a field's type,
+    whether it is required, a nested target and whether it may be `None`,
+    or the field validators the file says it runs. A constraint or a default
+    value is read from the model at import, so changing one changes no line
+    and needs no new file.
+
+    Args:
+        dtos: The DTOs of one models module, in the order the file lists
+            them.
+
+    Returns:
+        A hex digest, the same in every process for the same declarations.
+
+    Raises:
+        DtoRefusal: A DTO cannot be written as source; the message names
+            the fix.
+    """
+    from ._dto_source import _source_digest
+
+    return _source_digest(list(dtos))
+
+
+def _module_dtos(module_name: str) -> list[Dto]:
+    """Return the DTOs a models module's models declare, in the order its file lists them.
+
+    Args:
+        module_name: The models module's dotted name, such as `articles`.
+
+    Returns:
+        Each registered model of the module in registration order, and each
+            of its DTOs in declaration order; empty when none declares one.
+
+    Raises:
+        DtoRefusal: A declaration is refused; the message names the fix.
+    """
+    from .registry import REGISTRY
+
+    return [
+        dto
+        for model in REGISTRY.models().values()
+        if isinstance(model, type) and model.__module__ == module_name
+        for dto in resolve(model).values()
+    ]
+
+
+def require_current(module_name: str, fingerprint: str) -> None:
+    """Refuse a generated file whose models' DTOs no longer give its fingerprint.
+
+    `ferro dto sync` ends each generated file with this call, so a class
+    written from an older declaration never serves a request.
+
+    Args:
+        module_name: The models module the file was written from.
+        fingerprint: What [`fingerprint`][ferro.dto.fingerprint] gave the
+            module's DTOs when the file was written.
+
+    Raises:
+        ImportError: The module's DTOs changed since the file was written,
+            or it declares none any more; the message names the file and
+            `ferro dto sync`.
+    """
+    from ._dto_source import _dtos_path
+
+    dtos = _module_dtos(module_name)
+    if dtos and _fingerprint_of(dtos) == fingerprint:
+        return
+    generated = _dtos_path(module_name)
+    if not dtos:
+        raise ImportError(
+            f"{generated} was written from the DTOs declared in {module_name}, "
+            f"which declares none any more; run `ferro dto sync`, which removes "
+            f"{generated}, and stop importing it"
+        )
+    declaring = ", ".join(sorted({dto.model.__name__ for dto in dtos}))
+    raise ImportError(
+        f"{generated} is stale: the DTOs declared in {module_name} (on "
+        f"{declaring}) changed since it was written; run `ferro dto sync` to "
+        f"write it again"
+    )
+
+
+_fingerprint_of = fingerprint
+"""`fingerprint`, for `require_current`, whose parameter takes the name."""
 
 
 _FIELD_ATTRIBUTES = tuple(

@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import builtins
 import enum
+import hashlib
+import re
 import sys
 import types
 import typing
@@ -37,9 +39,10 @@ from .dto import (
     Dto,
     DtoColumn,
     DtoRefusal,
+    _carried_validators,
+    _module_dtos,
     _nested_target,
     _read_type,
-    resolve,
 )
 
 if TYPE_CHECKING:
@@ -77,20 +80,96 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
         DtoRefusal: A declaration is refused, or two DTOs of one module would
             share a class name; the message names the fix.
     """
-    if not settings.databases:
-        settings.database()  # raises the refusal that says where it searched
-    models: list[Any] = []
-    for database in settings.databases.values():
-        models.extend(m for m in database.import_models() if m not in models)
-    by_module: dict[str, list[Dto]] = {}
-    for model in models:
-        declared = resolve(model)
-        if declared:
-            by_module.setdefault(model.__module__, []).extend(declared.values())
     return {
         _dtos_path(module): render_module(module, dtos)
-        for module, dtos in by_module.items()
+        for module, dtos in _declared(settings).items()
+        if dtos
     }
+
+
+def leftover_files(settings: FerroSettings) -> list[Path]:
+    """Return each generated file whose models module declares no DTO any more.
+
+    A file is generated when its first line is the one `ferro dto sync`
+    writes; a hand-written `<module>_dtos.py` beside the module is never
+    one.
+
+    Args:
+        settings: The project configuration that names the models modules.
+
+    Returns:
+        The paths `ferro dto sync` removes, sorted.
+
+    Raises:
+        SettingsError: No config file was found, or a database's models
+            cannot be imported.
+        DtoRefusal: A declaration is refused; the message names the fix.
+    """
+    paths = (
+        _dtos_path(module)
+        for module, dtos in _declared(settings).items()
+        if not dtos and getattr(sys.modules.get(module), "__file__", None)
+    )
+    return sorted(path for path in paths if _is_generated(path))
+
+
+def pending_files(settings: FerroSettings) -> dict[Path, str]:
+    """Return each generated file that differs from what `ferro dto sync` writes, and why.
+
+    Nothing is written, and no generated file is imported.
+
+    Args:
+        settings: The project configuration that names the models modules.
+
+    Returns:
+        Each such path, sorted, mapped to the reason: missing, stale (its
+            models changed since it was written), edited, or a leftover of
+            a module that declares no DTO.
+
+    Raises:
+        SettingsError: No config file was found, or a database's models
+            cannot be imported.
+        DtoRefusal: A declaration is refused; the message names the fix.
+    """
+    pending: dict[Path, str] = {}
+    for path, text in planned_files(settings).items():
+        if not path.is_file():
+            pending[path] = "is missing"
+            continue
+        written = path.read_text(encoding="utf-8", errors="replace")
+        if written == text:
+            continue
+        if _FINGERPRINT.findall(written) != _FINGERPRINT.findall(text):
+            pending[path] = "is stale: its models' DTOs changed since it was written"
+        else:
+            pending[path] = "was edited by hand"
+    for path in leftover_files(settings):
+        pending[path] = "is left over: its models module declares no DTO any more"
+    return dict(sorted(pending.items()))
+
+
+_FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
+"""The call that ends a generated file, holding the fingerprint it was written from."""
+
+
+def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
+    """Every module that holds a configured database's model, or is named as a models module, and its DTOs."""
+    if not settings.databases:
+        settings.database()  # raises the refusal that says where it searched
+    modules: dict[str, None] = {}
+    for database in settings.databases.values():
+        models = database.import_models()
+        modules.update(dict.fromkeys(database.models))
+        modules.update(dict.fromkeys(model.__module__ for model in models))
+    return {module: _module_dtos(module) for module in modules}
+
+
+def _is_generated(path: Path) -> bool:
+    """Whether `path` is a file whose first line is the one `ferro dto sync` writes."""
+    if not path.is_file():
+        return False
+    with path.open(encoding="utf-8", errors="replace") as file:
+        return file.readline().startswith(_HEADER.split("{module}")[0])
 
 
 def render_module(module_name: str, dtos: list[Dto]) -> str:
@@ -108,6 +187,23 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
             or a field's type cannot be written as source; the message names
             the fix.
     """
+    body, require = _source(module_name, dtos)
+    digest = _digest(body)
+    return f'{body}\n\n{_CURRENT_NOTE}{require}("{module_name}", "{digest}")\n'
+
+
+def _source_digest(dtos: list[Dto]) -> str:
+    """The digest of the file `dtos` give, as its last line holds it."""
+    module_name = dtos[0].model.__module__ if dtos else ""
+    return _digest(_source(module_name, dtos)[0])
+
+
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()[:16]
+
+
+def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
+    """The file's text but its last line, and how it spells `require_current`."""
     _refuse_clashing_names(module_name, dtos)
     imports = _Imports(
         {dto.name for dto in dtos}
@@ -121,15 +217,21 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
+    require = imports.need("ferro.dto", "require_current")
     late = imports.render_late()
-    return "\n\n".join(
+    body = "\n\n".join(
         [
             _HEADER.format(module=module_name) + "\n" + imports.render(),
             *classes,
             *([_LATE_NOTE + late] if late else []),
         ]
     )
+    return body, require
 
+
+_CURRENT_NOTE = """\
+# Refuses this file once sync would write any line above differently.
+"""
 
 _LATE_NOTE = """\
 # Imported after the classes, so two generated files whose read DTOs nest
@@ -146,6 +248,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
+        *_validators_note(dto),
         "",
     ]
     for column in dto.columns:
@@ -170,6 +273,20 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     for relation, target in dto.nested.items():
         lines.append(f"    {relation}: {_nested_field(dto, relation, target, imports)}")
     return "\n".join(lines) + "\n"
+
+
+def _validators_note(dto: Dto) -> list[str]:
+    """The comment naming the model's field validators a write or update class runs."""
+    if dto.kind == "read":
+        return []
+    carried = [
+        f"{validator} on {column.name}"
+        for column in dto.columns
+        for validator in _carried_validators(dto.model, column.name)
+    ]
+    if not carried:
+        return []
+    return [f"    # Runs {dto.model.__name__}'s field validators: {', '.join(carried)}"]
 
 
 def _nested_field(dto: Dto, relation: str, target: str, imports: _Imports) -> str:
