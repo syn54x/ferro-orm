@@ -265,6 +265,19 @@ def test_patch_refuses_any_column_of_a_frozen_model_and_leaves_it_unchanged():
     assert article.patch({}) == frozenset()
 
 
+def test_a_frozen_field_on_a_frozen_model_is_refused_as_a_frozen_field():
+    class Article(Model):
+        model_config = ConfigDict(frozen=True)
+
+        id: int | None = Field(default=None, primary_key=True)
+        slug: str = Field(frozen=True)
+
+    article = Article(id=1, slug="old")
+
+    with pytest.raises(TypeError, match="Article.slug: it is a frozen field,"):
+        article.patch({"slug": "new"})
+
+
 def test_a_reverse_relation_is_refused_naming_the_fix():
     m = _declare()
     author = m.Author(id=1, name="Ada")

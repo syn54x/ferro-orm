@@ -254,15 +254,19 @@ class _Listed:
     included) reaches `__getattr__` and is refused.
     """
 
-    __slots__ = ("_column",)
+    __slots__ = ("_column", "_row")
 
-    def __init__(self, column: str) -> None:
+    def __init__(self, column: str, row: str) -> None:
         self._column = column
+        self._row = row
 
     def __getattr__(self, item: str) -> Any:
         if item.startswith("__"):
             raise AttributeError(item)
         raise _Misuse(f"reads {item!r} on the column {self._column!r}")
+
+    def __repr__(self) -> str:
+        return f"{self._row}.{self._column}"
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise _Misuse(f"calls the column {self._column!r}")
@@ -308,10 +312,14 @@ for _name, _symbol in _OTHER.items():
 class _Row:
     """The lambda's parameter: each attribute read names one listed column."""
 
+    def __init__(self, row: str) -> None:
+        # Name-mangled, so no column the lambda lists can shadow it.
+        self.__row = row
+
     def __getattr__(self, name: str) -> _Listed:
         if name.startswith("__"):
             raise AttributeError(name)
-        return _Listed(name)
+        return _Listed(name, self.__row)
 
 
 def resolve(model: type[Model]) -> dict[str, Dto]:
@@ -543,7 +551,7 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
     """Run the lambda over a recording row and return the names it lists."""
     shape = f"lambda {row}: ({row}.id, {row}.title)"
     try:
-        listed = wrapper.columns(_Row())
+        listed = wrapper.columns(_Row(row))
     except _Misuse as refusal:
         raise DtoRefusal(
             f"{where}: the lambda {refusal}; list each column bare, as {shape}"

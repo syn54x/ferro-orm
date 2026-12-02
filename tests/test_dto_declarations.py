@@ -306,6 +306,17 @@ def test_an_operator_on_a_column_is_refused_naming_the_column_and_fix(
     assert "_Listed" not in message
 
 
+def test_a_column_prints_as_written_in_the_lambda():
+    Article = _article(
+        {"ArticleRead": Read(lambda article: (article.id, f"{article.title}"))}
+    )
+
+    with pytest.raises(TypeError) as caught:
+        Article.dtos()
+
+    assert "lists 'article.title', which is no column" in str(caught.value)
+
+
 def _frozen_article(dtos: dict, *, model_frozen: bool) -> type[Model]:
     class Article(Model):
         model_config = ConfigDict(frozen=model_frozen)
@@ -350,6 +361,16 @@ def test_an_update_refuses_a_frozen_field_and_any_column_of_a_frozen_model(
         Article.dtos()
 
     assert str(caught.value) == message
+
+
+def test_a_frozen_field_on_a_frozen_model_is_refused_as_a_frozen_field():
+    Article = _frozen_article(
+        {"ArticleUpdate": Update(lambda article: (article.slug,))},
+        model_frozen=True,
+    )
+
+    with pytest.raises(TypeError, match="lists article.slug, a frozen field,"):
+        Article.dtos()
 
 
 @pytest.mark.parametrize("model_frozen", [False, True])
