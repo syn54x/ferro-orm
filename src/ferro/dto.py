@@ -6,8 +6,8 @@ refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
 
 A class `ferro dto sync` writes points at the model through `column` (or
-`update_column`) and `config`, so each field's rules and the model's settings are read from the
-model when the generated file is imported.
+`update_column`) and `config`, so each field's rules and the model's
+settings are read from the model when the generated file is imported.
 """
 
 from __future__ import annotations
@@ -574,11 +574,11 @@ class _NotNull:
         self, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
     ) -> JsonSchemaValue:
         shown = handler(schema)
-        kept = [item for item in shown.get("anyOf", ()) if item != {"type": "null"}]
-        if len(kept) == 1:
-            rest = {key: value for key, value in shown.items() if key != "anyOf"}
-            return {**kept[0], **rest}
-        return shown
+        if {"type": "null"} not in shown.get("anyOf", ()):
+            return shown
+        kept = [item for item in shown["anyOf"] if item != {"type": "null"}]
+        rest = {key: value for key, value in shown.items() if key != "anyOf"}
+        return {**kept[0], **rest} if len(kept) == 1 else {"anyOf": kept, **rest}
 
 
 def _refuse_null(value: Any) -> Any:

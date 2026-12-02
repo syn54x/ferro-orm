@@ -152,3 +152,22 @@ def test_the_json_schema_types_a_non_nullable_field_without_null(ArticleUpdate: 
     }
     assert {"type": "null"} in schema["properties"]["summary"]["anyOf"]
     assert "required" not in schema
+
+
+def test_a_non_nullable_union_keeps_its_members_and_loses_null():
+    from pydantic import BaseModel
+
+    from ferro import Field, Model
+    from ferro.dto import update_column
+
+    class Ticket(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        code: int | str
+
+    class TicketUpdate(BaseModel):
+        code: int | str | None = update_column(Ticket, "code")
+
+    assert TicketUpdate.model_json_schema()["properties"]["code"] == {
+        "anyOf": [{"type": "integer"}, {"type": "string"}],
+        "title": "Code",
+    }
