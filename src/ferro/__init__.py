@@ -25,6 +25,7 @@ from ._core import (
 from .base import DbType, DbTypeToken, FerroField, FerroNullable, varchar
 from . import fn
 from .checks import Check
+from .dto import Read, Update, Write
 from .exceptions import (
     CheckViolationError,
     DataError,
@@ -637,6 +638,9 @@ __all__ = [
     "varchar",
     "Field",
     "Check",
+    "Read",
+    "Write",
+    "Update",
     "fn",
     "RowSecurity",
     "RowPolicy",
