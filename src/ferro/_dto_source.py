@@ -13,7 +13,11 @@ class ArticleWrite(BaseModel):
 The file holds what a type checker reads: each class's name, its fields in
 the lambda's order, their types, and which are required. Every rule is read
 from the model at import, through `ferro.dto.column` (`ferro.dto.update_column`
-in an update class) and `ferro.dto.config`.
+in an update class) and `ferro.dto.config`. A read class checks types only:
+`config(Article, kind="read")` leaves out every setting that constrains or
+changes a value, and each field is required, typed as `ferro.dto` decides
+(no constraint at any depth, the key without `None`), with a serializer on
+the column kept through `ferro.dto.serializers`.
 Its text depends only on the declarations, so a second sync writes the same
 bytes.
 """
@@ -28,7 +32,7 @@ import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .dto import Dto, DtoRefusal, resolve
+from .dto import Dto, DtoColumn, DtoRefusal, _read_type, resolve
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
@@ -42,9 +46,6 @@ _HEADER = """\
 # fmt: off
 # ruff: noqa
 """
-
-_KINDS_WRITTEN = ("write", "update")
-"""The DTO kinds this generator writes a class for."""
 
 _LITERALS = (str, int, bool, bytes, type(None))
 
@@ -96,8 +97,8 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
 
     Raises:
         DtoRefusal: Two DTOs share a class name, a DTO is named as a model,
-            a DTO is of a kind not written yet, or a field's type cannot be
-            written as source; the message names the fix.
+            or a field's type cannot be written as source; the message names
+            the fix.
     """
     _refuse_clashing_names(module_name, dtos)
     imports = _Imports(
@@ -106,7 +107,9 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
             column.name
             for dto in dtos
             for column in dto.columns
-            if dto.kind == "update" or not column.field.is_required()
+            # A read field is annotated only, so it binds no name.
+            if dto.kind == "update"
+            or (dto.kind == "write" and not column.field.is_required())
         }
     )
     classes = [_render_class(dto, imports) for dto in dtos]
@@ -116,27 +119,25 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
 
 
 def _render_class(dto: Dto, imports: _Imports) -> str:
-    if dto.kind not in _KINDS_WRITTEN:
-        raise DtoRefusal(
-            f"{dto.model.__name__}.__ferro_dtos__[{dto.name!r}] is a {dto.kind} "
-            f"DTO, and ferro dto sync does not write {dto.kind} DTOs yet; remove "
-            f"it from __ferro_dtos__ to write the module's write and update DTOs"
-        )
     model = imports.name(dto.model)
     base = imports.need("pydantic", "BaseModel")
     config = imports.need("ferro.dto", "config")
-    column_ = imports.need(
-        "ferro.dto", "update_column" if dto.kind == "update" else "column"
-    )
+    settings = 'kind="read"' if dto.kind == "read" else 'extra="forbid"'
     lines = [
         f"class {dto.name}({base}):",
-        f'    model_config = {config}({model}, extra="forbid")',
+        f"    model_config = {config}({model}, {settings})",
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
         "",
     ]
     for column in dto.columns:
         where = f"{dto.model.__name__}.{column.name}"
+        if dto.kind == "read":
+            lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
+            continue
         annotation = imports.type(column.annotation, where)
+        column_ = imports.need(
+            "ferro.dto", "update_column" if dto.kind == "update" else "column"
+        )
         reference = f'{column_}({model}, "{column.name}")'
         if dto.kind == "update":
             if not _admits_none(column.annotation):
@@ -148,6 +149,17 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
     return "\n".join(lines) + "\n"
+
+
+def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
+    """A read field's source, as `ferro.dto` decides its type and serializers."""
+    annotation, kept = _read_type(dto.model, column.name)
+    serializers = None
+    if kept:
+        helper = imports.need("ferro.dto", "serializers")
+        serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
+    where = f"{dto.model.__name__}.{column.name}"
+    return imports.type(annotation, where, serializers=serializers)
 
 
 def _admits_none(annotation: Any) -> bool:
@@ -219,6 +231,8 @@ class _Imports:
         self._from: dict[str, set[str]] = {}
         self._modules: dict[str, str] = {}
         """Each module read through its name, and how the file spells it."""
+        self._serializers: str | None = None
+        """While a read type is written, the source of its serializers."""
 
     def need(self, module: str, name: str) -> str:
         """Spell `name`, an attribute of the imported `module`."""
@@ -263,8 +277,13 @@ class _Imports:
             self._modules[module] = spelled
         return self._modules[module]
 
-    def type(self, annotation: Any, where: str) -> str:
-        """The source of a field's type, or a refusal that names the field and the fix."""
+    def type(self, annotation: Any, where: str, serializers: str | None = None) -> str:
+        """The source of a field's type, or a refusal that names the field and the fix.
+
+        With `serializers`, the source of a read type's serializers, each
+        `Annotated` form in `annotation` is written with it as its metadata.
+        """
+        self._serializers = serializers
         try:
             return self._type(annotation)
         except _Unwritable as unwritable:
@@ -273,6 +292,8 @@ class _Imports:
                 f"{_shown(annotation)} as source, since {unwritable.reason}; "
                 f"{unwritable.fix}"
             ) from None
+        finally:
+            self._serializers = None
 
     def _type(self, annotation: Any) -> str:
         if annotation is None or annotation is type(None):
@@ -287,6 +308,10 @@ class _Imports:
             return self.name(annotation)
         origin = typing.get_origin(annotation)
         args = typing.get_args(annotation)
+        if origin is typing.Annotated and self._serializers is not None:
+            annotated = self.need("typing", "Annotated")
+            inner = self._type(annotation.__origin__)
+            return f"{annotated}[{inner}, {self._serializers}]"
         if origin is typing.Annotated:
             raise _Unwritable(
                 "its Annotated metadata sits inside the type",

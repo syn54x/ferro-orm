@@ -301,14 +301,8 @@ class Draft(Model):
             ),
             ["draft.titel", "Did you mean draft.title?"],
         ),
-        (
-            TWO_MODELS.format(first="ArticleWrite", second="DraftWrite")
-            .replace("Write(lambda draft", "Read(lambda draft")
-            .replace("import Field, Model, Write", "import Field, Model, Read, Write"),
-            ["'DraftWrite'", "does not write read DTOs yet"],
-        ),
     ],
-    ids=["name-used-twice", "name-of-a-model", "resolver-refusal", "read-dto"],
+    ids=["name-used-twice", "name-of-a-model", "resolver-refusal"],
 )
 def test_sync_refuses_naming_the_fix_and_writes_nothing(
     project: Path, capsys: pytest.CaptureFixture[str], body: str, said: list[str]
@@ -322,6 +316,24 @@ def test_sync_refuses_naming_the_fix_and_writes_nothing(
         assert words in err
     assert "Traceback" not in err + out
     assert not (project / "articles_dtos.py").exists()
+
+
+def test_sync_writes_a_read_dto_beside_a_write_dto(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(
+        project,
+        TWO_MODELS.format(first="ArticleWrite", second="DraftRead")
+        .replace("Write(lambda draft", "Read(lambda draft")
+        .replace("import Field, Model, Write", "import Field, Model, Read, Write"),
+    )
+
+    code, _, err = sync(capsys)
+
+    assert code == 0, err
+    dtos = importlib.import_module("articles_dtos")
+    assert dtos.DraftRead.model_config["from_attributes"] is True
+    assert dtos.ArticleWrite.model_config["extra"] == "forbid"
 
 
 TYPES = """

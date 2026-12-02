@@ -15,6 +15,8 @@ from __future__ import annotations
 import difflib
 import inspect
 import keyword
+import types
+import typing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -26,7 +28,9 @@ from pydantic import (
     ConfigDict,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
+    PlainSerializer,
     PlainValidator,
+    WrapSerializer,
     WrapValidator,
 )
 from pydantic import Field as PydanticField
@@ -628,17 +632,264 @@ def _refuse_null(value: Any) -> Any:
     return value
 
 
-def config(model: type[Model], **settings: Any) -> ConfigDict:
+def serializers(model: type[Model], name: str) -> Any:
+    """Return the serializers in a model field's `Annotated` metadata, and nothing else.
+
+    A generated read class types a field whose metadata holds a serializer
+    `Annotated[<type>, serializers(Model, "name")]`, so the value is sent
+    the way the model sends it. No constraint, validator or default comes
+    with it: a read DTO checks types only.
+
+    Args:
+        model: The model that declares the field.
+        name: The field's name on the model.
+
+    Returns:
+        A `FieldInfo` holding only the field's `PlainSerializer` and
+            `WrapSerializer` items, wherever they sit in its read type, with
+            no default.
+
+    Raises:
+        KeyError: `model` has no field called `name`.
+        DtoRefusal: The field's type cannot be a read type, such as one
+            holding two different serializers; the message names the fix.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from decimal import Decimal
+        from typing import Annotated
+
+        from pydantic import BaseModel, PlainSerializer
+
+        from ferro import Field, Model
+        from ferro.dto import serializers
+
+
+        class Invoice(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            total: Annotated[Decimal, PlainSerializer(str)] = Field(gt=0)
+
+
+        class InvoiceRead(BaseModel):
+            total: Annotated[Decimal, serializers(Invoice, "total")]
+
+
+        assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
+        ```
+    """
+    _, kept = _read_type(model, name)
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[Any, *kept, PydanticField()]
+    return FieldInfo.from_annotation(annotated)
+
+
+_SERIALIZERS = (PlainSerializer, WrapSerializer)
+
+
+def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
+    """Return the type a read DTO gives a column, and the serializers it keeps.
+
+    The one decision of what a read field checks: the column's type with
+    every constraint and validator left behind, at any depth (on the field,
+    inside a `type` alias, inside a container or an alias's argument), and
+    the key without `None`. A `type` alias keeps its name only when its
+    expansion, arguments substituted, already is that read type. Each
+    serializer stays where it sat, in an `Annotated` the generated file
+    writes with `serializers(Model, "name")`.
+
+    Raises:
+        DtoRefusal: The type cannot be written as a read type; the message
+            names the fix.
+    """
+    declared = model.model_fields[name]
+    where = f"{model.__name__}.{name}"
+    read = _type_only(declared.annotation, where, frozenset(), set())
+    on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
+    if on_field:
+        read = Annotated[read, *on_field]
+    if name == model.__ferro_pk__:
+        read = _without_none(read, where)
+    found = _serializer_sets(read)
+    if any(serializers != found[0] for serializers in found):
+        raise DtoRefusal(
+            f"{where}: the field's type {declared.annotation!r} holds two "
+            "different serializers, and a read DTO names one set of serializers "
+            "per field; give each its own `type` statement that holds the "
+            "serializer and no constraint, as `type Money = Annotated[Decimal, "
+            "PlainSerializer(str)]`, and use those names in the field's type"
+        )
+    return read, found[0] if found else ()
+
+
+def _type_only(
+    annotation: Any, where: str, seen: frozenset[Any], recursed: set[Any]
+) -> Any:
+    """`annotation` with every `Annotated` item but a serializer left behind, at any depth.
+
+    A `type` alias, generic or not, is expanded with its arguments; it is
+    returned by name only when nothing in the expansion was left behind.
+    """
+    alias, args = _alias(annotation)
+    if alias is not None:
+        if alias in seen:
+            recursed.add(alias)
+            return annotation
+        inside = seen | {alias}
+        defaults = [
+            param.__default__
+            for param in alias.__type_params__[len(args) :]
+            if param.has_default()
+        ]
+        if all(
+            _type_only(part, where, inside, recursed) == part
+            for part in (alias.__value__, *args, *defaults)
+        ):
+            return annotation
+        if alias in recursed:
+            raise DtoRefusal(
+                f"{where}: the type alias {alias.__name__} refers to itself and "
+                "holds a constraint, so a read DTO cannot write it without that "
+                f"constraint; declare `type {alias.__name__}` without it, and "
+                "check the rule in a field validator on the model"
+            )
+        return _type_only(_expand(alias, args, where), where, inside, recursed)
+    origin = typing.get_origin(annotation)
+    if origin is Annotated:
+        inner = _type_only(annotation.__origin__, where, seen, recursed)
+        kept = [
+            item for item in annotation.__metadata__ if isinstance(item, _SERIALIZERS)
+        ]
+        return Annotated[inner, *kept] if kept else inner
+    args = typing.get_args(annotation)
+    if origin is None or origin is Literal or not args:
+        return annotation
+    rebuilt = tuple(_type_only(arg, where, seen, recursed) for arg in args)
+    if rebuilt == args:
+        return annotation
+    if origin in (typing.Union, types.UnionType):
+        return typing.Union[rebuilt]
+    return origin[rebuilt]
+
+
+def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...]]:
+    """The `type` alias `annotation` names, and the arguments it gives it."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return annotation, ()
+    origin = typing.get_origin(annotation)
+    if isinstance(origin, typing.TypeAliasType):
+        return origin, typing.get_args(annotation)
+    return None, ()
+
+
+def _expand(alias: typing.TypeAliasType, args: tuple[Any, ...], where: str) -> Any:
+    """The alias's value, each of its type parameters replaced by its own argument.
+
+    Raises:
+        DtoRefusal: The alias's parameters are not plain type variables
+            each given one argument (a `TypeVarTuple`, a `ParamSpec`, or a
+            parameter left to its default), so its value is not spelled out.
+    """
+    value = alias.__value__
+    params = alias.__type_params__
+    if not params:
+        return value
+    if len(args) != len(params) or not all(
+        isinstance(param, typing.TypeVar) for param in params
+    ):
+        names = ", ".join(param.__name__ for param in params)
+        raise DtoRefusal(
+            f"{where}: the type alias {alias.__name__}[{names}] is given "
+            f"{len(args)} argument(s), and a read DTO spells its value out only "
+            "when each parameter is a plain type variable given its own "
+            "argument, to leave behind the constraint it holds; spell the type "
+            f"out on the field, as {alias.__name__}'s value with each argument "
+            "in place"
+        )
+    by_param = dict(zip(params, args, strict=True))
+    if isinstance(value, typing.TypeVar):
+        return by_param[value]
+    needed = getattr(value, "__parameters__", ())
+    if not needed:
+        return value
+    return value[tuple(by_param[param] for param in needed)]
+
+
+def _without_none(annotation: Any, where: str) -> Any:
+    """`annotation` without `None` among its union's members, looking through aliases."""
+    alias, args = _alias(annotation)
+    if alias is not None:
+        expanded = _expand(alias, args, where)
+        kept = _without_none(expanded, where)
+        return annotation if kept == expanded else kept
+    origin = typing.get_origin(annotation)
+    if origin is Annotated:
+        return Annotated[
+            _without_none(annotation.__origin__, where), *annotation.__metadata__
+        ]
+    if origin not in (typing.Union, types.UnionType):
+        return annotation
+    members = tuple(
+        _without_none(arg, where)
+        for arg in typing.get_args(annotation)
+        if arg is not type(None)
+    )
+    return members[0] if len(members) == 1 else typing.Union[members]
+
+
+def _serializer_sets(annotation: Any) -> list[tuple[Any, ...]]:
+    """The serializers of each `Annotated` form in a read type, outside any alias it names."""
+    if _alias(annotation)[0] is not None:
+        return []
+    found = []
+    if typing.get_origin(annotation) is Annotated:
+        found.append(tuple(annotation.__metadata__))
+        annotation = annotation.__origin__
+    for arg in typing.get_args(annotation):
+        found += _serializer_sets(arg)
+    return found
+
+
+_VALUE_SETTINGS = frozenset(
+    {
+        "str_strip_whitespace",
+        "str_to_lower",
+        "str_to_upper",
+        "str_min_length",
+        "str_max_length",
+        "allow_inf_nan",
+        "coerce_numbers_to_str",
+        "revalidate_instances",
+    }
+)
+"""The model settings that constrain or change a value, which a read class leaves behind.
+
+A read class checks types only, so a row saved before one of these was set
+still reads as it was stored. `revalidate_instances` would run a nested
+model's own validators on a stored value again.
+"""
+
+
+def config(
+    model: type[Model], *, kind: DtoKind = "write", **settings: Any
+) -> ConfigDict:
     """Return a model's own Pydantic settings for a DTO class, with `settings` over them.
 
     A generated DTO class takes its `model_config` from here, so a setting
     the model declares, such as `str_strip_whitespace=True`, treats a DTO's
     input as it treats the model's. The four settings every Ferro model
     carries (`from_attributes`, `use_attribute_docstrings`,
-    `arbitrary_types_allowed` and `extra`) are left out.
+    `arbitrary_types_allowed` and `extra`) are left out. A read class is
+    built from attributes and checks types only, so it also leaves out
+    every setting that constrains or changes a value (`str_max_length`,
+    `str_strip_whitespace` and the like); one that shapes the class or its
+    output, such as an alias generator or a serialization setting, stays.
 
     Args:
         model: The model whose settings to copy.
+        kind: The kind of DTO the class is: `"read"` sets
+            `from_attributes=True` and leaves out the value settings;
+            `"write"` and `"update"` copy every setting.
         **settings: Settings the DTO's kind sets over the copy, such as
             `extra="forbid"` for a write DTO.
 
@@ -667,9 +918,10 @@ def config(model: type[Model], **settings: Any) -> ConfigDict:
     """
     from .models import Model
 
+    left_out = Model.model_config.keys() | (_VALUE_SETTINGS if kind == "read" else ())
     own = {
-        key: value
-        for key, value in model.model_config.items()
-        if key not in Model.model_config
+        key: value for key, value in model.model_config.items() if key not in left_out
     }
+    if kind == "read":
+        own["from_attributes"] = True
     return ConfigDict(**{**own, **settings})
