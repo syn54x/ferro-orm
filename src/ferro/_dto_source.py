@@ -36,14 +36,11 @@ from typing import TYPE_CHECKING, Any
 
 from .dto import (
     DTOS_SUFFIX,
-    FERRO_DTOS,
     Dto,
     DtoColumn,
+    DtoNested,
     DtoRefusal,
-    _carried_validators,
-    _module_dtos,
-    _nested_target,
-    _read_type,
+    module_dtos,
 )
 
 if TYPE_CHECKING:
@@ -78,7 +75,7 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
         DtoRefusal: A declaration is refused; the message names the fix.
     """
     return {
-        _dtos_path(module): render_module(module, dtos)
+        dtos_path(module): render_module(module, dtos)
         for module, dtos in _declared(settings).items()
         if dtos
     }
@@ -103,7 +100,7 @@ def leftover_files(settings: FerroSettings) -> list[Path]:
         DtoRefusal: A declaration is refused; the message names the fix.
     """
     paths = (
-        _dtos_path(module)
+        dtos_path(module)
         for module, dtos in _declared(settings).items()
         if not dtos and getattr(sys.modules.get(module), "__file__", None)
     )
@@ -158,7 +155,7 @@ def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
         models = database.import_models()
         modules.update(dict.fromkeys(database.models))
         modules.update(dict.fromkeys(model.__module__ for model in models))
-    return {module: _module_dtos(module) for module in modules}
+    return {module: module_dtos(module) for module in modules}
 
 
 def _is_generated(path: Path) -> bool:
@@ -188,7 +185,7 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
     return f'{body}\n\n{_CURRENT_NOTE}{require}("{module_name}", "{digest}")\n'
 
 
-def _source_digest(dtos: list[Dto]) -> str:
+def source_digest(dtos: list[Dto]) -> str:
     """The digest of the file `dtos` give, as its last line holds it."""
     module_name = dtos[0].model.__module__ if dtos else ""
     return _digest(_source(module_name, dtos)[0])
@@ -265,8 +262,8 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
             lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
-    for relation, target in dto.nested.items():
-        lines.append(f"    {relation}: {_nested_field(dto, relation, target, imports)}")
+    for nested in dto.nested_fields:
+        lines.append(f"    {nested.name}: {_nested_field(dto, nested, imports)}")
     return "\n".join(lines) + "\n"
 
 
@@ -277,38 +274,36 @@ def _validators_note(dto: Dto) -> list[str]:
     carried = [
         f"{validator} on {column.name}"
         for column in dto.columns
-        for validator in _carried_validators(dto.model, column.name)
+        for validator in column.validators
     ]
     if not carried:
         return []
     return [f"    # Runs {dto.model.__name__}'s field validators: {', '.join(carried)}"]
 
 
-def _nested_field(dto: Dto, relation: str, target: str, imports: _Imports) -> str:
+def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
     """A nested field's source: the target's read DTO, quoted, as it may be defined later.
 
     A target in this module is a class of this file; one in another module
     is imported from that module's generated file at the end of this one.
     """
-    nests = f"{dto.model.__name__}.{FERRO_DTOS}[{dto.name!r}] nests {relation!r}"
-    to, nullable = _nested_target(dto.model, relation, nests, target)
     spelled = (
-        target
-        if to.__module__ == dto.model.__module__
-        else imports.late(to.__module__ + DTOS_SUFFIX, target)
+        nested.target
+        if nested.model.__module__ == dto.model.__module__
+        else imports.late(nested.model.__module__ + DTOS_SUFFIX, nested.target)
     )
     annotated = imports.need("typing", "Annotated")
     helper = imports.need("ferro.dto", "nested")
-    optional = " | None" if nullable else ""
-    reference = f'{helper}({imports.name(dto.model)}, "{relation}")'
+    optional = " | None" if nested.nullable else ""
+    reference = f'{helper}({imports.name(dto.model)}, "{nested.name}")'
     return f'{annotated}["{spelled}{optional}", {reference}]'
 
 
 def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
     """A read field's source, as `ferro.dto` decides its type and serializers."""
-    annotation, kept = _read_type(dto.model, column.name)
+    annotation = column.read_type
     serializers = None
-    if kept:
+    if column.serializers:
         helper = imports.need("ferro.dto", "serializers")
         serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
     where = f"{dto.model.__name__}.{column.name}"
@@ -323,7 +318,7 @@ def _admits_none(annotation: Any) -> bool:
     )
 
 
-def _dtos_path(module_name: str) -> Path:
+def dtos_path(module_name: str) -> Path:
     """Where `<module_name>_dtos` imports from: beside the module, or beside its package."""
     source = Path(sys.modules[module_name].__file__ or "")
     if source.name == "__init__.py":

@@ -233,6 +233,30 @@ class DtoColumn:
     """The field's annotation, as `model_fields[name].annotation` gives it."""
     field: FieldInfo
     """The model's `FieldInfo` for the column."""
+    read_type: Any = None
+    """On a read DTO, the type the field checks: the annotation with every
+    constraint and validator left behind, at any depth, and the key without
+    `None`. `None` on a write or update DTO, whose field takes `annotation`."""
+    serializers: tuple[Any, ...] = ()
+    """On a read DTO, the serializers `read_type` keeps from the column's
+    `Annotated` metadata, each where it sat; empty on a write or update DTO."""
+    validators: tuple[str, ...] = ()
+    """On a write or update DTO, the model's `@field_validator` methods over
+    the column that the field runs, by name; empty on a read DTO."""
+
+
+@dataclass(frozen=True)
+class DtoNested:
+    """One forward relation a read DTO nests, and what it points at."""
+
+    name: str
+    """The relation's name on the model, which is the field's name."""
+    target: str
+    """The name of the related model's read DTO the field takes."""
+    model: type[Model]
+    """The related model, which declares `target`."""
+    nullable: bool
+    """Whether the relation may be empty, so the field may be `None`."""
 
 
 @dataclass(frozen=True)
@@ -249,6 +273,8 @@ class Dto:
     """The columns it lists, in the lambda's order."""
     nested: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     """Each nested forward relation's name, mapped to the target's read DTO name."""
+    nested_fields: tuple[DtoNested, ...] = ()
+    """Each nested forward relation with its target model, in `nested`'s order."""
 
 
 class _Listed:
@@ -381,13 +407,18 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             _column(model, where, wrapper, column, row)
             for column in _listed_names(where, wrapper, row)
         )
-        targets = _nested(model, where, wrapper) if isinstance(wrapper, Read) else {}
+        nested_fields = (
+            _nested(model, where, wrapper) if isinstance(wrapper, Read) else ()
+        )
         resolved[name] = Dto(
             name=name,
             kind=wrapper.kind,
             model=model,
             columns=columns,
-            nested=MappingProxyType(targets),
+            nested=MappingProxyType(
+                {nested.name: nested.target for nested in nested_fields}
+            ),
+            nested_fields=nested_fields,
         )
     return resolved
 
@@ -438,11 +469,11 @@ def _refuse_clashing_name(
             )
 
 
-def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
+def _nested(model: type[Model], where: str, wrapper: Read) -> tuple[DtoNested, ...]:
     """Check each relation a read DTO nests, and its target, and return them in order."""
     declared = wrapper.nested
     if declared is None:
-        return {}
+        return ()
     if not isinstance(declared, Mapping) or not all(
         isinstance(name, str) and isinstance(target, str)
         for name, target in declared.items()
@@ -452,9 +483,15 @@ def _nested(model: type[Model], where: str, wrapper: Read) -> dict[str, str]:
             'a read DTO of its model, as nested={"author": "AuthorRead"}, not '
             f"{declared!r}"
         )
+    nested_fields = []
     for name, target in declared.items():
-        _nested_target(model, name, f"{where} nests {name!r} as {target!r}", target)
-    return dict(declared)
+        to, nullable = _nested_target(
+            model, name, f"{where} nests {name!r} as {target!r}", target
+        )
+        nested_fields.append(
+            DtoNested(name=name, target=target, model=to, nullable=nullable)
+        )
+    return tuple(nested_fields)
 
 
 def _nested_target(
@@ -462,8 +499,7 @@ def _nested_target(
 ) -> tuple[type[Model], bool]:
     """Return the model a nested relation reads, and whether the relation is nullable.
 
-    The one check of a `nested=` entry: the resolver and the DTO generator
-    both read it.
+    The one check of a `nested=` entry, which the resolver runs for each.
 
     Raises:
         DtoRefusal: `name` is no forward relation of `model`, or `target` is
@@ -701,7 +737,21 @@ def _column(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
             f"as stars in place of its value: {drop}"
         )
-    return DtoColumn(name=name, annotation=field_info.annotation, field=field_info)
+    if wrapper.kind == "read":
+        read_type, kept = _read_type(model, name)
+        return DtoColumn(
+            name=name,
+            annotation=field_info.annotation,
+            field=field_info,
+            read_type=read_type,
+            serializers=kept,
+        )
+    return DtoColumn(
+        name=name,
+        annotation=field_info.annotation,
+        field=field_info,
+        validators=tuple(_carried_validators(model, name)),
+    )
 
 
 @dataclass(frozen=True)
@@ -725,9 +775,7 @@ def _column_facts(model: type[Model], name: str) -> _ColumnFacts:
         KeyError: `model` has no field called `name`.
     """
     spec = model.__ferro_columns__[column_name(name, model.model_fields[name])]
-    return _ColumnFacts(
-        spec=spec, generated_from=model.__ferro_generated__.get(name)
-    )
+    return _ColumnFacts(spec=spec, generated_from=model.__ferro_generated__.get(name))
 
 
 def _relation_fix(
@@ -868,12 +916,12 @@ def fingerprint(dtos: Iterable[Dto]) -> str:
         DtoRefusal: A DTO cannot be written as source; the message names
             the fix.
     """
-    from ._dto_source import _source_digest
+    from ._dto_source import source_digest
 
-    return _source_digest(list(dtos))
+    return source_digest(list(dtos))
 
 
-def _module_dtos(module_name: str) -> list[Dto]:
+def module_dtos(module_name: str) -> list[Dto]:
     """Return the DTOs a models module's models declare, in the order its file lists them.
 
     Args:
@@ -912,12 +960,12 @@ def require_current(module_name: str, fingerprint: str) -> None:
             or it declares none any more; the message names the file and
             `ferro dto sync`.
     """
-    from ._dto_source import _dtos_path
+    from ._dto_source import dtos_path
 
-    dtos = _module_dtos(module_name)
+    dtos = module_dtos(module_name)
     if dtos and _fingerprint_of(dtos) == fingerprint:
         return
-    generated = _dtos_path(module_name)
+    generated = dtos_path(module_name)
     if not dtos:
         raise ImportError(
             f"{generated} was written from the DTOs declared in {module_name}, "
