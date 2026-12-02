@@ -8,6 +8,10 @@ from ferro.dto import column, config, require_current, update_column
 from pydantic import BaseModel, SecretStr
 from typing import Annotated
 
+# Refuses this file, before any class below is built, once sync would write
+# any other line of it differently.
+require_current("articles", "d13706aac8ce2690")
+
 
 class ArticleWrite(BaseModel):
     model_config = config(Article, extra="forbid")
@@ -27,7 +31,3 @@ class ArticleUpdate(BaseModel):
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
-
-
-# Refuses this file once sync would write any line above differently.
-require_current("articles", "7cfa726d337785f1")

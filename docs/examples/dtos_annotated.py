@@ -114,6 +114,10 @@ from ferro.dto import column, config, nested, require_current, update_column
 from pydantic import BaseModel
 from typing import Annotated
 
+# Refuses this file, before any class below is built, once sync would write
+# any other line of it differently.
+require_current("blog.models", "950b3bf5e46f0646")
+
 
 class AuthorRead(BaseModel):
     model_config = config(Author, kind="read")
@@ -148,10 +152,6 @@ class ArticleUpdate(BaseModel):
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
-
-
-# Refuses this file once sync would write any line above differently.
-require_current("blog.models", "6369d88c83d931dd")
 # --8<-- [end:generated]
 """
 GENERATED = "".join(GENERATED.splitlines(keepends=True)[1:-1])

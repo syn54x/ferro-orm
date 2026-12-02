@@ -143,7 +143,7 @@ def pending_files(settings: FerroSettings) -> dict[Path, str]:
 
 
 _FINGERPRINT = re.compile(r'require_current\("[^"]*", "([0-9a-f]+)"\)')
-"""The call that ends a generated file, holding the fingerprint it was written from."""
+"""The call after a generated file's imports, holding the fingerprint it was written from."""
 
 
 def _declared(settings: FerroSettings) -> dict[str, list[Dto]]:
@@ -180,23 +180,29 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         DtoRefusal: A field's type cannot be written as source; the message
             names the fix.
     """
-    body, require = _source(module_name, dtos)
-    digest = _digest(body)
-    return f'{body}\n\n{_CURRENT_NOTE}{require}("{module_name}", "{digest}")\n'
+    head, rest, require = _source(module_name, dtos)
+    digest = _digest(head + rest)
+    check = f'{_CURRENT_NOTE}{require}("{module_name}", "{digest}")'
+    return f"{head}\n{check}\n\n\n{rest}"
 
 
 def source_digest(dtos: list[Dto]) -> str:
-    """The digest of the file `dtos` give, as its last line holds it."""
+    """The digest of the file `dtos` give, as its `require_current` call holds it."""
     module_name = dtos[0].model.__module__ if dtos else ""
-    return _digest(_source(module_name, dtos)[0])
+    head, rest, _ = _source(module_name, dtos)
+    return _digest(head + rest)
 
 
 def _digest(body: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
-def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
-    """The file's text but its last line, and how it spells `require_current`."""
+def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str, str]:
+    """The file's header and imports, its classes, and how it spells `require_current`.
+
+    The `require_current` call stands between the two, so a stale file is
+    refused before a class body reads a column the model no longer has.
+    """
     imports = _Imports(
         {dto.name for dto in dtos}
         | {
@@ -211,18 +217,14 @@ def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str]:
     classes = [_render_class(dto, imports) for dto in dtos]
     require = imports.need("ferro.dto", "require_current")
     late = imports.render_late()
-    body = "\n\n".join(
-        [
-            _HEADER.format(module=module_name) + "\n" + imports.render(),
-            *classes,
-            *([_LATE_NOTE + late] if late else []),
-        ]
-    )
-    return body, require
+    head = _HEADER.format(module=module_name) + "\n" + imports.render()
+    rest = "\n\n".join([*classes, *([_LATE_NOTE + late] if late else [])])
+    return head, rest, require
 
 
 _CURRENT_NOTE = """\
-# Refuses this file once sync would write any line above differently.
+# Refuses this file, before any class below is built, once sync would write
+# any other line of it differently.
 """
 
 _LATE_NOTE = """\

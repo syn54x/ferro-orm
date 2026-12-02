@@ -79,7 +79,7 @@ This is `blog/models_dtos.py` as sync writes it:
 --8<-- "docs/examples/dtos.py:generated"
 ```
 
-The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which are required. Every rule a field has is read from the model when the file is imported, through `column(Article, "title")`, `update_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title` and changing it needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
+The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which a write DTO requires. A read field is always present, and holds `None` only where the model's column is nullable. Every rule a field has is read from the model when the file is imported, through `column(Article, "title")`, `update_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title` and changing it needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
 
 `ferro dto check` writes nothing and exits 3 when sync would change a file, so CI catches a file someone forgot to regenerate. With every file current it prints:
 
@@ -95,7 +95,7 @@ If you take `summary` out of `ArticleUpdate` and do not run sync, check names th
 blog/models_dtos.py is stale: its models' DTOs changed since it was written; run `ferro dto sync`
 ```
 
-The file's last line, `require_current(...)`, holds a fingerprint of the declarations it was written from. Importing the stale file is refused too, so an old class never serves a request:
+The `require_current(...)` call after the file's imports holds a fingerprint of the declarations it was written from. Importing the stale file is refused there, before any class is built, so an old class never serves a request, even one whose column the model no longer has:
 
 <!-- prints: dtos.py:stale-import -->
 ```text

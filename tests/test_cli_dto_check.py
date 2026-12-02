@@ -5,7 +5,8 @@ $ ferro dto check
 articles_dtos.py is stale: the DTOs declared in articles changed since it was written
 ```
 
-`ferro dto sync` ends each file with `require_current("articles", "<fingerprint>")`.
+`ferro dto sync` writes `require_current("articles", "<fingerprint>")` after each
+file's imports.
 The fingerprint covers what the file holds (each DTO's name and kind, its
 columns in order, their types, its nested targets and the validators it
 carries), so a change to anything else on the model, a constraint or a
@@ -226,6 +227,18 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         [('slug: str = "draft"', "slug: str")],
         [(DTOS, READ_FIRST)],
         [(BRIEF_ON_AUTHOR, ""), (DTOS, DTOS + BRIEF_ON_ARTICLE)],
+        [
+            ("(article.title, article.slug)", "(article.title,)"),
+            ('    slug: str = "draft"\n', ""),
+        ],
+        [
+            ("article.title", "article.headline"),
+            ("    title: str", "    headline: str"),
+        ],
+        [
+            ('            nested={"author": "AuthorRead"},\n', ""),
+            ('    author: Relation[Author] = Forward("author_id")\n', ""),
+        ],
     ],
     ids=[
         "column-added",
@@ -238,6 +251,9 @@ BRIEF_ON_ARTICLE = '        "AuthorBrief": Read(lambda article: (article.id,)),\
         "default-removed",
         "dtos-reordered",
         "dto-moved-to-another-model",
+        "column-removed",
+        "column-renamed",
+        "relation-removed",
     ],
 )
 def test_a_file_the_model_moved_past_is_refused_at_import_and_reported_stale(

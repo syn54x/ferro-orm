@@ -942,8 +942,8 @@ def _takes_info(validator: Any) -> bool:
 def fingerprint(dtos: Iterable[Dto]) -> str:
     """Return a digest of the source `ferro dto sync` writes for `dtos`.
 
-    The digest is taken over the generated file's text apart from its last
-    line, which holds the digest. So it changes exactly when a line of the
+    The digest is taken over the generated file's text apart from the
+    `require_current` call that holds it and the comment above that call. So it changes exactly when a line of the
     file would: a DTO's name, kind, model, order or columns, a field's type,
     whether it is required, a nested target and whether it may be `None`,
     or the field validators the file says it runs. A constraint or a default
@@ -992,8 +992,9 @@ def module_dtos(module_name: str) -> list[Dto]:
 def require_current(module_name: str, fingerprint: str) -> None:
     """Refuse a generated file whose models' DTOs no longer give its fingerprint.
 
-    `ferro dto sync` ends each generated file with this call, so a class
-    written from an older declaration never serves a request.
+    `ferro dto sync` writes this call right after each generated file's
+    imports, so a file written from an older declaration is refused before
+    any of its classes is built, and never serves a request.
 
     Args:
         module_name: The models module the file was written from.
