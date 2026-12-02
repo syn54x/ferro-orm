@@ -114,7 +114,11 @@ async def test_a_read_dto_is_built_from_a_fetched_article(ArticleRead: type, db_
     read = ArticleRead.model_validate(article)
 
     assert ArticleRead.model_config["from_attributes"] is True
-    assert (read.title, read.id, read.price) == ("On sorting", saved.id, Decimal("2.50"))
+    assert (read.title, read.id, read.price) == (
+        "On sorting",
+        saved.id,
+        Decimal("2.50"),
+    )
     assert read.title_length == 10
 
 
@@ -174,7 +178,9 @@ def test_a_serializer_in_the_annotated_metadata_is_kept(
 # -- error paths -------------------------------------------------------------------
 
 
-def test_a_value_of_the_wrong_type_is_refused_naming_the_field(ArticleRead: type):
+def test_a_value_of_the_wrong_type_is_refused_naming_the_field(
+    ArticleRead: type,
+):
     with pytest.raises(ValidationError) as refused:
         ArticleRead.model_validate(row(id="seven"))
 

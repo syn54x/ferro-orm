@@ -121,7 +121,7 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
     model = imports.name(dto.model)
     base = imports.need("pydantic", "BaseModel")
     config = imports.need("ferro.dto", "config")
-    settings = 'from_attributes=True' if dto.kind == "read" else 'extra="forbid"'
+    settings = "from_attributes=True" if dto.kind == "read" else 'extra="forbid"'
     lines = [
         f"class {dto.name}({base}):",
         f"    model_config = {config}({model}, {settings})",
