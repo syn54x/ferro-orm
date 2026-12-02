@@ -610,3 +610,25 @@ def test_the_api_page_lists_the_three_wrappers_and_is_in_the_nav_once():
         assert re.search(rf"^::: ferro\.{name}$", page, re.MULTILINE)
     assert nav.count('"api/dtos.md"') == 1
     assert nav.index('"api/relationships.md"') < nav.index('"api/dtos.md"')
+
+
+def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
+    from ferro.columns import field_facts
+
+    class Account(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        email: str
+        nickname: str | None = None
+        legacy: str = Field(default="", nullable=True)
+        token: SecretStr = SecretStr("")
+
+    specs = Account.__ferro_columns__
+
+    for name in Account.model_fields:
+        facts = field_facts(Account, name)
+        assert (facts.primary_key, facts.nullable, facts.secret_class) == (
+            specs[name].primary_key,
+            specs[name].nullable,
+            specs[name].secret_class,
+        ), name
+    assert [name for name in specs if specs[name].nullable] == ["nickname", "legacy"]

@@ -45,8 +45,7 @@ from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
 from ._unloaded import require_loaded
 from .base import FerroField, ForwardRelation, ReverseRelation
-from ._annotation_utils import annotation_allows_none
-from .columns import _derive_nullable, retired_clause, secret_class_from_annotation
+from .columns import field_facts, retired_clause
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
@@ -798,26 +797,19 @@ class _ColumnFacts:
 def _column_facts(model: type[Model], name: str) -> _ColumnFacts:
     """Return the column facts of the field `name`, the one lookup every rule reads.
 
-    Each fact is derived from the field and its `Field()` options by the
-    functions the schema compile derives it with, keyed by the field's name.
+    The key, nullability and secret type come from `field_facts`, the
+    derivation the schema compile builds each column spec with, read by
+    field name.
 
     Raises:
         KeyError: `model` has no field called `name`.
     """
-    field_info = model.model_fields[name]
-    # Not read from __ferro_columns__: it is keyed by a field's alias, and built
-    # without an aliased field's options, until #1056 keys it by field name.
-    declared = model.__ferro_fields__.get(name)
-    primary_key = bool(getattr(declared, "primary_key", False))
-    explicit = getattr(declared, "nullable", None)
+    model.model_fields[name]
+    facts = field_facts(model, name)
     return _ColumnFacts(
-        primary_key=primary_key,
-        secret_class=secret_class_from_annotation(field_info.annotation),
-        nullable=_derive_nullable(
-            explicit=explicit if isinstance(explicit, bool) else None,
-            primary_key=primary_key,
-            allows_none=annotation_allows_none(field_info.annotation),
-        ),
+        primary_key=facts.primary_key,
+        secret_class=facts.secret_class,
+        nullable=facts.nullable,
         generated_from=model.__ferro_generated__.get(name),
     )
 
