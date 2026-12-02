@@ -1,0 +1,31 @@
+# A read DTO checks types only
+
+```python
+class Article(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(max_length=120)
+```
+
+```python
+# articles_dtos.py
+class ArticleRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    title: str
+```
+
+Row 7 was saved with a 130-character title before `max_length=120` was added. `GET /articles/7` still returns it.
+
+A read DTO carries a saved row's columns out. It is built with `model_validate`, so a value of the wrong type is refused at the boundary, and it carries none of the model's constraints or validators: those are rules for what a client may send, and the row passed them when it was written. A fetched model instance is not validated again either. A serializer in a column's `Annotated` metadata stays, because it says how the value is sent. The key is typed without `None`, because a read DTO is only ever built from a saved row.
+
+Decided 2026-12-01 (Taylor), for the DTO spec of map #843.
+
+Rejected alternative:
+
+- **Carry every constraint and validator, as a write DTO does**: the read schema then documents `maxLength`, but a rule tightened after rows exist turns every read of an older row into a validation error, a 500 the client cannot fix.
+
+Consequences:
+
+- A read DTO's JSON schema shows a column's type and no `maxLength`, `pattern` or range.
+- Bringing old rows under a new rule is a data migration, never something a read does.

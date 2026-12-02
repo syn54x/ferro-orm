@@ -96,8 +96,20 @@ The result of an explicit projection — a typed record of named values that is 
 _Avoid_: Partial model, row dict, value tuple
 
 **DTO**:
-A class tied to one model that carries its data across the application's boundary in one of three roles: a *create DTO* holds what a client may send to make a row, an *update DTO* what a client may change, and a *read DTO* what is sent back. A DTO is not a model instance and cannot be saved, refreshed or queried.
-_Avoid_: Shape, schema, API model, serializer
+A Pydantic class that carries some of one model's columns across the application's boundary, declared by name in the model's `__ferro_dtos__` as one of three kinds: a *read DTO*, a *write DTO* or an *update DTO*. A DTO is not a model instance and cannot be saved, refreshed or queried.
+_Avoid_: Shape (that is what a query returns), schema, API model, serializer, create DTO
+
+**Read DTO**:
+A DTO that carries a saved row's columns out. It may list the key and generated columns and never a secret, and its key is never `None`.
+_Avoid_: Response model, output schema, public model
+
+**Write DTO**:
+A DTO a client sends to make a row, each column required or defaulted as the model declares it. It may list the key, which makes it an upsert, and never a generated column. A column it does not list is refused.
+_Avoid_: Create DTO, input schema
+
+**Update DTO**:
+A DTO a client sends to change a row, every column optional: one left out is unchanged, and `null` clears a nullable one. It never lists the key or a generated column, and a column it does not list is refused.
+_Avoid_: Patch DTO, partial model
 
 **Include**:
 The explicit request (`.include(lambda t: t.account.owner)`) that a query load a forward relation path — the data axis of a query, distinct from joins (membership) and projection (shape). Including a path loads every hop along it and never changes which rows come back.

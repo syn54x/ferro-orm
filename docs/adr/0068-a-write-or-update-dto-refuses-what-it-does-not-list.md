@@ -1,0 +1,32 @@
+# A write or update DTO refuses what it does not list
+
+```http
+POST /articles
+{"title": "On sorting", "is_featured": true}
+```
+
+`ArticleWrite` lists `title` and not `is_featured`, so the body is refused with a validation error naming `is_featured`.
+
+```http
+PATCH /articles/7
+{"title": null}
+```
+
+`title` is not nullable, so `ArticleUpdate` refuses the body with a validation error naming `title`.
+
+A column nobody listed in a DTO is in no DTO, and a write or update DTO sets `extra="forbid"`: a body that carries an unlisted field is an error. A privileged field in a body is a bug or a probe, and both are better seen than dropped.
+
+An update DTO types every field `<type> | None` with no value by default, so a field left out is unset and unchanged. A `null` for a nullable column clears it. A `null` for a column the model declares non-nullable is refused by the DTO class itself, before any validator carried from the model sees it, and the class's JSON schema types that field without `null`.
+
+Decided 2026-11-06 (Taylor, #856: the unlisted field) and 2026-12-01 (Taylor: the null).
+
+Rejected alternatives:
+
+- **Pydantic's default, drop the unlisted field**: a client that sends `is_featured` gets a 200 and no change, and never learns the field was ignored.
+- **Accept the null and let the whole-row validation refuse it**: a validator written for `str` receives `None` first and raises `TypeError`, which is no validation error, and the schema calls every field nullable.
+- **An `UNSET` sentinel type for update fields**: a custom Pydantic type with a JSON schema of its own, to say what `exclude_unset` already says.
+
+Consequences:
+
+- A column that can be set at creation and never changed is one a write DTO lists and no update DTO does.
+- The whole-row validation still refuses the same null from a caller that hands `patch()` a plain mapping.
