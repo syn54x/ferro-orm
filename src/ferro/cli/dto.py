@@ -41,6 +41,7 @@ def sync(*, glob: Annotated[Global, Parameter(parse=False)]) -> int:
     models directory. A refused declaration writes no file.
     """
     from .._dto_source import planned_files
+    from ..dto import DtoRefusal
     from .output import Output
 
     for flag, given in (("--database", glob.database), ("--url", glob.url)):
@@ -51,7 +52,7 @@ def sync(*, glob: Annotated[Global, Parameter(parse=False)]) -> int:
             )
     try:
         planned = planned_files(FerroSettings(config=glob.config))
-    except TypeError as refused:
+    except DtoRefusal as refused:
         return render_refusal(refused, "sync")
     out = Output.for_streams(out=sys.stdout, err=sys.stderr)
     for path, text in sorted(planned.items()):

@@ -12,6 +12,7 @@ imports the file it wrote, as a developer's application would.
 
 from __future__ import annotations
 
+import datetime as dt
 import importlib
 import sys
 import textwrap
@@ -20,6 +21,8 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from ferro import Write
+from ferro.dto import DtoRefusal
 from tests.conftest import imports_isolated_under
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
@@ -394,6 +397,173 @@ def test_a_type_with_annotated_metadata_inside_is_refused_naming_the_fix(
     assert "Article.ranks" in err and "list[Annotated[int, Gt(gt=0)]]" in err
     assert "`type PositiveInt = " in err
     assert not (project / "articles_dtos.py").exists()
+
+
+SHADOWS = """
+import builtins
+import datetime as dt
+import enum
+
+from ferro import Field, Model, Write
+
+
+class Status(enum.StrEnum):
+    DRAFT = "draft"
+    LIVE = "live"
+
+
+class Event(Model):
+    __ferro_dtos__ = {{
+        {dtos}
+    }}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: builtins.str = ""
+    date: dt.date | None = None
+    ends: dt.date | None = None
+    datetime: dt.datetime | None = None
+    status: Status = Status.DRAFT
+    column: builtins.str = ""
+    Event: int = 0
+    Annotated: int = 0
+    str: int = 0
+    config: int = 0
+    BaseModel: int = 0
+    Literal: int = 0
+    required: builtins.str
+"""
+
+
+@pytest.mark.parametrize(
+    ("dtos", "check"),
+    [
+        (
+            '"EventWrite": Write(lambda event: (event.date, event.ends))',
+            lambda dtos: (
+                dtos.EventWrite(date="2026-01-02", ends="2026-01-03").ends
+                == dt.date(2026, 1, 3)
+            ),
+        ),
+        (
+            '"EventWrite": Write(lambda event: '
+            "(event.date, event.datetime, event.ends))",
+            lambda dtos: (
+                dtos.EventWrite(datetime="2026-01-02T10:00:00").datetime
+                == dt.datetime(2026, 1, 2, 10)
+            ),
+        ),
+        (
+            '"EventWrite": Write(lambda event: (event.column, event.title))',
+            lambda dtos: dtos.EventWrite(title="t").title == "t",
+        ),
+        (
+            '"EventWrite": Write(lambda event: (event.Event, event.status))',
+            lambda dtos: dtos.EventWrite(status="live").status == "live",
+        ),
+        (
+            '"EventWrite": Write(lambda event: '
+            "(event.Annotated, event.Literal, event.required))",
+            lambda dtos: dtos.EventWrite(required="r").required == "r",
+        ),
+        (
+            '"EventWrite": Write(lambda event: (event.str, event.title))',
+            lambda dtos: dtos.EventWrite(str=3, title="t").title == "t",
+        ),
+        (
+            '"EventWrite": Write(lambda event: '
+            "(event.config, event.BaseModel, event.title))",
+            lambda dtos: dtos.EventWrite(title="  t").model_config["extra"] == "forbid",
+        ),
+        (
+            '"BaseModel": Write(lambda event: (event.title,)),\n'
+            '        "EventWrite": Write(lambda event: (event.status,))',
+            lambda dtos: list(dtos.EventWrite.model_fields) == ["status"],
+        ),
+        (
+            '"Status": Write(lambda event: (event.title,)),\n'
+            '        "EventWrite": Write(lambda event: (event.status,))',
+            lambda dtos: dtos.EventWrite(status="live").status == "live",
+        ),
+        (
+            '"column": Write(lambda event: (event.title,)),\n'
+            '        "config": Write(lambda event: (event.title,)),\n'
+            '        "EventWrite": Write(lambda event: (event.required,))',
+            lambda dtos: dtos.EventWrite(required="r").required == "r",
+        ),
+    ],
+    ids=[
+        "field-named-after-a-type",
+        "field-named-after-the-types-module",
+        "field-named-column",
+        "field-named-after-its-model",
+        "fields-named-annotated-and-literal",
+        "field-named-after-a-builtin",
+        "fields-named-config-and-basemodel",
+        "dto-named-basemodel",
+        "dto-named-after-a-type-a-later-class-reads",
+        "dtos-named-column-and-config",
+    ],
+)
+def test_a_name_the_file_binds_never_shadows_a_name_it_reads(
+    project: Path, capsys: pytest.CaptureFixture[str], dtos: str, check
+):
+    write_articles(project, SHADOWS.format(dtos=dtos))
+
+    code, _, err = sync(capsys)
+
+    assert code == 0, err
+    assert check(importlib.import_module("articles_dtos"))
+
+
+def test_a_bug_in_a_models_module_surfaces_with_its_traceback(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(project, ARTICLES + "\nLIMIT = None + 1\n")
+
+    with pytest.raises(TypeError, match="unsupported operand") as raised:
+        sync(capsys)
+
+    assert not isinstance(raised.value, DtoRefusal)
+    assert not (project / "articles_dtos.py").exists()
+
+
+def test_a_bug_in_a_column_lambda_surfaces_with_its_traceback(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(
+        project,
+        ARTICLES.replace(
+            "(article.title, article.token,", "(article.title, len(None),"
+        ),
+    )
+
+    with pytest.raises(TypeError, match="NoneType") as raised:
+        sync(capsys)
+
+    assert not isinstance(raised.value, DtoRefusal)
+
+
+def test_every_dto_refusal_is_a_dto_refusal(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from ferro._dto_source import render_module
+    from ferro.dto import resolve
+
+    write_articles(project, TWO_MODELS.format(first="TitleWrite", second="TitleWrite"))
+    sys.path.insert(0, str(project))
+    articles = importlib.import_module("articles")
+
+    with pytest.raises(DtoRefusal):
+        render_module(
+            "articles",
+            [*resolve(articles.Article).values(), *resolve(articles.Draft).values()],
+        )
+    articles.Draft.__ferro_dtos__ = {"DraftWrite": Write(lambda draft: (draft.titel,))}
+    with pytest.raises(DtoRefusal):
+        resolve(articles.Draft)
+    with pytest.raises(DtoRefusal):
+        Write(("title",))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+    assert issubclass(DtoRefusal, TypeError)
 
 
 # -- the checked-in fixture --------------------------------------------------------

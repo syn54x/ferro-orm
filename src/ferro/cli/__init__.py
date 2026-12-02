@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
+from ..dto import DtoRefusal
 from ..exceptions import FerroError
 from . import exit_codes
 
@@ -55,7 +56,7 @@ class Global:
     """`--url`: the database URL, in place of the `url_env` variable."""
 
 
-def render_refusal(err: FerroError | TypeError, verb: str | None = None) -> int:
+def render_refusal(err: FerroError | DtoRefusal, verb: str | None = None) -> int:
     """Print a refusal's message to stderr and return the refused exit code.
 
     The message is printed as it is; on a terminal it sits under a red
@@ -64,7 +65,7 @@ def render_refusal(err: FerroError | TypeError, verb: str | None = None) -> int:
 
     Args:
         err: The refusal to print; its message names the fix. A
-            `TypeError` is a refused model declaration, as `ferro dto sync`
+            `DtoRefusal` is a refused DTO declaration, as `ferro dto sync`
             reads them.
         verb: The verb that refused, or `None` when no verb was running.
 

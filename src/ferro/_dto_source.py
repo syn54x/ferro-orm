@@ -27,7 +27,7 @@ import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .dto import Dto, resolve
+from .dto import Dto, DtoRefusal, resolve
 
 if TYPE_CHECKING:
     from .settings import FerroSettings
@@ -64,7 +64,7 @@ def planned_files(settings: FerroSettings) -> dict[Path, str]:
     Raises:
         SettingsError: No config file was found, or a database's models
             cannot be imported.
-        TypeError: A declaration is refused, or two DTOs of one module would
+        DtoRefusal: A declaration is refused, or two DTOs of one module would
             share a class name; the message names the fix.
     """
     if not settings.databases:
@@ -94,15 +94,20 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
         The text of `<module_name>_dtos.py`.
 
     Raises:
-        TypeError: Two DTOs share a class name, a DTO is named as a model,
+        DtoRefusal: Two DTOs share a class name, a DTO is named as a model,
             a DTO is of a kind not written yet, or a field's type cannot be
             written as source; the message names the fix.
     """
     _refuse_clashing_names(module_name, dtos)
-    imports = _Imports(reserved={dto.name for dto in dtos})
-    imports.need("pydantic", "BaseModel")
-    imports.need("ferro.dto", "column")
-    imports.need("ferro.dto", "config")
+    imports = _Imports(
+        {dto.name for dto in dtos}
+        | {
+            column.name
+            for dto in dtos
+            for column in dto.columns
+            if not column.field.is_required()
+        }
+    )
     classes = [_render_class(dto, imports) for dto in dtos]
     return "\n\n".join(
         [_HEADER.format(module=module_name) + "\n" + imports.render(), *classes]
@@ -111,25 +116,28 @@ def render_module(module_name: str, dtos: list[Dto]) -> str:
 
 def _render_class(dto: Dto, imports: _Imports) -> str:
     if dto.kind not in _KINDS_WRITTEN:
-        raise TypeError(
+        raise DtoRefusal(
             f"{dto.model.__name__}.__ferro_dtos__[{dto.name!r}] is a {dto.kind} "
             f"DTO, and ferro dto sync does not write {dto.kind} DTOs yet; remove "
             f"it from __ferro_dtos__ to write the module's write DTOs"
         )
     model = imports.name(dto.model)
+    base = imports.need("pydantic", "BaseModel")
+    config = imports.need("ferro.dto", "config")
+    column_ = imports.need("ferro.dto", "column")
     lines = [
-        f"class {dto.name}(BaseModel):",
-        f'    model_config = config({model}, extra="forbid")',
+        f"class {dto.name}({base}):",
+        f'    model_config = {config}({model}, extra="forbid")',
         f'    __ferro_dto__ = ({model}, "{dto.name}")',
         "",
     ]
     for column in dto.columns:
         where = f"{dto.model.__name__}.{column.name}"
         annotation = imports.type(column.annotation, where)
-        reference = f'column({model}, "{column.name}")'
+        reference = f'{column_}({model}, "{column.name}")'
         if column.field.is_required():
-            imports.need("typing", "Annotated")
-            lines.append(f"    {column.name}: Annotated[{annotation}, {reference}]")
+            annotated = imports.need("typing", "Annotated")
+            lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
             lines.append(f"    {column.name}: {annotation} = {reference}")
     return "\n".join(lines) + "\n"
@@ -152,7 +160,7 @@ def _refuse_clashing_names(module_name: str, dtos: list[Dto]) -> None:
     for dto in dtos:
         declares = f"{dto.model.__name__}.__ferro_dtos__"
         if dto.name in models:
-            raise TypeError(
+            raise DtoRefusal(
                 f"{declares} declares the DTO {dto.name!r}, the name of the model "
                 f"{module_name}.{dto.name}, and both are imported into "
                 f"{module_name}{DTOS_SUFFIX}; rename the DTO, as "
@@ -160,7 +168,7 @@ def _refuse_clashing_names(module_name: str, dtos: list[Dto]) -> None:
             )
         earlier = first.setdefault(dto.name, dto)
         if earlier is not dto:
-            raise TypeError(
+            raise DtoRefusal(
                 f"{declares} and {earlier.model.__name__}.__ferro_dtos__ both "
                 f"declare the DTO {dto.name!r}, and one module's DTOs are classes "
                 f"of one file, {module_name}{DTOS_SUFFIX}; rename one of them, as "
@@ -177,56 +185,75 @@ def _dtos_path(module_name: str) -> Path:
 
 
 class _Imports:
-    """The names a generated module imports, each bound once, in a stable order."""
+    """How a generated module spells each name it reads, and the imports that bind them.
 
-    def __init__(self, reserved: set[str]) -> None:
-        self._reserved = reserved | {
-            "Annotated",
-            "Any",
-            "BaseModel",
-            "Literal",
-            "column",
-            "config",
-        }
-        self._bound: dict[str, object] = {}
+    The file binds names in two scopes: the module binds each DTO class, and
+    a class body binds each field that has a default (an annotation alone
+    binds nothing). A name read bare in either scope would read that binding
+    instead of the import, so a name the file binds is never spelled bare:
+    it is read through its module (`datetime.date`), and the module through
+    an alias (`_datetime.date`) when the file binds the module's name too. A
+    builtin the file binds is spelled `builtins.str` the same way.
+    """
+
+    def __init__(self, bound: set[str]) -> None:
+        self._bound = bound | {"model_config", "__ferro_dto__"}
+        """Every name the file binds over an import: classes and defaulted fields."""
+        self._bare: dict[str, object] = {}
+        """Each name spelled bare, and the object it names."""
         self._from: dict[str, set[str]] = {}
-        self._whole: set[str] = set()
+        self._modules: dict[str, str] = {}
+        """Each module read through its name, and how the file spells it."""
 
-    def need(self, module: str, name: str) -> None:
-        """Import `name` from `module`, a name the generated source spells bare."""
-        self._from.setdefault(module, set()).add(name)
-        self._bound[name] = getattr(sys.modules.get(module), name, name)
+    def need(self, module: str, name: str) -> str:
+        """Spell `name`, an attribute of the imported `module`."""
+        return self._spell(module, name, getattr(sys.modules[module], name))
 
     def name(self, target: Any) -> str:
-        """The source that names `target`, a class or a type alias, importing it."""
+        """Spell `target`, a class or a type alias, importing it."""
         module = target.__module__
         qualname = getattr(target, "__qualname__", target.__name__)
-        if module == "builtins":
-            return qualname
-        head = qualname.split(".")[0]
+        head, dot, rest = qualname.partition(".")
         owner = getattr(sys.modules.get(module), head, None)
         if owner is None or "<locals>" in qualname:
             raise _Unwritable(
                 f"{qualname} is not defined at the top level of {module}",
                 f"define {qualname.split('.<locals>.')[-1]} at module level",
             )
-        module = _public_module(module, head, owner)
+        spelled = self._spell(_public_module(module, head, owner), head, owner)
+        return spelled + dot + rest
+
+    def _spell(self, module: str, name: str, owner: object) -> str:
+        tops = {spelled.split(".")[0] for spelled in self._modules.values()}
         if (
-            head not in self._reserved
-            and not hasattr(builtins, head)
-            and self._bound.setdefault(head, owner) is owner
+            name not in self._bound
+            and name not in tops
+            and getattr(builtins, name, owner) is owner
+            and self._bare.setdefault(name, owner) is owner
         ):
-            self._from.setdefault(module, set()).add(head)
-            return qualname
-        self._whole.add(module)
-        return f"{module}.{qualname}"
+            if module != "builtins":
+                self._from.setdefault(module, set()).add(name)
+            return name
+        return f"{self._module(module)}.{name}"
+
+    def _module(self, module: str) -> str:
+        """Spell `module` itself: its own name, or an alias the file binds nothing else to."""
+        if module not in self._modules:
+            taken = self._bound | set(self._bare)
+            spelled = module
+            if module.split(".")[0] in taken:
+                spelled = "_" + module.replace(".", "_")
+                while spelled in taken:
+                    spelled = "_" + spelled
+            self._modules[module] = spelled
+        return self._modules[module]
 
     def type(self, annotation: Any, where: str) -> str:
         """The source of a field's type, or a refusal that names the field and the fix."""
         try:
             return self._type(annotation)
         except _Unwritable as unwritable:
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where}: ferro dto sync cannot write the field's type "
                 f"{_shown(annotation)} as source, since {unwritable.reason}; "
                 f"{unwritable.fix}"
@@ -238,8 +265,7 @@ class _Imports:
         if annotation is Ellipsis:
             return "..."
         if annotation is Any:
-            self.need("typing", "Any")
-            return "Any"
+            return self.need("typing", "Any")
         if isinstance(annotation, list):
             return "[" + ", ".join(self._type(arg) for arg in annotation) + "]"
         if isinstance(annotation, typing.TypeAliasType):
@@ -256,8 +282,8 @@ class _Imports:
         if origin in (typing.Union, types.UnionType):
             return " | ".join(self._type(arg) for arg in args)
         if origin is typing.Literal:
-            self.need("typing", "Literal")
-            return "Literal[" + ", ".join(self._literal(arg) for arg in args) + "]"
+            literal = self.need("typing", "Literal")
+            return f"{literal}[{', '.join(self._literal(arg) for arg in args)}]"
         if origin is not None:
             listed = ", ".join(self._type(arg) for arg in args) if args else "()"
             return f"{self._type(origin)}[{listed}]"
@@ -285,15 +311,10 @@ class _Imports:
             f"from {module} import {', '.join(sorted(names))}"
             for module, names in self._from.items()
         ]
-        lines += [f"import {module}" for module in self._whole]
-        tops = {module.split(".")[0] for module in self._whole}
-        clashing = sorted(tops & set(self._bound))
-        if clashing:
-            raise TypeError(
-                f"the generated module would bind {clashing[0]!r} both to the "
-                f"package {clashing[0]} and to a class of that name; rename the "
-                "class"
-            )
+        lines += [
+            f"import {module}" if spelled == module else f"import {module} as {spelled}"
+            for module, spelled in self._modules.items()
+        ]
         return "\n".join(sorted(lines, key=_import_order)) + "\n"
 
 

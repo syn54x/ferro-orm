@@ -43,6 +43,19 @@ DtoKind = Literal["read", "write", "update"]
 """What a DTO carries: a saved row out, a new row in, or a change to a row."""
 
 
+class DtoRefusal(TypeError):
+    """A refused DTO declaration, or a DTO `ferro dto sync` cannot write.
+
+    Its message names the model, the DTO and the fix. `ferro dto sync`
+    prints it as a refusal; any other error from a models module keeps its
+    traceback.
+    """
+
+
+class _Misuse(TypeError):
+    """The column lambda did more than read a column, which `_Listed` refuses."""
+
+
 @dataclass(frozen=True)
 class _Wrapper:
     columns: Callable[[Any], tuple[Any, ...]]
@@ -53,7 +66,7 @@ class _Wrapper:
     def __post_init__(self) -> None:
         if not callable(self.columns):
             name = type(self).__name__
-            raise TypeError(
+            raise DtoRefusal(
                 f"{name}() takes a lambda that lists columns, as "
                 f"{name}(lambda article: (article.id, article.title)), "
                 f"not {type(self.columns).__name__}"
@@ -73,7 +86,7 @@ class Read(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -111,7 +124,7 @@ class Write(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -149,7 +162,7 @@ class Update(_Wrapper):
             lists them.
 
     Raises:
-        TypeError: `columns` is not callable.
+        DtoRefusal: `columns` is not callable.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -216,10 +229,10 @@ class _Listed:
     def __getattr__(self, item: str) -> Any:
         if item.startswith("__"):
             raise AttributeError(item)
-        raise TypeError(f"reads {item!r} on the column {self._column!r}")
+        raise _Misuse(f"reads {item!r} on the column {self._column!r}")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        raise TypeError(f"calls the column {self._column!r}")
+        raise _Misuse(f"calls the column {self._column!r}")
 
 
 class _Row:
@@ -242,7 +255,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         class body declares none.
 
     Raises:
-        TypeError: The declaration is malformed, or a DTO lists a column its
+        DtoRefusal: The declaration is malformed, or a DTO lists a column its
             kind may not carry. The message names the model, the DTO and the
             column, and says what to do.
     """
@@ -251,7 +264,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
         return {}
     owner = f"{model.__name__}.{FERRO_DTOS}"
     if not isinstance(declared, dict):
-        raise TypeError(
+        raise DtoRefusal(
             f"{owner} must be a dict from DTO class name to Read, Write or "
             f"Update, not {type(declared).__name__}"
         )
@@ -263,7 +276,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
             or not name.isidentifier()
             or keyword.iskeyword(name)
         ):
-            raise TypeError(
+            raise DtoRefusal(
                 f"{owner} has the key {name!r}: key each DTO by its class name, "
                 f"a Python identifier that is not a keyword, such as "
                 f"'{model.__name__}Read'"
@@ -274,7 +287,7 @@ def resolve(model: type[Model]) -> dict[str, Dto]:
                 if callable(wrapper)
                 else _snake(model.__name__)
             )
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where} is {type(wrapper).__name__}: wrap the column lambda in "
                 f"Read, Write or Update, as Read(lambda {row}: ({row}.id,))"
             )
@@ -296,8 +309,8 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
     shape = f"lambda {row}: ({row}.id, {row}.title)"
     try:
         listed = wrapper.columns(_Row())
-    except TypeError as refusal:
-        raise TypeError(
+    except _Misuse as refusal:
+        raise DtoRefusal(
             f"{where}: the lambda {refusal}; list each column bare, as {shape}"
         ) from None
     if not isinstance(listed, tuple):
@@ -306,19 +319,19 @@ def _listed_names(where: str, wrapper: _Wrapper, row: str) -> list[str]:
             if isinstance(listed, _Listed)
             else type(listed).__name__
         )
-        raise TypeError(
+        raise DtoRefusal(
             f"{where}: the lambda returns {returned}; return a tuple of columns, "
             f"as {shape}, or ({row}.id,) for one"
         )
     names = []
     for item in listed:
         if not isinstance(item, _Listed):
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where}: the lambda lists {item!r}, which is no column; list "
                 f"each column as an attribute of {row}, as {shape}"
             )
         if item._column in names:
-            raise TypeError(
+            raise DtoRefusal(
                 f"{where}: the lambda lists {row}.{item._column} twice; list "
                 "each column once"
             )
@@ -334,12 +347,12 @@ def _column(
     drop = f"remove {row}.{name} from the {type(wrapper).__name__} lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
     if relation is not None:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a relation, not a column: "
             + _relation_fix(relation, wrapper, name, row, drop)
         )
     if name in model.__ferro_retired_names__:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}.{retired_clause(model, name)} "
             f"Remove {row}.{name} from the {type(wrapper).__name__} lambda."
         )
@@ -348,26 +361,26 @@ def _column(
         columns = list(model.model_fields)
         close = difflib.get_close_matches(name, columns, n=1)
         hint = f" Did you mean {row}.{close[0]}?" if close else ""
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, but {model.__name__} has no column {name!r}.{hint} "
             f"List one of its columns: {', '.join(columns)}"
         )
     if wrapper.kind != "read" and name in model.__ferro_generated__:
         inputs = ", ".join(sorted(model.__ferro_generated__[name]))
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a generated column the database computes from {inputs}, "
             f"which a client cannot set: {drop}, and list it in a Read DTO to "
             "send it out"
         )
     if wrapper.kind == "update" and name == model.__ferro_pk__:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
         )
     spec = model.__ferro_columns__.get(name)
     secret = getattr(spec, "secret_class", None)
     if wrapper.kind == "read" and secret is not None:
-        raise TypeError(
+        raise DtoRefusal(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
             f"as stars in place of its value: {drop}"
         )
