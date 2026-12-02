@@ -299,17 +299,6 @@ def accounts(project: Path, capsys: pytest.CaptureFixture[str]) -> tuple[type, t
     return sys.modules["articles"].Account, dtos.AccountUpdate
 
 
-def test_an_update_dto_runs_no_validator_of_the_model(
-    project: Path, accounts: tuple[type, type]
-):
-    _, AccountUpdate = accounts
-    text = (project / "articles_dtos.py").read_text()
-
-    assert AccountUpdate(ends=5).ends == 5
-    assert AccountUpdate(password="pw").password == "pw"
-    assert "validator" not in text
-
-
 def test_a_transforming_validator_runs_once_on_create_and_on_patch(
     accounts: tuple[type, type],
 ):

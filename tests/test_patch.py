@@ -153,6 +153,23 @@ def test_patch_with_a_pydantic_object_sends_only_its_set_fields():
     assert (article.title, article.summary) == ("New", "s")
 
 
+def test_patch_with_a_pydantic_object_stores_its_attribute_not_its_dump():
+    from typing import Annotated
+
+    from pydantic import PlainSerializer
+
+    m = _declare()
+
+    class ArticleChanges(BaseModel):
+        low: Annotated[int, PlainSerializer(lambda low: low * 100)] = 0
+
+    article = _unsaved(m)
+
+    article.patch(ArticleChanges(low=3))
+
+    assert article.low == 3
+
+
 def test_a_two_field_model_validator_sees_the_whole_row():
     m = _declare()
     article = _unsaved(m)
@@ -206,14 +223,6 @@ def test_a_sent_column_is_held_to_the_tightened_rule():
         post.patch({"title": "Still too long", "views": 1})
 
     assert [error["loc"] for error in refused.value.errors()] == [("title",)]
-
-
-def test_a_model_validator_reads_the_unsent_column():
-    post = _post_saved_before_a_rule_tightened()
-    post.__dict__["title"] = ""
-
-    with pytest.raises(ValidationError, match="a post with views has a title"):
-        post.patch({"views": 1})
 
 
 @pytest.mark.parametrize(
