@@ -4,7 +4,7 @@
 # ruff: noqa
 
 from articles import Article
-from ferro.dto import column, config, update_column
+from ferro.dto import column, config, require_current, update_column
 from pydantic import BaseModel, SecretStr
 from typing import Annotated
 
@@ -25,3 +25,7 @@ class ArticleUpdate(BaseModel):
 
     title: str | None = update_column(Article, "title")
     summary: str | None = update_column(Article, "summary")
+
+
+# Refuses this file once the DTOs declared in its models module change.
+require_current("articles", "cb5f2b28bf478ebf")

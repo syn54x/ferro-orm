@@ -13,11 +13,13 @@ settings are read from the model when the generated file is imported.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import inspect
+import json
 import keyword
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
@@ -678,10 +680,8 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
         for item in model.model_fields[name].metadata
         if not isinstance(item, FerroField)
     ]
-    for validator in model.__pydantic_decorators__.field_validators.values():
+    for validator in _carried_validators(model, name).values():
         info = validator.info
-        if name not in info.fields and "*" not in info.fields:
-            continue
         if info.mode == "after":
             metadata.append(AfterValidator(validator.func))
         else:
@@ -692,6 +692,122 @@ def _carried_metadata(model: type[Model], name: str) -> list[Any]:
                 )
             )
     return metadata
+
+
+def _carried_validators(model: type[Model], name: str) -> dict[str, Any]:
+    """The model's `@field_validator`s over the field, by method name, as a write or update field carries them."""
+    return {
+        key: validator
+        for key, validator in model.__pydantic_decorators__.field_validators.items()
+        if name in validator.info.fields or "*" in validator.info.fields
+    }
+
+
+def fingerprint(dtos: Iterable[Dto]) -> str:
+    """Return a digest of what a generated file holds for `dtos`.
+
+    It covers each DTO's name and kind, its listed columns in order, their
+    types, its nested targets and the field validators it carries. A
+    column's constraints and default are not in it: the generated file
+    reads them from the model at import, so changing one needs no new file.
+
+    Args:
+        dtos: The DTOs one generated file holds, in any order.
+
+    Returns:
+        A hex digest, the same in every process for the same declarations.
+    """
+    entries = sorted(
+        json.dumps(
+            [
+                dto.name,
+                dto.kind,
+                [
+                    [
+                        column.name,
+                        _spelled(column.annotation),
+                        []
+                        if dto.kind == "read"
+                        else sorted(
+                            [key, validator.info.mode]
+                            for key, validator in _carried_validators(
+                                dto.model, column.name
+                            ).items()
+                        ),
+                    ]
+                    for column in dto.columns
+                ],
+                list(dto.nested.items()),
+            ]
+        )
+        for dto in dtos
+    )
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest()[:16]
+
+
+_fingerprint_of = fingerprint
+"""`fingerprint`, for `require_current`, whose parameter takes the name."""
+
+
+def _spelled(annotation: Any) -> str:
+    """A type as the fingerprint reads it: classes by full name, `Annotated` items left out at any depth."""
+    if isinstance(annotation, typing.TypeAliasType):
+        return f"{annotation.__module__}.{annotation.__name__}"
+    origin = typing.get_origin(annotation)
+    if origin is Annotated:
+        return _spelled(annotation.__origin__)
+    args = typing.get_args(annotation)
+    if origin in (typing.Union, types.UnionType):
+        return " | ".join(_spelled(arg) for arg in args)
+    if origin is not None:
+        return f"{_spelled(origin)}[{', '.join(_spelled(arg) for arg in args)}]"
+    if isinstance(annotation, list):
+        return f"[{', '.join(_spelled(arg) for arg in annotation)}]"
+    if isinstance(annotation, type):
+        return f"{annotation.__module__}.{annotation.__qualname__}"
+    return repr(annotation)
+
+
+def require_current(module_name: str, fingerprint: str) -> None:
+    """Refuse a generated file whose models' DTOs no longer give its fingerprint.
+
+    `ferro dto sync` ends each generated file with this call, so a class
+    written from an older declaration never serves a request.
+
+    Args:
+        module_name: The models module the file was written from.
+        fingerprint: What [`fingerprint`][ferro.dto.fingerprint] gave the
+            module's DTOs when the file was written.
+
+    Raises:
+        ImportError: The module's DTOs changed since the file was written,
+            or it declares none any more; the message names the file and
+            `ferro dto sync`.
+    """
+    from ._dto_source import DTOS_SUFFIX
+    from .registry import REGISTRY
+
+    models = [
+        model
+        for model in REGISTRY.models().values()
+        if isinstance(model, type) and model.__module__ == module_name
+    ]
+    dtos = [dto for model in models for dto in resolve(model).values()]
+    if _fingerprint_of(dtos) == fingerprint:
+        return
+    generated = f"{module_name}{DTOS_SUFFIX}.py"
+    if not dtos:
+        raise ImportError(
+            f"{generated} was written from the DTOs declared in {module_name}, "
+            f"which declares none any more; run `ferro dto sync`, which removes "
+            f"{generated}, and stop importing it"
+        )
+    declaring = ", ".join(sorted({dto.model.__name__ for dto in dtos}))
+    raise ImportError(
+        f"{generated} is stale: the DTOs declared in {module_name} (on "
+        f"{declaring}) changed since it was written; run `ferro dto sync` to "
+        f"write it again"
+    )
 
 
 _FIELD_ATTRIBUTES = tuple(

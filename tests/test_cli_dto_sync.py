@@ -100,6 +100,18 @@ def write_articles(project: Path, body: str = ARTICLES) -> None:
     (project / "articles.py").write_text(textwrap.dedent(body))
 
 
+def rewrite_articles(project: Path, body: str) -> None:
+    """Change the models module after a sync, as the next process would read it."""
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    for module in ("articles", "articles_dtos"):
+        sys.modules.pop(module, None)
+    clear_registry()
+    REGISTRY.reset_for_test()
+    write_articles(project, body)
+
+
 def article_write(project: Path, capsys: pytest.CaptureFixture[str]) -> type:
     write_articles(project)
     code, _, err = sync(capsys)
@@ -248,6 +260,52 @@ def test_a_models_package_gets_its_dtos_module_beside_the_package(
     assert "models_dtos.py" in out
     ArticleWrite = importlib.import_module("models_dtos").ArticleWrite
     assert ArticleWrite(title="On sorting", token="t").slug == "draft"
+
+
+def test_sync_removes_the_file_of_a_module_that_declares_no_dto_any_more(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    write_articles(project)
+    assert sync(capsys)[0] == 0
+    rewrite_articles(project, ARTICLES.replace("__ferro_dtos__", "_was_dtos"))
+
+    code, out, err = sync(capsys)
+
+    assert code == 0, err
+    assert not (project / "articles_dtos.py").exists()
+    assert "Removed articles_dtos.py" in out
+
+
+def test_sync_and_check_leave_a_hand_written_dtos_module_alone(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from ferro.cli import main
+
+    (project / "ferro.toml").write_text(
+        'models = ["articles", "notes"]\ndialects = ["sqlite"]\n'
+    )
+    write_articles(project)
+    (project / "notes.py").write_text(
+        textwrap.dedent(
+            """
+            from ferro import Field, Model
+
+
+            class Note(Model):
+                id: int | None = Field(default=None, primary_key=True)
+                body: str
+            """
+        )
+    )
+    hand_written = "from pydantic import BaseModel\n\n\nclass NoteIn(BaseModel):\n    body: str\n"
+    (project / "notes_dtos.py").write_text(hand_written)
+
+    code, out, err = sync(capsys)
+
+    assert code == 0, err
+    assert (project / "notes_dtos.py").read_text() == hand_written
+    assert "notes_dtos.py" not in out
+    assert main(["dto", "check"]) == 0
 
 
 # -- error paths -------------------------------------------------------------------
