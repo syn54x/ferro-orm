@@ -32,7 +32,7 @@ from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 
 import ferro
 from ferro import Field, Model
-from ferro.dto import serializers
+from ferro.dto import DtoRefusal, serializers
 from tests.test_cli_dto_sync import sync
 
 pytestmark = pytest.mark.usefixtures("isolated_imports", "clean_registry")
@@ -193,14 +193,22 @@ class Article(Model):
 
 PLAIN_SERIALIZER = """
     @field_serializer("price")
-    def show_price(self, price: int) -> str:
-        return f"${price} for {self.title}"
+    @staticmethod
+    def show_price(price: int) -> str:
+        return f"${price}"
 """
 
 WRAP_SERIALIZER = """
     @field_serializer("price", mode="wrap")
-    def show_price(self, price, handler, info):
+    @staticmethod
+    def show_price(price, handler, info):
         return f"{handler(price)} in {info.mode}"
+"""
+
+READS_THE_INSTANCE = """
+    @field_serializer("price")
+    def show_price(self, price: int) -> str:
+        return f"${price} for {self.title}"
 """
 
 
@@ -222,6 +230,28 @@ def test_a_models_field_serializer_sends_the_value_as_the_model_does(
     assert read.model_dump() == article.model_dump()
     assert read.model_dump_json() == article.model_dump_json()
     assert "show_price on price" in (project / "articles_dtos.py").read_text()
+
+
+def test_a_field_serializer_that_reads_the_instance_is_refused_naming_the_fix(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    (project / "articles.py").write_text(
+        FIELD_SERIALIZED.replace("article.price, article.title", "article.price")
+        + READS_THE_INSTANCE
+    )
+
+    code, out, err = sync(capsys)
+    Article = sys.modules["articles"].Article
+    with pytest.raises(DtoRefusal) as refused:
+        Article.dtos()
+
+    assert code == 1, out
+    for said in (err, str(refused.value)):
+        assert "article.price" in said
+        assert "show_price" in said
+        assert "PlainSerializer" in said
+    assert "Traceback" not in out + err
+    assert not (project / "articles_dtos.py").exists()
 
 
 def test_a_field_serializer_added_to_the_model_makes_the_file_stale(

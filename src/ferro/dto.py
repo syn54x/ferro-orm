@@ -751,6 +751,16 @@ def _column(
             f"as stars in place of its value: {drop}"
         )
     if wrapper.kind == "read":
+        sent_by = _carried_serializer(model, name)
+        serializer = (
+            model.__pydantic_decorators__.field_serializers[sent_by]
+            if sent_by
+            else None
+        )
+        if serializer is not None and _takes_instance(serializer):
+            raise DtoRefusal(
+                f"{listed}, but {_instance_serializer_refusal(model, name, sent_by)}"
+            )
         read_type, kept = _read_type(model, name)
         return DtoColumn(
             name=name,
@@ -1267,7 +1277,7 @@ def serializer_of(model: type[Model], name: str) -> Any:
     A generated read class types a field the model sends through a field
     serializer `Annotated[<type>, serializer_of(Model, "name")]`, so the DTO
     sends the value the way the model does. A serializer that takes `self`
-    receives the DTO instance.
+    may read columns the DTO does not hold, so it is refused.
 
     Args:
         model: The model that declares the field.
@@ -1279,6 +1289,7 @@ def serializer_of(model: type[Model], name: str) -> Any:
 
     Raises:
         KeyError: The model declares no field serializer over `name`.
+        DtoRefusal: The serializer takes `self`; the message names the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -1295,7 +1306,8 @@ def serializer_of(model: type[Model], name: str) -> Any:
             watts: int
 
             @field_serializer("watts")
-            def show_watts(self, watts: int) -> str:
+            @staticmethod
+            def show_watts(watts: int) -> str:
                 return f"{watts} W"
 
 
@@ -1309,50 +1321,32 @@ def serializer_of(model: type[Model], name: str) -> Any:
     carried = _carried_serializer(model, name)
     if carried is None:
         raise KeyError(f"{model.__name__} declares no field serializer over {name}")
-    return _FieldSerializer(model, carried)
+    serializer = model.__pydantic_decorators__.field_serializers[carried]
+    if _takes_instance(serializer):
+        raise DtoRefusal(_instance_serializer_refusal(model, name, carried))
+    info = serializer.info
+    kind = WrapSerializer if info.mode == "wrap" else PlainSerializer
+    return kind(serializer.func, return_type=info.return_type, when_used=info.when_used)
 
 
-class _FieldSerializer:
-    """A model's field serializer, applied to a DTO field as the model applies it."""
+def _takes_instance(serializer: Any) -> bool:
+    """Whether a field serializer receives the instance, as pydantic reads it: a first parameter named `self`."""
+    try:
+        parameters = list(inspect.signature(serializer.func).parameters)
+    except (TypeError, ValueError):
+        return False
+    return bool(parameters) and parameters[0] == "self"
 
-    def __init__(self, model: type[Model], method: str) -> None:
-        self._model = model
-        self._decorator = model.__pydantic_decorators__.field_serializers[method]
 
-    def __get_pydantic_core_schema__(
-        self, source: Any, handler: GetCoreSchemaHandler
-    ) -> core_schema.CoreSchema:
-        from pydantic._internal._decorators import (
-            get_callable_return_type,
-            inspect_field_serializer,
-        )
-
-        schema = handler(source)
-        func, info = self._decorator.func, self._decorator.info
-        is_field_serializer, info_arg = inspect_field_serializer(func, info.mode)
-        return_type = info.return_type
-        if return_type is PydanticUndefined:
-            return_type = get_callable_return_type(func)
-        return_schema = (
-            None
-            if return_type is PydanticUndefined
-            else handler.generate_schema(return_type)
-        )
-        serialize = (
-            core_schema.wrap_serializer_function_ser_schema
-            if info.mode == "wrap"
-            else core_schema.plain_serializer_function_ser_schema
-        )
-        return {
-            **schema,
-            "serialization": serialize(
-                func,
-                is_field_serializer=is_field_serializer,
-                info_arg=info_arg,
-                return_schema=return_schema,
-                when_used=info.when_used,
-            ),
-        }
+def _instance_serializer_refusal(model: type[Model], name: str, method: str) -> str:
+    """Why a read DTO cannot carry a field serializer that receives the instance, and the fix."""
+    return (
+        f"{model.__name__}.{method} sends {name} and receives the instance as "
+        "self, so it may read a column the read DTO does not list; write it "
+        "without self, as a @staticmethod taking the value, or put the "
+        f"serializer in the column's type, as `{name}: Annotated[<type>, "
+        "PlainSerializer(<function>)]`"
+    )
 
 
 _SERIALIZERS = (PlainSerializer, WrapSerializer)

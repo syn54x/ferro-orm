@@ -46,6 +46,7 @@ What a lambda may list depends on the kind:
 | a `SecretStr` or `SecretBytes` column | refused: it would read as stars | listed | listed |
 | a relation | refused: nest it with `nested=` | refused | refused |
 | a frozen field (`Field(frozen=True)`), or a column of a model whose `model_config` sets `frozen=True` | listed | listed | refused: an update never changes it |
+| a column the model sends through a `@field_serializer` that takes `self` | refused: the serializer may read a column the DTO does not list | listed | listed |
 
 A model `Invoice` whose `number` is declared `Field(frozen=True)`, and whose `InvoiceUpdate` lists `invoice.number`, is refused when its DTOs are read:
 
@@ -146,7 +147,7 @@ It prints:
 {"id":1,"title":"Notes on the Engine","summary":null,"author":{"id":1,"name":"Ada Lovelace"}}
 ```
 
-The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
+The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. A `@field_serializer` that takes `self` may read a column the DTO does not list, so such a column is refused in a read DTO: write the serializer as a `@staticmethod` that takes the value, or put a `PlainSerializer` in the column's `Annotated` type. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
 
 ### Update DTOs
 
