@@ -41,10 +41,13 @@ from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
 
 from ._unloaded import require_loaded
 from .base import FerroField, ForwardRelation, ReverseRelation
-from .columns import ColumnSpec, column_name, retired_clause
+from ._annotation_utils import annotation_allows_none
+from .columns import _derive_nullable, retired_clause, secret_class_from_annotation
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
+    from pydantic import SecretBytes, SecretStr
+
     from .models import Model
 
 FERRO_DTOS = "__ferro_dtos__"
@@ -724,7 +727,7 @@ def _column(
             f"which a client cannot set: {drop}, and list it in a Read DTO to "
             "send it out"
         )
-    if wrapper.kind == "update" and facts.spec.primary_key:
+    if wrapper.kind == "update" and facts.primary_key:
         raise DtoRefusal(
             f"{listed}, {model.__name__}'s primary key, which an update never "
             f"changes: {drop}, and list it in a Write DTO to set it on a new row"
@@ -741,7 +744,7 @@ def _column(
             f"drop frozen=True from {model.__name__}'s model_config to update "
             "its rows"
         )
-    secret = facts.spec.secret_class
+    secret = facts.secret_class
     if wrapper.kind == "read" and secret is not None:
         raise DtoRefusal(
             f"{listed}, a {secret.__name__} column, which a read DTO would send "
@@ -770,8 +773,12 @@ def _column(
 class _ColumnFacts:
     """What the model says of one field's column, for every per-column DTO rule."""
 
-    spec: ColumnSpec
-    """The column's spec: whether it is the key, a secret, nullable."""
+    primary_key: bool
+    """Whether the column is the model's primary key."""
+    secret_class: type[SecretStr] | type[SecretBytes] | None
+    """The secret type the column holds, or `None`."""
+    nullable: bool
+    """Whether the column may hold `NULL`."""
     generated_from: frozenset[str] | None
     """The columns a generated column reads; `None` for a column a client sets."""
 
@@ -779,15 +786,28 @@ class _ColumnFacts:
 def _column_facts(model: type[Model], name: str) -> _ColumnFacts:
     """Return the column facts of the field `name`, the one lookup every rule reads.
 
-    `__ferro_columns__` is keyed by column name, which for a field declared
-    with an alias is the alias, so the field's column is found through
-    `column_name`; `__ferro_generated__` is keyed by field name.
+    Each fact is derived from the field and its `Field()` options by the
+    functions the schema compile derives it with, keyed by the field's name.
 
     Raises:
         KeyError: `model` has no field called `name`.
     """
-    spec = model.__ferro_columns__[column_name(name, model.model_fields[name])]
-    return _ColumnFacts(spec=spec, generated_from=model.__ferro_generated__.get(name))
+    field_info = model.model_fields[name]
+    # Not read from __ferro_columns__: it is keyed by a field's alias, and built
+    # without an aliased field's options, until #1056 keys it by field name.
+    declared = model.__ferro_fields__.get(name)
+    primary_key = bool(getattr(declared, "primary_key", False))
+    explicit = getattr(declared, "nullable", None)
+    return _ColumnFacts(
+        primary_key=primary_key,
+        secret_class=secret_class_from_annotation(field_info.annotation),
+        nullable=_derive_nullable(
+            explicit=explicit if isinstance(explicit, bool) else None,
+            primary_key=primary_key,
+            allows_none=annotation_allows_none(field_info.annotation),
+        ),
+        generated_from=model.__ferro_generated__.get(name),
+    )
 
 
 def _relation_fix(
@@ -1123,7 +1143,7 @@ def update_column(model: type[Model], name: str) -> Any:
         ```
     """
     metadata = _carried_metadata(model, name)
-    if not _column_facts(model, name).spec.nullable:
+    if not _column_facts(model, name).nullable:
         # Last in the metadata, so the outermost validator: it runs first.
         metadata.append(_NotNull())
     return _rebuilt(
@@ -1359,7 +1379,7 @@ def _read_type(model: type[Model], name: str) -> tuple[Any, tuple[Any, ...]]:
     on_field = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
     if on_field:
         read = Annotated[read, *on_field]
-    if _column_facts(model, name).spec.primary_key:
+    if _column_facts(model, name).primary_key:
         read = _without_none(read, where)
     found = _serializer_sets(read)
     if any(serializers != found[0] for serializers in found):
