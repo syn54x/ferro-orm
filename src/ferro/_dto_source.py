@@ -12,7 +12,8 @@ class ArticleWrite(BaseModel):
 
 The file holds what a type checker reads: each class's name, its fields in
 the lambda's order, their types, and which are required. Every rule is read
-from the model at import, through `ferro.dto.column` and `ferro.dto.config`.
+from the model at import, through `ferro.dto.column` (`ferro.dto.update_column`
+in an update class) and `ferro.dto.config`.
 Its text depends only on the declarations, so a second sync writes the same
 bytes.
 """

@@ -154,6 +154,56 @@ def test_the_json_schema_types_a_non_nullable_field_without_null(ArticleUpdate: 
     assert "required" not in schema
 
 
+VALIDATES_DEFAULTS = """
+from pydantic import ConfigDict, field_validator
+
+from ferro import Field, Model, Update
+
+CHECKED: list[object] = []
+
+
+class Article(Model):
+    __ferro_dtos__ = {{
+        "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
+    }}
+    model_config = ConfigDict({config})
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field({field})
+    summary: str | None = Field(default=None, {field})
+
+    @field_validator("title", "summary")
+    @classmethod
+    def checked(cls, value: str | None) -> str | None:
+        CHECKED.append(value)
+        return value
+"""
+
+
+@pytest.mark.parametrize(
+    ("config", "field"),
+    [("validate_default=True", ""), ("", "validate_default=True")],
+    ids=["model-config", "field"],
+)
+def test_an_omitted_field_is_never_validated_when_the_model_validates_defaults(
+    project: Path, capsys: pytest.CaptureFixture[str], config: str, field: str
+):
+    (project / "articles.py").write_text(
+        textwrap.dedent(VALIDATES_DEFAULTS.format(config=config, field=field))
+    )
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    ArticleUpdate = importlib.import_module("articles_dtos").ArticleUpdate
+    checked = sys.modules["articles"].CHECKED
+
+    assert ArticleUpdate().model_dump(exclude_unset=True) == {}
+    assert ArticleUpdate(title="x").model_fields_set == {"title"}
+    assert checked == ["x"]
+    with pytest.raises(ValidationError) as refused:
+        ArticleUpdate(title=None)
+    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
+
+
 def test_a_non_nullable_union_keeps_its_members_and_loses_null():
     from pydantic import BaseModel
 

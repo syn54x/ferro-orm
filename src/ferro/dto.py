@@ -549,6 +549,9 @@ def update_column(model: type[Model], name: str) -> Any:
     # A factory, not `default=None`: the JSON schema then shows no default,
     # since leaving a field out leaves the column as it was.
     carried.default_factory = _unset
+    # The None an omitted field gets means "not sent", so no rule checks it,
+    # whatever the model says about validating defaults.
+    carried.validate_default = False
     if not model.__ferro_columns__[name].nullable:
         # Last in the metadata, so the outermost validator: it runs first.
         carried.metadata.append(_NotNull())
