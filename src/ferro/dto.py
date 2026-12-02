@@ -12,13 +12,13 @@ settings are read from the model when the generated file is imported.
 
 from __future__ import annotations
 
-import copy
 import difflib
+import inspect
 import keyword
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import (
     AfterValidator,
@@ -29,6 +29,7 @@ from pydantic import (
     PlainValidator,
     WrapValidator,
 )
+from pydantic import Field as PydanticField
 from pydantic.fields import FieldInfo
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import PydanticCustomError, PydanticUndefined, core_schema
@@ -440,7 +441,7 @@ def column(model: type[Model], name: str) -> Any:
         name: The field's name on the model.
 
     Returns:
-        A copy of the model's `FieldInfo` for the field, without the
+        A new `FieldInfo` built from the model's field, without the
             options `Field()` keeps for the database, and with the model's
             field validators over it appended.
 
@@ -474,24 +475,54 @@ def column(model: type[Model], name: str) -> Any:
         ```
     """
     declared = model.model_fields[name]
-    carried = copy.copy(declared)
-    carried.metadata = [
-        item for item in declared.metadata if not isinstance(item, FerroField)
+    return _rebuilt(declared, _carried_metadata(model, name))
+
+
+def _carried_metadata(model: type[Model], name: str) -> list[Any]:
+    """The field's metadata without its database options, then the model's validators over it."""
+    metadata = [
+        item
+        for item in model.model_fields[name].metadata
+        if not isinstance(item, FerroField)
     ]
     for validator in model.__pydantic_decorators__.field_validators.values():
         info = validator.info
         if name not in info.fields and "*" not in info.fields:
             continue
         if info.mode == "after":
-            carried.metadata.append(AfterValidator(validator.func))
+            metadata.append(AfterValidator(validator.func))
         else:
-            carried.metadata.append(
+            metadata.append(
                 _INPUT_VALIDATOR_MODES[info.mode](
                     validator.func,
                     json_schema_input_type=info.json_schema_input_type,
                 )
             )
-    return carried
+    return metadata
+
+
+_FIELD_ATTRIBUTES = tuple(
+    name
+    for name in inspect.signature(PydanticField).parameters
+    if name in FieldInfo.__slots__
+)
+"""Every `Field()` argument a `FieldInfo` keeps as an attribute: its default, alias, title and the rest."""
+
+
+def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> FieldInfo:
+    """A new `FieldInfo` with `declared`'s attributes, `settings` over them, and `metadata`.
+
+    It is built through `Field()` and `FieldInfo.from_annotation`, never by
+    assigning onto a copy: a copy's assigned default is lost on some
+    Pydantic versions when the DTO class is built.
+    """
+    attributes = {name: getattr(declared, name) for name in _FIELD_ATTRIBUTES}
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[
+        Any, *metadata, PydanticField(**{**attributes, **settings})
+    ]
+    return FieldInfo.from_annotation(annotated)
 
 
 def update_column(model: type[Model], name: str) -> Any:
@@ -544,18 +575,21 @@ def update_column(model: type[Model], name: str) -> Any:
             raise AssertionError("a null title is refused")
         ```
     """
-    carried = column(model, name)
-    carried.default = PydanticUndefined
-    # A factory, not `default=None`: the JSON schema then shows no default,
-    # since leaving a field out leaves the column as it was.
-    carried.default_factory = _unset
-    # The None an omitted field gets means "not sent", so no rule checks it,
-    # whatever the model says about validating defaults.
-    carried.validate_default = False
+    metadata = _carried_metadata(model, name)
     if not model.__ferro_columns__[name].nullable:
         # Last in the metadata, so the outermost validator: it runs first.
-        carried.metadata.append(_NotNull())
-    return carried
+        metadata.append(_NotNull())
+    return _rebuilt(
+        model.model_fields[name],
+        metadata,
+        default=PydanticUndefined,
+        # A factory, not `default=None`: the JSON schema then shows no
+        # default, since leaving a field out leaves the column as it was.
+        default_factory=_unset,
+        # The None an omitted field gets means "not sent", so no rule checks
+        # it, whatever the model says about validating defaults.
+        validate_default=False,
+    )
 
 
 def _unset() -> None:
