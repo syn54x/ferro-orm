@@ -50,8 +50,8 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
+from ._patch import PatchPlan, validate_patch
 from .metaclass import (
-    WRITTEN_COLUMNS,
     ModelMetaclass,
     clear_stale_generated,
     forward_spec,
@@ -173,6 +173,20 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             f"{where}: {model} is a frozen model, whose instances never change. "
             f"Drop frozen=True from {model}'s model_config to patch its rows."
         )
+
+
+def _validated_by_dto(model_cls: type, sent: object) -> bool:
+    """Whether `sent` is a write or update DTO `ferro dto sync` wrote for `model_cls`."""
+    marker = getattr(type(sent), "__ferro_dto__", None)
+    if not (isinstance(marker, tuple) and len(marker) == 2):
+        return False
+    model, name = marker
+    declared = model_cls.__dict__.get("__ferro_dtos__")
+    wrapper = declared.get(name) if isinstance(declared, dict) else None
+    return model is model_cls and getattr(wrapper, "kind", None) in (
+        "write",
+        "update",
+    )
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -832,13 +846,19 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """Apply a partial update to the instance, validated as a whole row.
 
         The sent fields are merged into the instance's current values and the
-        result is validated through the model, so every field and model
-        validator sees a complete row. On success the sent fields are set and
-        the instance stays saved; on any refusal it is left as it was. Write
-        the change with `await instance.save(only=sent)`; an empty result
-        needs no save. The row is validated without calling `__init__`, as a
-        fetched row is built, so an `__init__` the model overrides does not
-        run.
+        result is validated through the model. Each sent field is held to its
+        field's rules (its type, constraints and field validators); a field
+        not sent keeps its stored value unchecked, so a row saved before a
+        rule was tightened can still be patched. Every model validator sees
+        the whole row. A field sent on a write or update DTO that `ferro dto
+        sync` wrote for this model already passed its rules on the DTO, so
+        only the field validators the DTO leaves to the model run again.
+
+        On success the sent fields are set and the instance stays saved; on
+        any refusal it is left as it was. Write the change with
+        `await instance.save(only=sent)`; an empty result needs no save. The
+        row is validated without calling `__init__`, as a fetched row is
+        built, so an `__init__` the model overrides does not run.
 
         Args:
             sent: Column names mapped to their new values, or a Pydantic
@@ -855,8 +875,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a frozen field, a column of a frozen model
                 or no column of the model; the message names the field and
                 the fix.
-            ValidationError: The row with the sent fields merged in does not
-                validate.
+            ValidationError: A sent field breaks its field's rules, or the
+                row with the sent fields merged in breaks a model validator.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -874,6 +894,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             values = {name: getattr(sent, name) for name in sent.model_fields_set}
         else:
             values = dict(sent)
+        from_dto = frozenset(values) if _validated_by_dto(model_cls, sent) else ()
         for name in sorted(values):
             _refuse_patch_name(model_cls, name)
         if not values:
@@ -886,13 +907,10 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             for name in model_cls.model_fields
             if name in self.__dict__ and name not in generated
         }
-        # As `BaseModel.__init__` validates, since a custom `__init__` drops
-        # the context that says only the sent columns are written.
-        validated = model_cls.__new__(model_cls)
-        model_cls.__pydantic_validator__.validate_python(
+        validated = validate_patch(
+            model_cls,
             row | values,
-            self_instance=validated,
-            context={WRITTEN_COLUMNS: frozenset(values)},
+            PatchPlan(written=frozenset(values), from_dto=frozenset(from_dto)),
         )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.

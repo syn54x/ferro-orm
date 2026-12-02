@@ -29,7 +29,6 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     ValidationError,
-    ValidationInfo,
 )
 from pydantic import Field as PydanticField
 from pydantic.fields import PrivateAttr
@@ -322,22 +321,6 @@ def refuse_retired_label(
         f"{enum_cls.__name__}.{member.name} ('{label}') is retired in this release: "
         "the previous release may still write it, this one does not",
     )
-
-
-#: The validation context key naming the columns a validation writes. A row
-#: validated with it writes only those, so an unwritten column may hold a
-#: stored retired label; without it every validated column is written.
-WRITTEN_COLUMNS = "ferro_written_columns"
-
-
-def _refuse_retired_label_validated(
-    enum_cls: type[Enum], labels: frozenset[str], value: Any, info: ValidationInfo
-) -> Any:
-    """Run `refuse_retired_label` on a validated field the validation writes."""
-    written = (info.context or {}).get(WRITTEN_COLUMNS)
-    if written is not None and info.field_name not in written:
-        return value
-    return refuse_retired_label(enum_cls, labels, value)
 
 
 def refuse_retired_label_write(model_cls: type, column: str, value: Any) -> None:
@@ -934,9 +917,7 @@ class ModelMetaclass(type(BaseModel)):
         """
         for field_name, (enum_cls, labels) in retired_labels.items():
             cls.model_fields[field_name].metadata.append(
-                AfterValidator(
-                    partial(_refuse_retired_label_validated, enum_cls, labels)
-                )
+                AfterValidator(partial(refuse_retired_label, enum_cls, labels))
             )
         cls.model_rebuild(force=True, raise_errors=False)
         if not cls.model_config.get("validate_assignment"):
