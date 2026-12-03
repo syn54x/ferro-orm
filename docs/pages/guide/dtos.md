@@ -163,9 +163,17 @@ A model holds two kinds of validator, and they run in different places:
 
 A validator in the type runs twice on the way to a row: once on the DTO and once on the model. A validator that gives the same result when it runs on its own output, such as `split_tags` or `str.strip`, stores the same value either way. One that does not, such as appending `"!"`, stores it twice through a DTO:
 
-```python
---8<-- "docs/examples/dtos.py:twice"
-```
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:twice"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/dtos_annotated.py:twice"
+    ```
 
 It prints:
 
@@ -180,9 +188,17 @@ The model alone stores `hi!`, and so does `patch()` with a mapping; through a DT
 
 A DTO runs no validator of the model class, so it cannot take an input that only such a validator accepts. A `@field_validator` that declares `json_schema_input_type` over a column a write or update DTO lists is refused, naming the fix, which is to move the validator into the column's type:
 
-```python
---8<-- "docs/examples/dtos.py:decorator-refused"
-```
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:decorator-refused"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/dtos_annotated.py:decorator-refused"
+    ```
 
 It prints:
 
@@ -243,9 +259,17 @@ Pass the returned names to `save(only=...)` and the `UPDATE` writes only those c
 
 A rule over two columns therefore belongs in a `@model_validator`. As a `@field_validator` on `ends` that reads `starts` from `info.data`, it runs only when a patch sends `ends`, so `trip.patch({"starts": 50})` on a trip with `starts=3, ends=10` passes; Pydantic's own validated assignment has the same gap. As a model validator, the same patch is refused:
 
-```python
---8<-- "docs/examples/dtos.py:cross-field"
-```
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:cross-field"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/dtos_annotated.py:cross-field"
+    ```
 
 It prints:
 
