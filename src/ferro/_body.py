@@ -96,7 +96,7 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
             # the DTO lists, so it never reaches the row.
             continue
         held = getattr(body, name)
-        if isinstance(held, Iterator):
+        if _holds_iterator(held):
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds an iterator, which can "
                 f"be read once, so {by} cannot both check it and hand it to "
@@ -114,6 +114,24 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
     if values:
         _refuse_changed(body, values, by, model)
     return values
+
+
+def _holds_iterator(value: Any) -> bool:
+    """Whether `value` is, or holds anywhere inside it, an iterator, which checking it would use up."""
+    if isinstance(value, Iterator):
+        return True
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_holds_iterator(item) for item in value)
+    if isinstance(value, dict):
+        return any(_holds_iterator(item) for item in value.values())
+    if isinstance(value, BaseModel):
+        return any(_holds_iterator(item) for item in value.__dict__.values())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(
+            _holds_iterator(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        )
+    return False
 
 
 def model_input(model: type[Model], values: dict[str, Any], by: str) -> dict[str, Any]:
@@ -240,7 +258,18 @@ def _refuse_changed(
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds a {shown}, which "
                 f"defines no __eq__, so {by} cannot check that the value reads "
-                f"back unchanged. Give {shown} an __eq__ that compares its values."
+                f"back unchanged. Give {shown} an __eq__ that compares its values, "
+                f"or declare the column with a subclass of {shown} that defines one."
+            )
+        if kind == "new_object":
+            raise TypeError(
+                f"{by} cannot read {named}.{name}: it holds a {shown}, which "
+                "defines no __eq__, and its own type hands back a different "
+                f"{shown} when it validates it again, so {by} cannot check that "
+                f"the value reads back unchanged. Make the validator in the "
+                f"column's type return the {shown} it is given, or move the rule "
+                f"to a @field_validator on {model.__name__}, which runs once, on "
+                "the model."
             )
         if kind == "bad_eq":
             raise TypeError(
@@ -259,14 +288,13 @@ def _refuse_changed(
 def _difference(held: Any, got: Any) -> tuple[str, str] | None:
     """How `got` differs from `held`: None for the same value, else why, with the class that decides it.
 
-    NaN is its own value, at any depth. A model, a list, a tuple and a dict
-    are compared item by item, so a NaN inside one is the same value too; a
-    leaf is compared with its own `==`, which must answer True or False, and
-    a class that defines no `__eq__` cannot be compared at all.
+    A model, a list, a tuple and a dict are compared item by item; a leaf
+    with its own `==`, which must answer True or False. A value not equal to
+    itself (a float or Decimal NaN) is the same value as one of its type that
+    is not equal to itself either, at any depth. A class that defines no
+    `__eq__` is compared by identity only when `copy.deepcopy` hands back the
+    value itself, as for a `ZoneInfo`: the type says it cannot change.
     """
-    if isinstance(held, float) and isinstance(got, float):
-        same = held == got or (held != held and got != got)
-        return None if same else ("changed", "float")
     if type(held) is type(got):
         if isinstance(held, (list, tuple)):
             if len(held) != len(got):
@@ -286,16 +314,29 @@ def _difference(held: Any, got: Any) -> tuple[str, str] | None:
             return _difference(held.__dict__, got.__dict__) or _difference(
                 held.__pydantic_extra__ or {}, got.__pydantic_extra__ or {}
             )
+    shown = type(held).__name__
     # An enum member is its own value, so identity is its equality.
     if not isinstance(held, _ATOMS) and type(held).__eq__ is object.__eq__:
-        return ("no_eq", type(held).__name__)
+        # The check validated a copy; only a type that copies a value as
+        # itself handed the validator this very object, unchangeable.
+        if copy.deepcopy(held) is not held:
+            return ("no_eq", shown)
+        return None if got is held else ("new_object", shown)
     try:
         same = held == got
     except Exception:
-        return ("bad_eq", type(held).__name__)
+        if isinstance(held, Decimal) and isinstance(got, Decimal):
+            # A signalling NaN refuses ==; compare_total orders every Decimal.
+            return None if held.compare_total(got) == 0 else ("changed", shown)
+        return ("bad_eq", shown)
     if not isinstance(same, bool):
-        return ("bad_eq", type(held).__name__)
-    return None if same else ("changed", type(held).__name__)
+        return ("bad_eq", shown)
+    if not same and type(held) is type(got):
+        try:
+            same = (held != held) is True and (got != got) is True
+        except Exception:
+            same = False
+    return None if same else ("changed", shown)
 
 
 def _checked_type(field: FieldInfo) -> Any:

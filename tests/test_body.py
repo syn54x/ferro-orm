@@ -8,6 +8,8 @@ a value that would reach the row changed is refused, naming fixes that work.
 import copy
 import dataclasses
 from collections.abc import Iterable, Sequence
+from decimal import Decimal
+from zoneinfo import ZoneInfo
 from typing import Annotated, Any
 
 import pytest
@@ -22,6 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic import Field as PydanticField
 
 from ferro import Field, Model, Update, Write, clear_registry, reset_engine
 from ferro.dto import column, config, update_column
@@ -243,7 +246,10 @@ def rebuilt(cls: type) -> Any:
 @pytest.mark.parametrize(
     ("cls", "fix"),
     [
-        (Point, "Give Point an __eq__ that compares its values."),
+        (
+            Point,
+            "Give Point an __eq__ that compares its values, or declare the column with a subclass of Point that defines one.",
+        ),
         (Murky, "Give Murky an __eq__ that returns a bool."),
     ],
     ids=["no-eq", "eq-not-a-bool"],
@@ -270,7 +276,9 @@ def test_a_value_with_no_eq_is_refused_even_when_its_type_keeps_the_same_object(
     with pytest.raises(TypeError) as refused:
         Row.from_dto(RowWrite(title=Point(x=3)))
 
-    assert str(refused.value).endswith("Give Point an __eq__ that compares its values.")
+    assert str(refused.value).endswith(
+        "Give Point an __eq__ that compares its values, or declare the column with a subclass of Point that defines one."
+    )
 
 
 class Counter(BaseModel):
@@ -470,3 +478,130 @@ def test_a_body_left_as_it_was_reads_the_same_twice():
 
     assert Row.from_dto(body).title == Row.from_dto(body).title == [Counter(n=1)]
     assert body == before
+
+
+def test_a_value_its_type_copies_as_itself_needs_no_eq():
+    # A ZoneInfo defines no __eq__, and copy.deepcopy hands it back as
+    # itself: the type says it cannot change, so the same object is the
+    # same value.
+    Row = note(ZoneInfo | None)
+    RowWrite, RowUpdate = dtos(Row, "title")
+
+    assert Row.from_dto(RowWrite(title="Europe/Paris")).title is ZoneInfo(
+        "Europe/Paris"
+    )
+    row = Row(id=1, title=None)
+    assert row.patch(RowUpdate(title="UTC")) == {"title"}
+    assert row.title is ZoneInfo("UTC")
+
+
+def fresh_zone(zone: ZoneInfo) -> ZoneInfo:
+    """Hands back a fresh zone for the cached one, and the cached one for a fresh one."""
+    cached = ZoneInfo(zone.key)
+    return ZoneInfo.no_cache(zone.key) if zone is cached else cached
+
+
+def same_zone(zone: ZoneInfo) -> ZoneInfo:
+    return zone
+
+
+def test_a_new_object_of_a_type_with_no_eq_is_refused_naming_fixes_that_work():
+    # The body holds the cached zone, which copies as itself; validating it
+    # again hands back a fresh one, which no __eq__ can say is the same.
+    Row = note(Annotated[ZoneInfo, AfterValidator(fresh_zone)] | None)
+    RowWrite, _ = dtos(Row, "title")
+    body = RowWrite(title=ZoneInfo.no_cache("UTC"))
+    assert body.title is ZoneInfo("UTC")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(body)
+
+    assert str(refused.value) == (
+        "Note.from_dto() cannot read NoteWrite.title: it holds a ZoneInfo, which "
+        "defines no __eq__, and its own type hands back a different ZoneInfo "
+        "when it validates it again, so Note.from_dto() cannot check that the "
+        "value reads back unchanged. Make the validator in the column's type "
+        "return the ZoneInfo it is given, or move the rule to a @field_validator "
+        "on Note, which runs once, on the model."
+    )
+
+    clear_registry()
+    REGISTRY.reset_for_test()
+    Row = note(Annotated[ZoneInfo, AfterValidator(same_zone)] | None)
+    RowWrite, _ = dtos(Row, "title")
+    assert Row.from_dto(RowWrite(title="UTC")).title is ZoneInfo("UTC")
+
+
+class Feed(BaseModel):
+    ticks: Iterable[int]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "sent"),
+    [
+        (list[Iterable[int]], [[1, 2]]),
+        (Iterable[int] | None, [1, 2]),
+        (Feed, {"ticks": [1, 2]}),
+    ],
+    ids=["list-item", "union-member", "model-field"],
+)
+def test_an_iterator_anywhere_in_the_value_is_refused_naming_a_list(annotation, sent):
+    Row = note(annotation)
+    RowWrite, RowUpdate = dtos(Row, "title")
+
+    for call in (
+        lambda: Row.from_dto(RowWrite.model_validate({"title": sent})),
+        lambda: Row.model_construct(id=1).patch(
+            RowUpdate.model_validate({"title": sent})
+        ),
+    ):
+        with pytest.raises(TypeError) as refused:
+            call()
+        assert "it holds an iterator, which can be read once" in str(refused.value)
+        assert str(refused.value).endswith(
+            "Declare the column as a list, as list[int] in place of Iterable[int]."
+        )
+
+
+LooseDecimal = Annotated[Decimal, PydanticField(allow_inf_nan=True)]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "sent"),
+    [
+        (LooseDecimal, "NaN"),
+        (LooseDecimal, "sNaN"),
+        (list[LooseDecimal], ["NaN", "1.5"]),
+        (dict[str, LooseDecimal], {"k": "sNaN"}),
+    ],
+    ids=["nan", "signalling-nan", "nan-in-a-list", "signalling-nan-in-a-dict"],
+)
+def test_a_decimal_nan_reads_back_as_the_same_value(annotation, sent):
+    Row = note(annotation)
+    RowWrite, RowUpdate = dtos(Row, "title")
+
+    row = Row.from_dto(RowWrite.model_validate({"title": sent}))
+    created = repr(row.title)
+    assert row.patch(RowUpdate.model_validate({"title": sent})) == {"title"}
+
+    assert "NaN" in created
+    assert repr(row.title) == created
+
+
+def uncached(zone: str | ZoneInfo) -> ZoneInfo:
+    return ZoneInfo.no_cache(zone if isinstance(zone, str) else zone.key)
+
+
+def test_a_value_with_no_eq_its_type_copies_anew_names_a_subclass_it_can_declare():
+    # A zone built with no_cache copies as a new zone, so only a type that
+    # compares zones can check it; ZoneInfo is not the user's to edit.
+    Row = note(Annotated[ZoneInfo, BeforeValidator(uncached)] | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title="UTC"))
+
+    assert str(refused.value).endswith(
+        "Give ZoneInfo an __eq__ that compares its values, or declare the column "
+        "with a subclass of ZoneInfo that defines one."
+    )

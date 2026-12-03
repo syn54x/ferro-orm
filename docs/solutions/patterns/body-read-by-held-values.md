@@ -51,14 +51,23 @@ naming the fix.
   given, changed. Validating the held value would change the caller's body
   and then compare the object with itself, so `is` and `==` both pass and the
   row stores `n` bumped twice. The copy keeps the held value untouched, and
-  a refusal leaves the body as it was. For the same reason a mutable value
-  whose class defines no `__eq__` is always refused, naming "give it an
-  `__eq__` that compares its values".
-- The comparison walks lists, tuples, dicts and models item by item, so a
-  NaN anywhere is its own value; a leaf's `==` must answer `True` or `False`.
-- An iterator (`Iterable[int]` holds a `ValidatorIterator`) is refused before
-  the check, since checking it would consume it: declare the column as a
-  `list`. A value `copy.deepcopy` cannot copy is refused naming
+  a refusal leaves the body as it was.
+- Identity is evidence exactly when `copy.deepcopy` hands back the value
+  itself (a `ZoneInfo`, a function, a class): the type says it cannot
+  change, so the validator saw the very object and the same object back is
+  the same value. Any value whose copy is a new object is compared by value,
+  and one whose class defines no `__eq__` is refused, naming an `__eq__` or a
+  subclass of the type that defines one. A type that copies as itself and
+  comes back a different object is refused naming the validator fixes.
+- The comparison walks lists, tuples, dicts and models item by item; a
+  leaf's `==` must answer `True` or `False`. A value not equal to itself is
+  the same value as one of its type that is not equal to itself either, so a
+  float or Decimal NaN passes at any depth. A Decimal signalling NaN raises
+  on `==`; `compare_total` decides it.
+- An iterator (`Iterable[int]` holds a `ValidatorIterator`) anywhere in the
+  value (a list item, a union member, a nested model's field) is refused
+  before the check, since checking it would consume it: declare the column
+  as a `list`. A value `copy.deepcopy` cannot copy is refused naming
   `__deepcopy__`.
 - A refusal names the model, the field and the type, never the value: a
   body can hold a secret or a hash.
