@@ -26,7 +26,7 @@ import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
@@ -1468,12 +1468,34 @@ def _refuse_info_validator(model: type[Model], name: str, annotation: Any) -> No
     where = f"{model.__name__}.{name}"
     found: list[Any] = []
 
+    met: list[Any] = []
+
     def note(item: Any) -> Any:
         if isinstance(item, _VALIDATORS) and _takes_info(item):
             found.append(item.func)
         return item
 
-    _Walk(where, keep=note, left="", named="a write or update DTO", fix="")(annotation)
+    def fields_of(cls: Any) -> None:
+        # A NamedTuple, TypedDict or dataclass validates each field by its
+        # own type, so a validator there is in the column's type too.
+        if cls in met or not (
+            typing.is_typeddict(cls)
+            or (
+                isinstance(cls, type)
+                and issubclass(cls, tuple)
+                and hasattr(cls, "_fields")
+            )
+            or is_dataclass(cls)
+        ):
+            return
+        met.append(cls)
+        for hint in typing.get_type_hints(cls, include_extras=True).values():
+            walk(hint)
+
+    walk = _Walk(
+        where, keep=note, left="", named="a write or update DTO", fix="", leaf=fields_of
+    )
+    walk(annotation)
     if found:
         shown = getattr(found[0], "__qualname__", repr(found[0]))
         raise DtoRefusal(
@@ -1622,6 +1644,8 @@ class _Walk:
     """How many `Annotated` items the walk has left behind or replaced so far."""
     recursed: list[Any] = field(default_factory=list)
     """Each alias, with its arguments, that the walk met inside its own value."""
+    leaf: Callable[[Any], None] | None = None
+    """Called with each type the walk reaches and does not take apart, such as a class."""
 
     def __call__(self, annotation: Any, inside: tuple[Any, ...] = ()) -> Any:
         alias, args = _alias(annotation)
@@ -1639,6 +1663,8 @@ class _Walk:
             return Annotated[inner, *kept] if kept else inner
         args = typing.get_args(annotation)
         if origin is None or origin is Literal or not args:
+            if self.leaf is not None:
+                self.leaf(annotation)
             return annotation
         before = self.changed
         rebuilt = tuple(self(arg, inside) for arg in args)
