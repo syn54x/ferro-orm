@@ -326,7 +326,7 @@ def test_a_file_written_before_the_runtime_type_was_taken_by_reference_reads_as_
     (now,) = re.findall(r'require_current\("lamps", "([0-9a-f]+)"\)', written_now)
     assert now != old
     assert written_now.replace(now, old) == written_before
-    (project / "lamps_dtos.py").write_text(written_before)
+    write_source(project / "lamps_dtos.py", written_before)
     sys.modules.pop("lamps_dtos", None)
 
     code, out = check(capsys)
@@ -337,6 +337,8 @@ def test_a_file_written_before_the_runtime_type_was_taken_by_reference_reads_as_
     assert code == 3 and "lamps_dtos.py is stale" in out
     assert sync(capsys)[0] == 0
     assert (project / "lamps_dtos.py").read_text() == written_now
+    # Sync rewrote it at the same length within the second: drop the bytecode.
+    write_source(project / "lamps_dtos.py", written_now)
     assert importlib.import_module("lamps_dtos").LampWrite(title="t").tags == []
 
 
