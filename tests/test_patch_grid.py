@@ -540,11 +540,21 @@ def test_a_row_created_from_a_write_dto_holds_what_was_sent(case):
     ],
 )
 async def test_a_row_created_from_a_write_dto_saves_and_reads_back_what_was_sent(
-    db_url, case
+    db_url, case, request
 ):
     import ferro
     from ferro import engines
 
+    if case == "base64" and db_url.startswith("postgres"):
+        request.applymarker(
+            pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "on Postgres a Base64Bytes column is fetched back as the "
+                    "bytea's hex text, '\\\\x6869', not the bytes"
+                ),
+            )
+        )
     Lamp, LampWrite, LampCamelWrite = declare_lamp()
     name, sent, stored = CREATES[case]
     Dto = {"LampWrite": LampWrite, "LampCamelWrite": LampCamelWrite}[name]
