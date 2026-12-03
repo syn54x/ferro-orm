@@ -267,6 +267,64 @@ def test_a_field_validator_sees_a_later_sent_field_as_stored():
     assert ("low sees high", 5) in CALLS
 
 
+def test_a_model_that_refers_to_itself_is_patched():
+    class Tree(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = Field(default="", max_length=8)
+        kids: list["Tree"] = Field(default_factory=list)
+
+    # Its schema reaches the fields through a reference to its own definition.
+    schema = Tree.__pydantic_core_schema__
+    assert schema["type"] == "definitions"
+    assert schema["schema"]["type"] == "definition-ref"
+    tree = Tree(id=1, name="root")
+
+    assert tree.patch({"name": "trunk", "kids": [{"name": "leaf"}]}) == {
+        "name",
+        "kids",
+    }
+    assert (tree.name, [kid.name for kid in tree.kids]) == ("trunk", ["leaf"])
+    with pytest.raises(ValidationError):
+        tree.patch({"name": "far too long"})
+
+
+def test_a_patch_after_the_models_schema_is_rebuilt_checks_the_new_schema():
+    from annotated_types import Le
+
+    Row = declare()
+    row = stored(Row)
+    assert row.patch({"starts": 7}) == {"starts"}
+
+    Row.model_fields["starts"].metadata.append(Le(5))
+    Row.model_rebuild(force=True)
+
+    with pytest.raises(ValidationError, match="less than or equal to 5"):
+        row.patch({"starts": 6})
+    assert row.starts == 7
+
+
+def test_a_before_model_validator_that_drops_a_sent_field_is_refused_naming_it():
+    class Trip(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+        @model_validator(mode="before")
+        @classmethod
+        def _drops_name(cls, data):
+            return {key: value for key, value in data.items() if key != "name"}
+
+    trip = Trip.model_construct(id=1, name="n")
+
+    with pytest.raises(ValidationError) as refused:
+        trip.patch({"name": "x"})
+
+    assert (
+        "a before model validator must return the row as a dict holding every "
+        "field patch() sends"
+    ) in str(refused.value)
+    assert trip.name == "n"
+
+
 def test_what_each_model_validator_mode_gets():
     seen: dict[str, Any] = {}
 
