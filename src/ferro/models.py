@@ -50,8 +50,8 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
+from ._patch import validate_patch
 from .metaclass import (
-    WRITTEN_COLUMNS,
     ModelMetaclass,
     clear_stale_generated,
     forward_spec,
@@ -879,33 +879,31 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         _unloaded.require_loaded(self)
         model_cls = type(self)
         if isinstance(sent, BaseModel):
-            values = {name: getattr(sent, name) for name in sent.model_fields_set}
+            # A body turns back into input as `Model(**body.model_dump())` does.
+            values = sent.model_dump(
+                include=set(sent.model_fields_set), round_trip=True
+            )
         else:
             values = dict(sent)
         for name in sorted(values):
             _refuse_patch_name(model_cls, name)
         if not values:
             return frozenset()
-        generated = model_cls.__ferro_generated__
-        # A generated column holds what the database computed, or None once an
-        # input changed, so it validates as its default.
-        row = {
+        stored = {
             name: self.__dict__[name]
             for name in model_cls.model_fields
-            if name in self.__dict__ and name not in generated
+            if name in self.__dict__
         }
-        # As `BaseModel.__init__` validates, since a custom `__init__` drops
-        # the context that says which columns the patch writes.
-        validated = model_cls.__new__(model_cls)
-        model_cls.__pydantic_validator__.validate_python(
-            row | values,
-            self_instance=validated,
-            context={WRITTEN_COLUMNS: frozenset(values)},
-        )
+        # A model validator sees a generated column the patch makes stale as
+        # the instance will hold it: None until the save reads it back.
+        for name, inputs in model_cls.__ferro_generated__.items():
+            if name in stored and not inputs.isdisjoint(values):
+                stored[name] = None
+        validated = validate_patch(model_cls, stored, values)
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
-        for name in values:
-            self.__dict__[name] = validated.__dict__[name]
+        for name, value in validated.items():
+            self.__dict__[name] = value
         self.__pydantic_fields_set__.update(values)
         clear_stale_generated(self, values)
         prune_cached_relations(self)

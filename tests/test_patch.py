@@ -1,4 +1,4 @@
-"""`instance.patch(sent)`: a partial update validated as a whole row.
+"""`instance.patch(sent)`: a partial update, each sent field validated once and the model's rules once.
 
 ```python
 article = await Article.get(1)
@@ -7,9 +7,10 @@ await article.save(only=sent)
 # UPDATE "article" SET "summary" = $1, "low" = $2 WHERE "id" = $3
 ```
 
-The sent fields are merged into the stored row and validated through the
-model, so a model validator comparing two fields sees both. A refusal leaves
-the instance as it was.
+Each sent field is validated as an assignment, then the model's
+`@model_validator`s run on the row the sent fields make with the stored
+ones, so a model validator comparing two fields sees both. An unsent column
+is never validated. A refusal leaves the instance as it was.
 """
 
 import re
@@ -153,7 +154,8 @@ def test_patch_with_a_pydantic_object_sends_only_its_set_fields():
     assert (article.title, article.summary) == ("New", "s")
 
 
-def test_patch_with_a_pydantic_object_stores_its_attribute_not_its_dump():
+def test_patch_with_a_pydantic_object_stores_its_round_trip_dump():
+    """A body turns back into input as `Model(**body.model_dump())` does, so its own serializer runs."""
     from typing import Annotated
 
     from pydantic import PlainSerializer
@@ -161,13 +163,38 @@ def test_patch_with_a_pydantic_object_stores_its_attribute_not_its_dump():
     m = _declare()
 
     class ArticleChanges(BaseModel):
-        low: Annotated[int, PlainSerializer(lambda low: low * 100)] = 0
+        low: Annotated[int, PlainSerializer(lambda low: low + 1)] = 0
 
     article = _unsaved(m)
 
     article.patch(ArticleChanges(low=3))
 
-    assert article.low == 3
+    assert article.low == 4
+
+
+def test_a_one_way_serializer_on_the_models_column_does_not_reach_what_patch_stores():
+    from typing import Annotated
+
+    from pydantic import PlainSerializer
+
+    from ferro.dto import config, update_column
+
+    class Invoice(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        cents: Annotated[
+            int, PlainSerializer(lambda cents: f"{cents / 100:.2f} USD")
+        ] = 0
+
+    class InvoiceUpdate(BaseModel):
+        model_config = config(Invoice, extra="forbid")
+
+        cents: int | None = update_column(Invoice, "cents")
+
+    invoice = Invoice(id=1, cents=100)
+
+    assert invoice.patch(InvoiceUpdate(cents=250)) == {"cents"}
+    assert invoice.cents == 250
+    assert invoice.model_dump()["cents"] == "2.50 USD"
 
 
 def test_a_two_field_model_validator_sees_the_whole_row():
@@ -199,14 +226,12 @@ def _post_saved_before_a_rule_tightened() -> Model:
     return Post.model_construct(id=1, title="Longer than five", views=0)
 
 
-def test_a_row_breaking_a_tightened_rule_is_refused_naming_the_column():
+def test_a_row_breaking_a_tightened_rule_is_patchable_when_the_patch_leaves_that_column():
     post = _post_saved_before_a_rule_tightened()
 
-    with pytest.raises(ValidationError) as refused:
-        post.patch({"views": 1})
+    assert post.patch({"views": 1}) == {"views"}
 
-    assert [error["loc"] for error in refused.value.errors()] == [("title",)]
-    assert (post.title, post.views) == ("Longer than five", 0)
+    assert (post.title, post.views) == ("Longer than five", 1)
 
 
 def test_a_row_breaking_a_tightened_rule_is_repaired_in_the_same_patch():
@@ -473,3 +498,201 @@ def test_a_model_with_a_retired_label_validates_under_any_context():
     assert ticket.status is TicketStatus.OPEN
     with pytest.raises(ValidationError, match="retired"):
         Ticket.model_validate({"id": 2, "status": "canceled"}, context=[1])
+
+
+def _trip(rule: str) -> type[Model]:
+    """A trip whose `ends` must follow `starts`, checked by a field or a model validator."""
+    from pydantic import ValidationInfo, field_validator
+
+    if rule == "field":
+
+        class Trip(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            starts: int = 0
+            ends: int = 0
+
+            @field_validator("ends")
+            @classmethod
+            def ends_after_starts(cls, ends: int, info: ValidationInfo) -> int:
+                if ends <= info.data["starts"]:
+                    raise ValueError("ends must be after starts")
+                return ends
+
+        return Trip
+
+    class Trip(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        starts: int = 0
+        ends: int = 0
+
+        @model_validator(mode="after")
+        def ends_after_starts(self):
+            if self.ends <= self.starts:
+                raise ValueError("ends must be after starts")
+            return self
+
+    return Trip
+
+
+def test_a_cross_field_rule_on_an_unsent_column_runs_only_as_a_model_validator():
+    by_field, by_model = _trip("field")(id=1, starts=3, ends=10), None
+
+    assert by_field.patch({"starts": 50}) == {"starts"}
+    assert (by_field.starts, by_field.ends) == (50, 10)
+
+    clear_registry()
+    REGISTRY.reset_for_test()
+    by_model = _trip("model")(id=1, starts=3, ends=10)
+    with pytest.raises(ValidationError, match="ends must be after starts"):
+        by_model.patch({"starts": 50})
+    assert by_model.starts == 3
+
+
+def test_a_wrap_model_validator_gets_the_row_as_a_dict_and_a_before_one_drops_its_unsent_edits():
+    from pydantic import model_validator as rule
+
+    seen = {}
+
+    class Trip(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        starts: int = 0
+        ends: int = 0
+        name: str = ""
+
+        @rule(mode="before")
+        @classmethod
+        def first(cls, data):
+            seen["before"] = dict(data)
+            return {**data, "name": "edited"}
+
+        # Declared last, so it runs first, around the rest.
+        @rule(mode="wrap")
+        @classmethod
+        def around(cls, data, handler):
+            seen["wrap"] = dict(data)
+            return handler(data)
+
+    trip = Trip.model_construct(id=1, starts=3, ends=10, name="n")  # as a fetched row
+    seen.clear()
+
+    assert trip.patch({"starts": "5"}) == {"starts"}
+
+    # Pydantic's own assignment hands a wrap validator the old instance; a
+    # patch hands it the row as a dict, as the constructor does.
+    assert isinstance(seen["wrap"], dict) and seen["wrap"]["starts"] == "5"
+    # Stored values for unsent columns, the raw value for the sent one.
+    assert seen["before"] == {"id": 1, "starts": "5", "ends": 10, "name": "n"}
+    assert (trip.starts, trip.name) == (5, "n")
+
+
+class Grade(StrEnum):
+    __ferro_retired_labels__ = frozenset({"retired"})
+    OPEN = "open"
+    RETIRED = "retired"
+
+
+def test_two_refused_fields_keep_each_custom_errors_type_message_and_context():
+    from pydantic import field_validator
+    from pydantic_core import PydanticCustomError
+
+    class Seat(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        grade: Grade = Grade.OPEN
+        row: int = 1
+
+        @field_validator("row")
+        @classmethod
+        def row_exists(cls, row: int) -> int:
+            if row > 30:
+                raise PydanticCustomError(
+                    "no_such_row", "row {row} is past the last row", {"row": row}
+                )
+            return row
+
+    seat = Seat(id=1)
+    alone = {}
+    for sent in ({"grade": "retired"}, {"row": 31}):
+        with pytest.raises(ValidationError) as refused:
+            seat.patch(sent)
+        (alone[next(iter(sent))],) = refused.value.errors(include_url=False)
+
+    with pytest.raises(ValidationError) as refused:
+        seat.patch({"grade": "retired", "row": 31})
+
+    errors = refused.value.errors(include_url=False)
+    assert errors == [alone["grade"], alone["row"]]
+    assert errors[1]["type"] == "no_such_row"
+    assert errors[1]["msg"] == "row 31 is past the last row"
+    assert errors[1]["ctx"] == {"row": 31}
+    assert (seat.grade, seat.row) == (Grade.OPEN, 1)
+
+
+def test_a_model_validator_sees_a_generated_column_the_patch_makes_stale_as_none():
+    seen = []
+
+    class Box(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        low: int = 0
+        high: int = 10
+        title: str = ""
+        spread: int | None = Field(
+            default=None, generated=lambda box: fn.abs(box.high - box.low)
+        )
+
+        @model_validator(mode="after")
+        def _sees(self):
+            seen.append(self.spread)
+            return self
+
+    box = Box.model_construct(id=1, low=0, high=10, title="", spread=10)
+    seen.clear()
+
+    box.patch({"title": "t"})
+    box.patch({"low": 4})
+
+    assert seen == [10, None]
+    assert box.__dict__["spread"] is None
+
+
+def test_validation_alias_strict_mode_and_extra_fields_hold_in_a_patch():
+    class Loose(Model):
+        model_config = ConfigDict(extra="allow")
+
+        id: int | None = Field(default=None, primary_key=True)
+        code: int = Field(default=0, validation_alias="Code")
+
+    class Strict(Model):
+        model_config = ConfigDict(strict=True)
+
+        id: int | None = Field(default=None, primary_key=True)
+        count: int = 0
+
+    loose = Loose(id=1, Code=1, colour="red")
+    assert loose.patch({"code": "7"}) == {"code"}
+    assert (loose.code, loose.model_extra) == (7, {"colour": "red"})
+
+    strict = Strict(id=1)
+    with pytest.raises(ValidationError, match="valid integer"):
+        strict.patch({"count": "7"})
+    assert strict.patch({"count": 7}) == {"count"} and strict.count == 7
+
+
+def test_a_core_schema_patch_cannot_read_is_refused_naming_the_node_it_found():
+    from pydantic_core import core_schema
+
+    class Wrapped(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            return core_schema.chain_schema([handler(source)])
+
+    wrapped = Wrapped(id=1, title="old")
+
+    with pytest.raises(TypeError) as refused:
+        wrapped.patch({"title": "new"})
+
+    assert "patch() cannot read Wrapped's pydantic schema" in str(refused.value)
+    assert "found 'chain'" in str(refused.value)
+    assert wrapped.title == "old"
