@@ -40,6 +40,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     PlainSerializer,
     PlainValidator,
+    Tag,
     WrapSerializer,
     WrapValidator,
 )
@@ -1311,10 +1312,14 @@ def _read_item(item: Any) -> Any:
     `Base64Bytes`, both validates and serializes: the read field keeps how
     it sends a value and not how it reads one, since a stored value is
     already what the item made it. Anything else (a docstring, a JSON
-    schema note) checks nothing and is kept.
+    schema note) checks nothing and is kept. A union's `Tag` and
+    `Discriminator`, and the discriminator of a `Field(...)` in the type,
+    select which member reads a stored value, so they are kept too.
     """
-    if isinstance(item, _SERIALIZERS):
+    if isinstance(item, (*_SERIALIZERS, Tag, Discriminator)):
         return item
+    if isinstance(item, FieldInfo) and item.discriminator is not None:
+        return PydanticField(discriminator=item.discriminator)
     if isinstance(item, (*_VALIDATORS, *_CONSTRAINTS)):
         return None
     if hasattr(item, "__get_pydantic_core_schema__"):
@@ -1444,16 +1449,17 @@ def _discriminated(annotation: Any, declared: FieldInfo) -> Any:
 
     Pydantic applies a field's discriminator to the schema it builds from the
     field's own annotation, which a DTO field replaces with the type it takes
-    from the model, so the discriminator moves into that type. Every other
-    `Field()` option Pydantic applies to the type is already in the field's
-    metadata.
+    from the model, so the discriminator moves into that type. It goes in as
+    `Field(discriminator=...)`, which Pydantic applies to the built schema
+    of the type as it does for the model's field, so every spelling the
+    model takes (a `type` alias, a callable `Discriminator`) works the same.
+    Every other `Field()` option Pydantic applies to the type is already in
+    the field's metadata.
     """
     tag = declared.discriminator
     if tag is None:
         return annotation
-    return Annotated[
-        annotation, tag if isinstance(tag, Discriminator) else Discriminator(tag)
-    ]
+    return Annotated[annotation, PydanticField(discriminator=tag)]
 
 
 def _update_runtime(model: type[Model], name: str) -> Any:

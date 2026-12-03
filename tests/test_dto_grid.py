@@ -374,9 +374,10 @@ def test_a_read_through_a_self_applied_or_recursive_alias_is_right_or_refused(
 
 OPTIONS_SOURCE = """
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Discriminator, Tag
+from pydantic import Field as PydanticField
 
 from ferro import Field, Model, {kind}
 
@@ -388,6 +389,19 @@ class Cat(BaseModel):
 class Dog(BaseModel):
     kind: Literal["dog"] = "dog"
     barks: bool = True
+
+
+class Kitten(BaseModel):
+    kind: Literal["cat", "kitten"] = "cat"
+
+
+type Pet = Cat | Dog
+
+
+def pick(value):
+    return value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)
+
+
 
 
 class Thing(Model):
@@ -407,6 +421,33 @@ FIELD_OPTIONS = {
             {"kind": "cat"},
             {"kind": "dog", "barks": 0},
         ),
+    ),
+    "discriminator-alias": (
+        'Pet = Field(default_factory=Cat, discriminator="kind")',
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-callable": (
+        "Annotated[Cat, Tag('cat')] | Annotated[Dog, Tag('dog')] = "
+        "Field(default_factory=Cat, discriminator=Discriminator(pick))",
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-callable-in-type": (
+        "Annotated[Annotated[Cat, Tag('cat')] | Annotated[Dog, Tag('dog')], "
+        "Discriminator(pick)] = Field(default_factory=Cat)",
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-nullable": (
+        'Cat | Dog | None = Field(default=None, discriminator="kind")',
+        (None, {}, {"kind": "dog"}, {"kind": "fox"}),
+    ),
+    "discriminator-nested": (
+        'list[Annotated[Cat | Dog, PydanticField(discriminator="kind")]] = '
+        "Field(default_factory=list)",
+        ([{}], [{"kind": "dog"}], [{"kind": "fox"}], []),
+    ),
+    "discriminator-multi-value-tag": (
+        'Kitten | Dog = Field(default_factory=Kitten, discriminator="kind")',
+        ({"kind": "kitten"}, {"kind": "cat"}, {"kind": "dog"}, {"kind": "fox"}),
     ),
     "union-mode": (
         'int | str = Field(default=0, union_mode="left_to_right")',
@@ -468,17 +509,34 @@ def test_a_field_option_on_the_column_checks_on_the_dto_as_on_the_model(
     assert dto.get("$defs") == model.get("$defs")
 
 
-def test_a_read_dto_reads_a_discriminated_column_by_its_tag(project, capsys):
-    annotation, _ = FIELD_OPTIONS["discriminator"]
+@pytest.mark.parametrize(
+    ("option", "stored", "wrap"),
+    [
+        ("discriminator", "Dog(barks=False)", lambda v: v),
+        ("discriminator-alias", "Dog(barks=False)", lambda v: v),
+        ("discriminator-callable", "Dog(barks=False)", lambda v: v),
+        ("discriminator-callable-in-type", "Dog(barks=False)", lambda v: v),
+        ("discriminator-nullable", "Dog(barks=False)", lambda v: v),
+        ("discriminator-nested", "Dog(barks=False)", lambda v: [v]),
+        ("discriminator-multi-value-tag", "Kitten(kind='kitten')", lambda v: v),
+    ],
+)
+def test_a_read_dto_reads_a_discriminated_column_by_its_tag(
+    project, capsys, option, stored, wrap
+):
+    annotation, _ = FIELD_OPTIONS[option]
     source = OPTIONS_SOURCE.format(kind="Read", annotation=annotation)
     write_source(project / "things.py", source)
     assert sync(capsys)[0] == 0
     models = sys.modules["things"]
     Dto = importlib.import_module("things_dtos").ThingDto
+    value = wrap(eval(stored, vars(models)))
 
-    read = Dto.model_validate(SimpleNamespace(x=models.Dog(barks=False)))
+    read = Dto.model_validate(SimpleNamespace(x=value))
 
-    assert read.x == models.Dog(barks=False)
-    assert "discriminator" in Dto.model_json_schema()["properties"]["x"]
+    assert read.x == value
+    assert read.model_dump() == {
+        "x": models.Thing.model_construct(x=value).model_dump()["x"]
+    }
     with pytest.raises(ValidationError, match="union_tag"):
-        Dto.model_validate(SimpleNamespace(x={"kind": "fox"}))
+        Dto.model_validate(SimpleNamespace(x=wrap({"kind": "fox"})))
