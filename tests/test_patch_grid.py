@@ -453,18 +453,8 @@ def test_a_sent_column_holding_a_model_stores_it_whatever_its_alias_spelling(
     Body = create_model("LampChanges", shade=(annotation, None))
     lamp = Lamp(id=1)
 
-    if kind == "body" and nested == "split-aliases":
-        # No dump of it reads back: refused before validation, naming the mapping.
-        with pytest.raises(TypeError) as refused:
-            lamp.patch(Body(shade=value))
-        assert str(refused.value) == (
-            "patch() cannot read LampChanges.shade: it holds a Split, whose "
-            "max_width is sent as 'outWidth' and read as 'inWidth', so no dump "
-            "of it reads back. Pass the values as a mapping, as "
-            "patch({'shade': ...})."
-        )
-        assert lamp.shade is None
-        return
+    # A nested model is handed over as the instance it is, so how it spells
+    # its fields never matters: the split aliases are read as the rest are.
     sent = Body(shade=value) if kind == "body" else {"shade": value}
 
     assert lamp.patch(sent) == {"shade"}
@@ -559,15 +549,30 @@ CREATES = {
 }
 """Each create case: the write DTO, the body as a client sends it, and what the row holds."""
 
+MODEL_INPUT = {
+    "json": {"tags": '["a", "b"]'},
+    "base64": {"blob": b"aGk="},
+    "nested-alias": {"hood": Aliased(maxWidth=3)},
+    "dto-alias-generator": {"full_name": "Ada", "tags": '["x"]'},
+}
+"""Each create case's client input, as the model's own constructor takes it."""
+
 HYDRATION_FINDINGS = {
-    "json": "a Json[...] column is fetched back as its JSON text, not the list",
-    "dto-alias-generator": "a Json[...] column is fetched back as its JSON text",
+    "json": (
+        AssertionError,
+        "#1062: a Json[...] column is fetched back as its JSON text, not the list",
+    ),
+    "dto-alias-generator": (
+        AssertionError,
+        "#1062: a Json[...] column is fetched back as its JSON text",
+    ),
     "nested-alias": (
-        "a column holding a model with Field(alias=...) is saved under field "
-        "names and cannot be fetched back, as the model reads it by alias"
+        ValueError,
+        "#1064: a column holding a model with Field(alias=...) is saved under field "
+        "names and cannot be fetched back, as the model reads it by alias",
     ),
 }
-"""Cases whose save and fetch fail against merged behaviour, with no DTO involved, each with its reason."""
+"""Fetches that fail on the model's own path, no DTO involved: the error raised and the issue."""
 
 
 @pytest.mark.parametrize("case", CREATES)
@@ -577,8 +582,11 @@ def test_a_row_created_from_a_write_dto_holds_what_was_sent(case):
     Dto = {"LampWrite": LampWrite, "LampCamelWrite": LampCamelWrite}[name]
 
     lamp = Lamp.from_dto(Dto.model_validate(sent))
+    built = Lamp(**MODEL_INPUT[case])
 
     assert lamp.id is None
+    # The row from_dto builds is the row the constructor builds, before any save.
+    assert lamp.model_dump() == built.model_dump()
     for column, value in stored.items():
         assert getattr(lamp, column) == value, column
 
@@ -590,16 +598,23 @@ def test_a_row_created_from_a_write_dto_holds_what_was_sent(case):
     [
         pytest.param(
             case,
-            marks=[pytest.mark.xfail(strict=True, reason=HYDRATION_FINDINGS[case])]
+            marks=[
+                pytest.mark.xfail(
+                    strict=True,
+                    raises=HYDRATION_FINDINGS[case][0],
+                    reason=HYDRATION_FINDINGS[case][1],
+                )
+            ]
             if case in HYDRATION_FINDINGS
             else [],
         )
         for case in CREATES
     ],
 )
-async def test_a_row_created_from_a_write_dto_saves_and_reads_back_what_was_sent(
+async def test_the_constructors_row_for_each_create_case_saves_and_reads_back(
     db_url, case, request
 ):
+    """The fetch alone, on the model's own path: what a row from_dto builds would meet."""
     import ferro
     from ferro import engines
 
@@ -607,22 +622,22 @@ async def test_a_row_created_from_a_write_dto_saves_and_reads_back_what_was_sent
         request.applymarker(
             pytest.mark.xfail(
                 strict=True,
+                raises=AssertionError,
                 reason=(
-                    "on Postgres a Base64Bytes column is fetched back as the "
-                    "bytea's hex text, '\\\\x6869', not the bytes"
+                    "#1065: on Postgres a Base64Bytes column is fetched back as "
+                    "the bytea's hex text, not the bytes"
                 ),
             )
         )
-    Lamp, LampWrite, LampCamelWrite = declare_lamp()
-    name, sent, stored = CREATES[case]
-    Dto = {"LampWrite": LampWrite, "LampCamelWrite": LampCamelWrite}[name]
+    Lamp, _, _ = declare_lamp()
+    _, _, stored = CREATES[case]
     await ferro.connect(db_url, auto_migrate=True)
 
-    lamp = Lamp.from_dto(Dto.model_validate(sent))
+    built = Lamp(**MODEL_INPUT[case])
     async with engines.session():
-        await lamp.save()
+        await built.save()
     async with engines.session():
-        fetched = await Lamp.get(lamp.id)
+        fetched = await Lamp.get(built.id)
 
     for column, value in stored.items():
         assert getattr(fetched, column) == value, column

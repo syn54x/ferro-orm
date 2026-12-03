@@ -5,7 +5,15 @@ from pathlib import Path
 from typing import Annotated
 
 import pytest
-from pydantic import BeforeValidator, ConfigDict, SecretBytes, SecretStr
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    ConfigDict,
+    PlainValidator,
+    SecretBytes,
+    SecretStr,
+    WrapValidator,
+)
 
 import ferro
 from ferro import (
@@ -499,10 +507,11 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         ("editor", "WriterRead", Writer, True),
     ]
     assert [column.field_type for column in write.columns] == [str, int]
-    # The column's constraint checks on the DTO; its serializer is left behind.
+    # The column's own type: its constraint checks on the DTO and its
+    # serializer stays, since from_dto and patch read the values held, not a dump.
     assert [column.runtime_type for column in write.columns] == [
         Annotated[str, MaxLen(120)],
-        int,
+        Annotated[int, as_text],
     ]
     update = Article.dtos()["ArticleUpdate"]
     assert [column.field_type for column in update.columns] == [str | None, int | None]
@@ -936,3 +945,81 @@ def test_a_decorators_declared_input_type_is_refused_on_write_and_update(case):
 
     with pytest.raises(DtoRefusal):
         create_model("ArticleWrite", tags=(list[str], column(Article, "tags")))
+
+
+def _with_info(value, info):
+    return value
+
+
+def _context_only(value, info):
+    return value if info.context is None else value
+
+
+def _wrapped_with_info(value, handler, info):
+    return handler(value)
+
+
+def _plain(value):
+    return value
+
+
+_INFO_PLACES = {
+    "after": (Annotated[str, AfterValidator(_with_info)], "_with_info"),
+    "before": (Annotated[str, BeforeValidator(_with_info)], "_with_info"),
+    "plain": (Annotated[str, PlainValidator(_with_info)], "_with_info"),
+    "wrap": (Annotated[str, WrapValidator(_wrapped_with_info)], "_wrapped_with_info"),
+    "list-item": (list[Annotated[str, AfterValidator(_with_info)]], "_with_info"),
+    "union-member": (Annotated[str, AfterValidator(_with_info)] | int, "_with_info"),
+    "context-only": (Annotated[str, AfterValidator(_context_only)], "_context_only"),
+}
+"""A validator that takes info, in each place a column's type can hold one, and its name."""
+
+
+@pytest.mark.parametrize("wrapper", [Write, Update])
+@pytest.mark.parametrize("place", _INFO_PLACES)
+def test_a_validator_in_the_type_that_takes_info_is_refused_on_write_and_update(
+    place, wrapper
+):
+    """A write or update DTO validates a column without the row's other columns.
+
+    So `info.data` is not the row, and a cross-column rule there fails with a
+    bare `KeyError` on a request. Any validator that takes `info` is refused,
+    one that reads only `info.context` or `info.field_name` included: the
+    refusal reads the validator's signature, not its body.
+    """
+    annotation, validator = _INFO_PLACES[place]
+    Article = type(
+        "Article",
+        (Model,),
+        {
+            "__module__": __name__,
+            "__annotations__": {"id": int | None, "title": annotation},
+            "__ferro_dtos__": {"ArticleDto": wrapper(lambda article: (article.title,))},
+            "id": Field(default=None, primary_key=True),
+        },
+    )
+
+    with pytest.raises(DtoRefusal) as refused:
+        Article.dtos()
+
+    assert str(refused.value) == (
+        f"Article.title: the column's type holds {validator}, a validator that "
+        "takes info, and a write or update DTO validates the column without the "
+        "row's other columns, so info.data is not the row; move a rule over "
+        "other columns to a @model_validator on Article, or drop the info "
+        "parameter if the validator does not need it"
+    )
+
+
+def test_a_validator_that_takes_no_info_and_a_read_dto_are_not_refused():
+    class Article(Model):
+        __ferro_dtos__ = {
+            "ArticleWrite": Write(lambda article: (article.title,)),
+            "ArticleRead": Read(lambda article: (article.id, article.slug)),
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: Annotated[str, AfterValidator(_plain)] = ""
+        slug: Annotated[str, AfterValidator(_with_info)] = ""
+
+    assert set(Article.dtos()) == {"ArticleWrite", "ArticleRead"}

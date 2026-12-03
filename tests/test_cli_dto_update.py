@@ -380,11 +380,21 @@ def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
 ):
     Account, AccountUpdate = accounts
     account = Account(id=1, starts=3)
+    body = build(AccountUpdate)
 
-    with pytest.raises(ValidationError) as refused:
-        account.patch(build(AccountUpdate))
+    # A body that does not validate its own values again is refused before
+    # the model sees them; one whose class takes them reaches the model.
+    refused_by = TypeError if type(body) is AccountUpdate else ValidationError
+    with pytest.raises(refused_by) as refused:
+        account.patch(body)
 
-    assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
+    if refused_by is TypeError:
+        assert "patch() cannot read AccountUpdate: AccountUpdate does not validate" in (
+            str(refused.value)
+        )
+        assert "build it by validating its input instead" in str(refused.value)
+    else:
+        assert [error["loc"] for error in refused.value.errors()] == [("ends",)]
     assert account.ends == 10
 
 
@@ -439,10 +449,10 @@ def test_a_column_with_a_serializer_is_patched_with_the_value_sent(invoices, as_
     assert (invoice.cents, invoice.watts) == (1999, 60)
 
 
-def test_a_write_dto_dump_builds_the_row_the_client_sent(invoices):
+def test_a_write_dto_builds_the_row_the_client_sent_whatever_its_serializers(invoices):
     models, dtos = invoices
 
-    invoice = models.Invoice(**dtos.InvoiceWrite(cents=1999, watts=60).model_dump())
+    invoice = models.Invoice.from_dto(dtos.InvoiceWrite(cents=1999, watts=60))
 
     assert (invoice.cents, invoice.watts) == (1999, 60)
 
@@ -455,7 +465,7 @@ def test_a_read_dto_still_sends_the_column_through_its_serializer(invoices):
     assert read.model_dump() == {"cents": 19, "watts": "60 W"}
 
 
-def test_a_validator_in_the_columns_type_runs_on_the_dto_and_again_on_the_model(
+def test_a_validator_in_the_columns_type_runs_on_the_dto_its_check_and_the_model(
     project: Path, invoices
 ):
     models, dtos = invoices
@@ -463,10 +473,11 @@ def test_a_validator_in_the_columns_type_runs_on_the_dto_and_again_on_the_model(
 
     body = dtos.InvoiceWrite(slug="On Sorting")
     assert (body.slug, models.CALLS) == ("on-sorting", ["On Sorting"])
-    invoice = models.Invoice(**body.model_dump())
+    invoice = models.Invoice.from_dto(body)
 
+    # Once on the DTO, once as from_dto checks the body reads back, once on the model.
     assert invoice.slug == "on-sorting"
-    assert models.CALLS == ["On Sorting", "on-sorting"]
+    assert models.CALLS == ["On Sorting", "on-sorting", "on-sorting"]
     assert '    slug: Slug = column(Invoice, "slug")\n' in text
 
 

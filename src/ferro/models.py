@@ -919,8 +919,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             sent: Column names mapped to their new values, or a Pydantic
                 object, such as an update DTO, whose fields that were set are
                 read as [`from_dto`][ferro.Model.from_dto] reads a write DTO:
-                each value spelled as its own type reads it back, each key
-                mapped back to the body's field name.
+                the values the body holds, never a dump, only for the fields
+                its class declares.
 
         Returns:
             The names sent, fit to pass as `save(only=...)`.
@@ -930,9 +930,11 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 `.load()` first.
             TypeError: A sent name is a relation, the primary key, a
                 generated column, a frozen field, a column of a frozen model
-                or no column of the model, or a Pydantic object leaves a set
-                field out of its dump or has a `@model_serializer`; the
-                message names the field and the fix.
+                or no column of the model, or a Pydantic object holds a value
+                that would not reach the row as it holds it (a validator in
+                the column's type that does not return its own output
+                unchanged, or a value the reader cannot write back as input);
+                the message names the field and the fix.
             ValidationError: A sent field, or a model validator over the row
                 it makes, refuses the patch; every sent field refused is named
                 with its own error.
@@ -986,14 +988,18 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     def from_dto(cls, body: BaseModel) -> Self:
         """Build an unsaved row from one of the model's own write DTOs.
 
-        The body's set fields are read as `patch` reads a body: its
-        round-trip dump, each value spelled as its own type reads it back
-        and each key mapped back to the body's field name, whatever the
-        DTO's alias settings. The model validates them as it validates any
-        constructor input, every validator included; a field the client
-        left out takes the model's default. Save the row with
-        `await row.save()`. The [DTOs guide](../guide/dtos.md#write-dtos)
-        shows a write DTO end to end.
+        The body's set fields are read as `patch` reads a body: the values
+        it holds, never a dump, for the fields its class declares. A nested
+        model is handed over as the instance it is, and a `Json[...]` or
+        `Base64Bytes` value as the text its type takes. Before the model
+        sees them, the body's own class validates the values once more, and
+        each must come back as it is held, so a validator in a column's type
+        that does not return its own output unchanged is refused rather
+        than applied again. The model validates the values as it validates
+        any constructor input; a field the client left out takes the
+        model's default. Save the row with `await row.save()`. The
+        [DTOs guide](../guide/dtos.md#write-dtos) shows a write DTO end to
+        end.
 
         Args:
             body: A write DTO of this model, a class `ferro dto sync`
@@ -1005,8 +1011,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         Raises:
             TypeError: `body` is not one of the model's write DTOs (another
                 model's DTO, a read or update DTO, or no generated DTO at
-                all), or it holds a value no dump of it reads back; the
-                message names what to pass instead.
+                all), or it holds a value that would not reach the row as it
+                holds it; the message names what to pass or change instead.
             ValidationError: The model refuses the values.
 
         Examples:
