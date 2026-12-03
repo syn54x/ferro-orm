@@ -229,13 +229,31 @@ title
 
 ## Patching a row
 
-[`Model.patch`][ferro.Model.patch] applies an update to an instance. It merges the sent fields into the instance's current values, validates the whole row through the model, then sets them, and returns the names it sent:
+[`Model.patch`][ferro.Model.patch] applies an update to an instance. It validates each sent field, runs the model's rules on the row the sent fields make, then sets them, and returns the names it sent:
 
 ```python
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once in the patch and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A validator written in a column's type has already run on the update DTO, as [the write DTO section](#write-dtos) shows. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. When validation fails, the instance is left as it was. A patch validates by three rules:
+
+- **Each sent field once.** Its type, its constraints, the validators written in its type and its `@field_validator`s run as they do when you assign the field, with `info.data` holding the rest of the row. A validator written in a column's type has already run once on the update DTO, as [the write DTO section](#write-dtos) shows, so one that is not idempotent runs twice.
+- **The model's rules once.** Every `@model_validator` runs on the row the sent fields make with the stored ones.
+- **No unsent column.** A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, stays patchable: a patch that leaves `title` alone does not check it, and one that sends `title` holds it to the new rule.
+
+A rule over two columns therefore belongs in a `@model_validator`. As a `@field_validator` on `ends` that reads `starts` from `info.data`, it runs only when a patch sends `ends`, so `trip.patch({"starts": 50})` on a trip with `starts=3, ends=10` passes; Pydantic's own validated assignment has the same gap. As a model validator, the same patch is refused:
+
+```python
+--8<-- "docs/examples/dtos.py:cross-field"
+```
+
+It prints:
+
+<!-- prints: dtos.py:cross-field -->
+```text
+by a field validator: starts=50, ends=10
+by a model validator: ends must be after starts
+```
 
 A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 

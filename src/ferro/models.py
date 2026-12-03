@@ -829,18 +829,29 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             _set_persisted(self, False)
 
     def patch(self, sent: Mapping[str, Any] | BaseModel) -> frozenset[str]:
-        """Apply a partial update to the instance, validated as a whole row.
+        """Apply a partial update to the instance, each sent field validated once.
 
-        The sent fields are merged into the instance's current values and the
-        whole row is validated through the model, so every field validator
-        and model validator runs once in the patch and sees every column. A
-        validator written in a column's type has already run once more on an
-        update DTO passed in, which checks the column's type. A row saved
-        before a rule was tightened is refused until the patch repairs it;
-        the error names the column. A value a validator derived, such as one
-        column computed from another, is not recomputed for a column the
-        patch does not send. An unsent column that holds a retired enum
-        label keeps it, since the patch does not write it.
+        Each sent field is validated once, in the model's field order, as an
+        assignment is: its type, its constraints, the validators written in
+        its type and its `@field_validator`s, with `info.data` holding the
+        rest of the row (a later sent field reads as stored). Then the
+        model's `@model_validator`s run once on the row the sent fields make
+        with the stored ones. An unsent column is never validated, so a row
+        saved before a rule was tightened is patchable when the patch leaves
+        that column alone, and a column holding a retired enum label keeps
+        it. A `@field_validator` on an unsent column does not run, as with
+        Pydantic's own validated assignment: write a rule over two columns
+        as a `@model_validator`. The [DTOs guide](../guide/dtos.md#patching-a-row)
+        shows each rule.
+
+        A `mode="wrap"` model validator gets the row as a dict, as the
+        constructor gives it, where Pydantic's own assignment passes the old
+        instance. A `mode="before"` one gets stored values for unsent columns
+        and the sent values as they came, and its edits to unsent columns are
+        dropped. A model validator sees a generated column the patch makes
+        stale as `None`, as the instance holds it until the save. A value a
+        validator derived, such as one column computed from another, is not
+        recomputed for a column the patch does not send.
 
         On success the sent fields are set and the instance stays saved; on
         any refusal it is left as it was. Write the change with
@@ -851,7 +862,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         Args:
             sent: Column names mapped to their new values, or a Pydantic
                 object, such as an update DTO, whose fields that were set are
-                sent.
+                sent as its round-trip dump, as `Model(**body.model_dump())`
+                reads a body.
 
         Returns:
             The names sent, fit to pass as `save(only=...)`.
@@ -863,8 +875,12 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a frozen field, a column of a frozen model
                 or no column of the model; the message names the field and
                 the fix.
-            ValidationError: The row with the sent fields merged in does not
-                validate, whichever column breaks.
+            ValidationError: A sent field, or a model validator over the row
+                it makes, refuses the patch; every sent field refused is named
+                with its own error.
+            TypeError: The model's Pydantic schema has a layout `patch` cannot
+                read, such as one a custom `__get_pydantic_core_schema__`
+                wraps; the message names what it found.
 
         Examples:
             ```python {test=run prelude=reference}
