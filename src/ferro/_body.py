@@ -19,6 +19,7 @@ changed. A refusal names the field and its type, never the value.
 
 from __future__ import annotations
 
+import collections
 import collections.abc
 import copy
 import dataclasses
@@ -128,15 +129,6 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
                 f"{by} cannot read {named}.{name}: {unreadable.reason}. "
                 f"{unreadable.fix}"
             ) from None
-        taken = _nesting(model).get(name)
-        if taken and (foreign := _foreign_class(taken, values[name])):
-            raise TypeError(
-                f"{by} cannot read {named}.{name}: it holds a {foreign}, a class "
-                f"{model.__name__}.{name}'s type does not take, and the reader "
-                "hands a nested value over as the instance it is. Declare "
-                f"{named}.{name} with the class {model.__name__}.{name} declares, "
-                f"or pass {by.removesuffix('()')} a mapping."
-            )
     if values:
         _refuse_changed(body, values, by, model)
     return values
@@ -182,62 +174,80 @@ def _unlisted(
     )
 
 
-_NESTING: weakref.WeakKeyDictionary[type, dict[str, tuple[type, ...]]] = (
-    weakref.WeakKeyDictionary()
-)
-"""Per model, each column whose type names a model or dataclass class, with the classes it takes, decided once."""
+_INSTANCE_TYPES = frozenset({"model_type", "dataclass_type"})
+"""Pydantic's error types for a value that is not an instance of the model or dataclass class a field takes."""
 
 
-def _nesting(model: type[BaseModel]) -> dict[str, tuple[type, ...]]:
-    """The columns of `model` whose value `_foreign_class` walks, each with the model and dataclass classes its type takes.
+def refuse_foreign_instance(
+    error: ValidationError,
+    body: BaseModel,
+    values: dict[str, Any],
+    model: type[Model],
+    by: str,
+) -> None:
+    """Raise the reader's refusal when `model` refused an instance the body held, of a class it does not take there.
 
-    A column whose type names no such class, or could take any instance (an
-    `Any`, a model built from attributes, a type the walk cannot read), is
-    left out: Pydantic itself decides there.
+    The body hands a nested model or dataclass over as the instance it is,
+    and Pydantic takes an instance only of the class a field declares, so the
+    model would refuse it with an error that reads as the client's mistake.
+    An entry counts only when its `input` is the very object the body held;
+    every other error is left as it is.
+
+    Args:
+        error: What the model raised validating `values`.
+        body: The Pydantic object the values were read from.
+        values: The values handed to the model, as `held_values` returned them.
+        model: The model that refused them.
+        by: The call, as a refusal names it.
+
+    Raises:
+        TypeError: An entry of `error` is such an instance; the message names
+            the field, where in it, the class and the two fixes, never the
+            value.
     """
-    found = _NESTING.get(model)
-    if found is None:
-        found = {}
-        for name, field in model.model_fields.items():
-            taken = _classes_taken(field.annotation)
-            if taken:
-                found[name] = taken
-        _NESTING[model] = found
-    return found
+    held = {id(item) for item in _instances(values.values())}
+    for entry in error.errors(include_url=False):
+        if entry["type"] not in _INSTANCE_TYPES or id(entry["input"]) not in held:
+            continue
+        loc = entry["loc"]
+        name = _field_named(model, loc[0]) if loc else ""
+        where = ".".join(str(part) for part in loc)
+        named = type(body).__name__
+        raise TypeError(
+            f"{by} cannot read {named}.{name}: it holds a "
+            f"{type(entry['input']).__name__} at {where}, a class "
+            f"{model.__name__}.{name}'s type does not take there, and the reader "
+            "hands a nested value over as the instance it is. Declare "
+            f"{named}.{name} with the class {model.__name__}.{name} declares, or "
+            f"pass {by.removesuffix('()')} a mapping."
+        ) from None
 
 
-def _classes_taken(annotation: Any) -> tuple[type, ...] | None:
-    """The model and dataclass classes anywhere in this type, or None when it could take an instance of any class."""
-    taken: list[type] = []
-    for part in _types_within(annotation, prune=_is_instance_class):
-        if part is _UNREADABLE or part in (Any, object):
-            return None
-        if _is_instance_class(part):
-            if issubclass(part, BaseModel) and part.model_config.get("from_attributes"):
-                return None
-            taken.append(part)
-    return tuple(taken)
+def _instances(values: Any) -> Iterator[Any]:
+    """Each model or dataclass instance in `values`, at any depth, the instances themselves included."""
+    for value in values:
+        if isinstance(value, BaseModel):
+            yield value
+            yield from _instances(value.__dict__.values())
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            yield value
+            yield from _instances(
+                getattr(value, f.name) for f in dataclasses.fields(value)
+            )
+        elif isinstance(value, dict):
+            yield from _instances(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset, collections.deque)):
+            yield from _instances(value)
 
 
-def _foreign_class(taken: tuple[type, ...], value: Any) -> str | None:
-    """The class of a model or dataclass instance in `value` that is none of `taken`, if any.
-
-    Pydantic takes an instance only of the class a field declares (or a
-    subclass), so a body whose nested class is its own would be refused by
-    the model as the client's mistake. An instance of a taken class is
-    handed over whole, so what it holds is its own class's to check.
-    """
-    if isinstance(value, BaseModel) or (
-        dataclasses.is_dataclass(value) and not isinstance(value, type)
-    ):
-        return None if isinstance(value, taken) else type(value).__name__
-    if isinstance(value, (list, tuple, set, frozenset)):
-        items: Any = value
-    elif isinstance(value, dict):
-        items = value.values()
-    else:
-        return None
-    return next((f for item in items if (f := _foreign_class(taken, item))), None)
+def _field_named(model: type[BaseModel], key: Any) -> str:
+    """The field of `model` an error's first location names, by name or by the alias validation reads."""
+    if key in model.model_fields:
+        return key
+    for name, field in model.model_fields.items():
+        if key in (field.alias, field.validation_alias):
+            return name
+    return str(key)
 
 
 _ITERATING: weakref.WeakKeyDictionary[type, frozenset[str]] = (
@@ -250,7 +260,6 @@ _ITERABLES = (
     collections.abc.Iterator,
     collections.abc.Generator,
 )
-
 
 _ENCODING: weakref.WeakKeyDictionary[type, frozenset[str]] = weakref.WeakKeyDictionary()
 """Per body class, the fields whose type holds an encoded type, decided once."""

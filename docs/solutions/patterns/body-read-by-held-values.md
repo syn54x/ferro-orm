@@ -35,13 +35,23 @@ naming the fix.
   lists: a key the class took as an extra, or a field a subclass of a
   generated DTO adds (the DTO is the class in the MRO that defines
   `__ferro_dto__` itself, found with no resolve).
-- A nested model or dataclass instance of a class the model's column does
-  not take, at any depth, is refused naming the column's own class or a
-  mapping: Pydantic takes an instance only of the class a field declares,
-  and converting it would bring the dump back. The value is checked
-  against every model and dataclass class the column's type names, decided
-  once per model; a column that could take any instance (`Any`, a model
-  built from attributes) is left to Pydantic.
+- A nested model or dataclass instance the model refuses as one of
+  another class is refused as the reader's own `TypeError`, naming the
+  field, where in it, the column's own class or a mapping as the fix. The
+  reader does not predict which classes a type takes (a mapping, a
+  `from_attributes` model, a before-validator, a nested field's own class
+  all take more than the type names). It hands the value over, and when
+  `patch`'s validation fails with an entry of type `model_type` or
+  `dataclass_type` whose `input` is the very object the body held,
+  `refuse_foreign_instance` turns it into the refusal. Every other model
+  error stays as it is. `from_dto` needs no such step: a generated write
+  DTO checks each field with the column's own type, so the guard refuses a
+  foreign instance first.
+- **Gotcha: a prediction from the type misses.** Walking the column's type
+  for the classes it takes refused a mapping holding the column class's own
+  field class, a model under an `Any` field and a `list[dict]`, and missed
+  a `deque`. Pydantic's error entries (the same on 2.12.0 and 2.12.5) give
+  the exact answer at the exact location, in every container and union.
 - `ENCODED = (Json, EncodedBytes, EncodedStr)` is the closed list. A type
   holding none of them is handed over as held, a nested model as the
   instance it is. Otherwise `_input` walks the type beside the value and
@@ -85,8 +95,8 @@ naming the fix.
   alias's value, the fields of a dataclass, TypedDict, NamedTuple or model,
   and `Any` for a container with no arguments. `_types_within` walks them,
   remembering only classes and aliases, as the objects themselves. The
-  encoded-type check, the iterator scan and the classes a column takes all
-  read it, each decided once per class. Gotcha: a memo of visited types kept
+  encoded-type check and the iterator scan read it, each decided once per
+  class. Gotcha: a memo of visited types kept
   by `id()` skips a later type that reuses a freed address (a class's field
   hints are fresh objects), so the answer, and the cache holding it, can be
   wrong. `tests/test_type_shapes.py` runs one list of shapes over every

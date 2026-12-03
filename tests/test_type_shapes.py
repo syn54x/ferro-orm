@@ -1,11 +1,11 @@
 """Every shape a column's type can nest a value in, run over every walk of a column's type.
 
-Four walks read a column's type: the `info` refusal at `ferro dto sync`
-(for a validator that takes `info`), and three in the body reader of
-`from_dto` and `patch` (for an encoded type to write back, for a place an
-iterator could sit, and for the model and dataclass classes a nested value
-must be). Each runs over `SHAPES`, so a shape added once is tried on all
-four.
+Three walks read a column's type: the `info` refusal at `ferro dto sync`
+(for a validator that takes `info`), and two in the body reader of
+`from_dto` and `patch` (for an encoded type to write back, and for a place
+an iterator could sit). A nested instance of a class the column does not
+take is found by the model's own validation, in any shape. Each runs over
+`SHAPES`, so a shape added once is tried on all of them.
 """
 
 import dataclasses

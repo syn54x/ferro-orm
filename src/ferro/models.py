@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .rowsecurity import RowSecurity
     from .session import Session
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ._bind_payload import (
     apply_save_exclude,
@@ -50,7 +50,7 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
-from ._body import held_values, model_input
+from ._body import held_values, model_input, refuse_foreign_instance
 from ._patch import validate_patch
 from .metaclass import (
     ModelMetaclass,
@@ -973,9 +973,14 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         for name, inputs in model_cls.__ferro_generated__.items():
             if name in stored and not inputs.isdisjoint(values):
                 stored[name] = None
-        validated = validate_patch(
-            model_cls, stored, values, extra=self.__pydantic_extra__
-        )
+        try:
+            validated = validate_patch(
+                model_cls, stored, values, extra=self.__pydantic_extra__
+            )
+        except ValidationError as error:
+            if isinstance(sent, BaseModel):
+                refuse_foreign_instance(error, sent, values, model_cls, "patch()")
+            raise
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
         for name, value in validated.items():
@@ -1048,6 +1053,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         _refuse_foreign_body(cls, body)
 
         by = f"{cls.__name__}.from_dto()"
+        # A foreign nested class cannot reach the model here: the body's class
+        # checks each field with the column's own type, and the guard in
+        # held_values refuses it first.
         return cls(**model_input(cls, held_values(body, by, cls), by))
 
     @classmethod

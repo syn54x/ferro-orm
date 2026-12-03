@@ -8,6 +8,7 @@ a value that would reach the row changed is refused, naming fixes that work.
 import copy
 import dataclasses
 import traceback
+from collections import deque
 from collections.abc import Iterable, Sequence
 from typing import NamedTuple, TypedDict
 from decimal import Decimal
@@ -787,12 +788,15 @@ def test_a_nested_value_of_a_class_the_column_does_not_take_is_refused_naming_th
     with pytest.raises(TypeError) as refused:
         row.patch(Hand(shade=held))
 
-    assert str(refused.value) == (
-        f"patch() cannot read Hand.shade: it holds a {shown}, a class Lamp.shade's "
-        "type does not take, and the reader hands a nested value over as the "
-        "instance it is. Declare Hand.shade with the class Lamp.shade declares, "
-        "or pass patch a mapping."
+    assert str(refused.value).startswith(
+        f"patch() cannot read Hand.shade: it holds a {shown} at shade"
     )
+    assert str(refused.value).endswith(
+        "a class Lamp.shade's type does not take there, and the reader hands a "
+        "nested value over as the instance it is. Declare Hand.shade with the "
+        "class Lamp.shade declares, or pass patch a mapping."
+    )
+    assert refused.value.__cause__ is None
     assert row.shade is None
 
     # Each fix: the column's own class in the body, or a mapping.
@@ -900,8 +904,9 @@ class Box(TypedDict):
             {"k": [ShadeIn(color="red")]},
         ),
         (Sequence[Shade], list[ShadeIn], [ShadeIn(color="red")]),
+        (deque[Shade], deque[ShadeIn], deque([ShadeIn(color="red")])),
     ],
-    ids=["typed-dict-field", "dict-of-sequence", "sequence"],
+    ids=["typed-dict-field", "dict-of-sequence", "sequence", "deque"],
 )
 def test_a_foreign_nested_class_is_refused_inside_any_container(
     column, body_type, held
@@ -915,6 +920,69 @@ def test_a_foreign_nested_class_is_refused_inside_any_container(
     for _ in range(2):
         with pytest.raises(TypeError) as refused:
             Lamp(id=1).patch(Hand(shade=held))
-        assert "it holds a ShadeIn, a class Lamp.shade's type does not take" in str(
-            refused.value
-        )
+        assert "it holds a ShadeIn at shade" in str(refused.value)
+        assert "a class Lamp.shade's type does not take there" in str(refused.value)
+
+
+class Owner(BaseModel):
+    name: str
+
+
+class Sconce(BaseModel):
+    """A column class whose own fields take a model and anything at all."""
+
+    color: str
+    owner: Owner | None = None
+    extra: Any = None
+
+
+class Lenient(BaseModel):
+    """A column class whose own before-validator takes another class's instance."""
+
+    color: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def take(cls, value: Any) -> Any:
+        return value.model_dump() if isinstance(value, BaseModel) else value
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (
+            Sconce,
+            dict[str, Any],
+            {"color": "red", "owner": Owner(name="x")},
+        ),
+        (Sconce, dict[str, Any], {"color": "red", "extra": ShadeIn(color="blue")}),
+        (
+            list[Sconce],
+            list[dict[str, Any]],
+            [{"color": "red", "owner": Owner(name="x")}],
+        ),
+        (Copied, ShadeIn, ShadeIn(color="red")),
+        (Lenient, ShadeIn, ShadeIn(color="red")),
+        (Shade | ShadeIn, ShadeIn, ShadeIn(color="red")),
+    ],
+    ids=[
+        "a-mapping-holding-the-columns-own-field-class",
+        "a-model-under-an-any-field",
+        "a-list-of-mappings",
+        "from-attributes",
+        "a-before-validator",
+        "a-union-member-takes-it",
+    ],
+)
+def test_a_value_the_model_takes_is_patched_as_the_constructor_stores_it(
+    column, body_type, held
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type | None, None))
+    row = Lamp(id=1)
+
+    assert row.patch(Hand(shade=held)) == {"shade"}
+    assert row.shade == Lamp(id=1, shade=held).shade
