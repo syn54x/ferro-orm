@@ -31,8 +31,15 @@ naming the fix.
 
 `ferro._body.held_values` is the one reader:
 
-- Only the fields the body's class declares are read; a key it allows as an
-  extra never reaches the row.
+- A set field the body's DTO does not list is refused, naming the fields it
+  lists: a key the class took as an extra, or a field a subclass of a
+  generated DTO adds (the DTO is the class in the MRO that defines
+  `__ferro_dto__` itself, found with no resolve).
+- A nested model or dataclass instance of a class the model's column does
+  not take, at any depth, is refused naming the column's own class or a
+  mapping: Pydantic takes an instance only of the class a field declares,
+  and converting it would bring the dump back. Which columns name such a
+  class is decided once per model.
 - `ENCODED = (Json, EncodedBytes, EncodedStr)` is the closed list. A type
   holding none of them is handed over as held, a nested model as the
   instance it is. Otherwise `_input` walks the type beside the value and
@@ -74,10 +81,16 @@ naming the fix.
 - An iterator (`Iterable[int]` holds a `ValidatorIterator`) anywhere in the
   value (a list item, a union member, a nested model's field) is refused
   before the check, since checking it would consume it: declare the column
-  as a `list`. A value `copy.deepcopy` cannot copy is refused naming
-  `__deepcopy__`.
+  as a `list`. The value is scanned only where its type could hold one (an
+  `Iterable`, `Any`, a type variable, or a type the walk cannot read),
+  decided once per body class. A value `copy.deepcopy` cannot copy is
+  refused naming `__deepcopy__`.
+- The check takes a plain `True` from `==` as the same value, and walks
+  item by item only otherwise, to decide a NaN, a non-bool answer or a
+  raising `==`, and to name the reason.
 - A refusal names the model, the field and the type, never the value: a
-  body can hold a secret or a hash.
+  body can hold a secret or a hash. None is chained to the error it
+  replaces, since a `ValidationError`'s text carries the input.
 - `from_dto` keys each value as the model's own validation reads it
   (`model_input`), so a column with a `validation_alias` takes its value;
   one read from an `AliasPath` is refused naming a single key or
@@ -111,6 +124,15 @@ pays for the extra validation alone, and a nested model pays for its copy:
 | three plain columns, this reader | 5.2 µs | 8.4 µs |
 | a nested model and a list, dump reader | 7.5 µs | 9.7 µs |
 | a nested model and a list, this reader | 15.5 µs | 18.0 µs |
+
+A large body pays per item for the copy and the second validation. Measured
+the same way, best of three, `from_dto` only (the constructor alone takes
+7 ms and under 0.1 ms):
+
+| Body | before the scan and `==` were narrowed | now |
+| --- | --- | --- |
+| a `list[str]` column of 1,000,000 items | 474 ms | 43 ms |
+| an `Any` column of 100,000 small dicts | 180 ms | 129 ms |
 
 ## When to apply
 

@@ -119,7 +119,7 @@ A write DTO takes a body a client sends to make a row. Each field is required or
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-`from_dto` reads only the fields the client set and the DTO's class declares, so the row gets nothing the client was not allowed to send. It reads the values the body holds, never a dump: a nested model is handed over as the instance it is, and a `Json[...]` or `Base64Bytes` value is written back as the text its type takes, so the DTO's own alias and output settings never reach the row, which no single `model_dump(...)` call does for every body. It takes this model's own write DTOs: another model's, a read or an update DTO is refused, naming what to pass. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+`from_dto` reads the fields the client set and refuses one the DTO does not list, such as a field a subclass of it adds, so the row gets nothing the client was not allowed to send. It reads the values the body holds, never a dump: a nested model is handed over as the instance it is, and a `Json[...]` or `Base64Bytes` value is written back as the text its type takes, so the DTO's own alias and output settings never reach the row, which no single `model_dump(...)` call does for every body. It takes this model's own write DTOs: another model's, a read or an update DTO is refused, naming what to pass. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"

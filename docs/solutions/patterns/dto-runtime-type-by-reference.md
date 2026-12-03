@@ -50,8 +50,11 @@ class ArticleWrite(BaseModel):
   by construction, and a change inside an alias needs no new file.
 - **Two kinds of validator.** A validator written in a type is part of the
   type and runs on the DTO and again on the model; a `@field_validator` or
-  `@model_validator` runs on the model alone. A non-idempotent validator in a
-  type therefore runs twice through a DTO (`hi!!`), which the guide says.
+  `@model_validator` runs on the model alone. A validator in a type runs on
+  the DTO, again as `from_dto` and `patch` check the body reads back, and on
+  the model; one that does not return its own output unchanged is refused
+  there, naming the fix (`body-read-by-held-values.md`), which the guide
+  says.
 
 ## The walk that remains
 
