@@ -7,8 +7,10 @@ sample is validated, and the held value is validated again:
 - `stable`: the held value is valid input and comes back equal;
 - `needs writing back`: the held value is refused or comes back changed.
 
-The second set must be exactly the samples `_encodes` says the walk writes
-back, and after the walk each must come back equal. A name Pydantic adds is
+Each sample is then read the way `from_dto` and `patch` read a body, through
+`held_values` on a one-field body. A stable value is handed over as the body
+holds it; a value that needs writing back is handed over as an input that
+validates back to what the body holds, or refused naming a fix. A name Pydantic adds is
 in neither table, so the first test fails until someone classifies it. The
 public names are the same on the Pydantic floor (2.12.0) and the locked
 version, and the test runs on both.
@@ -26,10 +28,10 @@ import pydantic
 import pydantic.networks
 import pydantic.types
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, create_model
 from pydantic import types as t
 
-from ferro._body import _encodes, _input
+from ferro._body import held_values
 
 NOT_A_VALUE_TYPE = {
     "EncoderProtocol": "the protocol an encoder is written to",
@@ -178,7 +180,7 @@ def test_every_public_pydantic_type_is_classified():
 
 
 FOUND_OUTSIDE = {"(ImportString of a str object)"}
-"""Samples whose held value is not valid input and which the walk does not write back.
+"""Samples whose held value is not valid input and which the reader refuses, naming a fix.
 
 `ImportString` holds whatever the path names. When that object is itself a
 `str` (`os.sep` is `'/'`), validation imports it again and fails. Nothing
@@ -187,17 +189,27 @@ to the guard, which refuses it.
 """
 
 
+def handed_over(annotation: Any, sent: Any) -> tuple[Any, Any]:
+    """(what a one-field body holds, what `held_values` hands over for it)."""
+    body_class = create_model("Body", v=(annotation, ...))
+    body = body_class.model_validate({"v": sent})
+    return body.v, held_values(body, "read()", body_class)["v"]
+
+
 @pytest.mark.parametrize("name", SAMPLES)
-def test_the_closed_list_is_every_type_whose_held_value_is_not_its_input(name):
+def test_the_reader_hands_over_each_value_as_input_that_reads_back_as_held(name):
     annotation, sent = SAMPLES[name]
     kind, detail = classify(name)
 
-    listed = _encodes(annotation)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if name in FOUND_OUTSIDE:
+            with pytest.raises(TypeError, match="Make the validator"):
+                handed_over(annotation, sent)
+            return
+        held, handed = handed_over(annotation, sent)
+        again = TypeAdapter(annotation).validate_python(handed)
 
-    assert (kind == "needs writing back") == (listed or name in FOUND_OUTSIDE), detail
-    if listed:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            adapter = TypeAdapter(annotation)
-            held = adapter.validate_python(sent)
-            assert same(adapter.validate_python(_input(annotation, held, False)), held)
+    written_back = handed is not held
+    assert written_back == (kind == "needs writing back"), detail
+    assert same(again, held), f"handed over {handed!r}, which reads as {again!r}"

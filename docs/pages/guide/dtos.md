@@ -179,7 +179,7 @@ It prints:
 
 <!-- prints: dtos.py:twice -->
 ```text
-TypeError: Note.from_dto() cannot read NoteWrite.text: it holds 'hi!', and its own type reads that back as 'hi!!', so the row would hold a value the body does not. Make the validator in the column's type return its own output unchanged, or move the rule to a @field_validator on Note, which runs once, on the model.
+TypeError: Note.from_dto() cannot read NoteWrite.text: the str it holds comes back changed when its own type validates it again, so the row would hold a value the body does not. Make the validator in the column's type return its own output unchanged, or move the rule to a @field_validator on Note, which runs once, on the model.
 hi!
 hi!
 ```

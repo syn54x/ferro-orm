@@ -23,8 +23,9 @@ the next.
 **Takeaway:** read each field's attribute. Write a held value back to its
 input form only where its type holds one of a closed list of Pydantic types
 whose held value is not valid input, and before handing the values to the
-model, have the body's own class validate them once more: each must come
-back as it is held, or the call is refused naming the fix.
+model, have the body's own class validate a copy of them once more: each
+must come back equal to the value as it is held, or the call is refused
+naming the fix.
 
 ## How it works
 
@@ -37,25 +38,63 @@ back as it is held, or the call is refused naming the fix.
   instance it is. Otherwise `_input` walks the type beside the value and
   writes it back (JSON text for `Json[...]`, the encoded text for
   `Base64Bytes` and any `EncoderProtocol` encoder).
-- The guard: `cls.model_validate(values)` once, and every sent field must be
-  `is` or `==` its held value. A validator in a type that does not return its
-  own output unchanged is refused, naming its two fixes: return the output
-  unchanged, or move the rule to a `@field_validator` on the model. Never
-  name the constructor: `Note(title=body.title)` stores the changed value
-  the guard stops.
+- The guard: `cls.model_validate(copies, by_name=True)` once, over a
+  `copy.deepcopy` of each value that is not an immutable atom (a number, a
+  string, bytes, a date or time, a `UUID`, a `Decimal`, an enum member, a
+  path), and every sent field must compare equal to its held value. A
+  validator in a type that does not return its own output unchanged is
+  refused, naming its two fixes: return the output unchanged, or move the
+  rule to a `@field_validator` on the model. Never name the constructor:
+  `Note(title=body.title)` stores the changed value the guard stops.
+- **Gotcha: identity is no evidence.** `AfterValidator(bump)` where `bump`
+  does `counter.n += 1; return counter` hands back the very object it was
+  given, changed. Validating the held value would change the caller's body
+  and then compare the object with itself, so `is` and `==` both pass and the
+  row stores `n` bumped twice. The copy keeps the held value untouched, and
+  a refusal leaves the body as it was. For the same reason a mutable value
+  whose class defines no `__eq__` is always refused, naming "give it an
+  `__eq__` that compares its values".
+- The comparison walks lists, tuples, dicts and models item by item, so a
+  NaN anywhere is its own value; a leaf's `==` must answer `True` or `False`.
+- An iterator (`Iterable[int]` holds a `ValidatorIterator`) is refused before
+  the check, since checking it would consume it: declare the column as a
+  `list`. A value `copy.deepcopy` cannot copy is refused naming
+  `__deepcopy__`.
+- A refusal names the model, the field and the type, never the value: a
+  body can hold a secret or a hash.
+- `from_dto` keys each value as the model's own validation reads it
+  (`model_input`), so a column with a `validation_alias` takes its value;
+  one read from an `AliasPath` is refused naming a single key or
+  `validate_by_name=True`. `patch` assigns by name and needs neither.
 
 ## Keeping the list honest
 
 `tests/test_body_closed_list.py` classifies every public name of
 `pydantic.types` and `pydantic.networks` (the same set on the 2.12.0 floor
-and the locked version), and fails when Pydantic adds or removes one. It
-proves the samples needing write-back are exactly the list.
+and the locked version), and fails when Pydantic adds or removes one. Each
+sample goes through `held_values` on a one-field body: a value that needs
+writing back is handed over as an input that reads back as held, and every
+other value is handed over as the object the body holds.
 
 ## What it does not cover
 
 The stored row: `save()` itself writes a nested model as its dump (#1067).
 A row `from_dto` builds equals the constructor's in memory; a fetch that
 differs is the core's, pinned as a strict xfail with its issue.
+
+## Cost
+
+Measured on 2026-12-03 (Python 3.14, pydantic 2.12.5), against the dump
+reader it replaced. The check validates the sent fields once more and
+deep-copies only a value that is not an atom, so a body of plain columns
+pays for the extra validation alone, and a nested model pays for its copy:
+
+| Body | `from_dto` | `patch` |
+| --- | --- | --- |
+| three plain columns, dump reader | 3.2 µs | 4.9 µs |
+| three plain columns, this reader | 5.2 µs | 8.4 µs |
+| a nested model and a list, dump reader | 7.5 µs | 9.7 µs |
+| a nested model and a list, this reader | 15.5 µs | 18.0 µs |
 
 ## When to apply
 

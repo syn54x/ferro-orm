@@ -5,13 +5,15 @@ body's own class validates them again, and each must come back as it is held;
 a value that would reach the row changed is refused, naming fixes that work.
 """
 
+import copy
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Annotated, Any
 
 import pytest
 from pydantic import (
     AfterValidator,
+    AliasPath,
     Base64Bytes,
     BaseModel,
     BeforeValidator,
@@ -92,8 +94,9 @@ def test_a_validator_in_the_type_that_changes_its_own_output_is_refused_naming_t
     for refused, by in ((created, "Note.from_dto()"), (patched, "patch()")):
         assert str(refused.value) == (
             f"{by} cannot read Note{'Write' if by != 'patch()' else 'Update'}.title: "
-            "it holds 'hi!', and its own type reads that back as 'hi!!', so the "
-            "row would hold a value the body does not. Make the validator in the "
+            "the str it holds comes back changed when its own type validates it "
+            "again, so the row would hold a value the body does not. Make the "
+            "validator in the "
             "column's type return its own output unchanged, or move the rule to a "
             "@field_validator on Note, which runs once, on the model."
         )
@@ -154,7 +157,7 @@ def test_a_key_the_dto_does_not_declare_never_reaches_the_row():
         (
             Base64Bytes | bytes,
             "YUdraA==",
-            "it holds b'aGkh', which 2 members of Annotated[bytes, ",
+            "it holds a bytes, which 2 members of Annotated[bytes, ",
         ),
         (Sequence[Base64Bytes], ["YUdraA=="], "inside collections.abc.Sequence["),
     ],
@@ -203,9 +206,10 @@ def test_a_model_inside_json_whose_input_is_not_its_fields_is_refused_naming_the
     with pytest.raises(TypeError) as refused:
         Row.from_dto(body)
 
-    assert "does not validate the values it holds again (KeyError: 'w')" in str(
-        refused.value
-    )
+    assert (
+        "NoteWrite: its own type refuses the value it holds when it validates it "
+        "again (KeyError)."
+    ) in str(refused.value)
     assert str(refused.value).endswith(
         "declare the column with the model outside Json[...], which keeps it as the "
         "instance it is."
@@ -257,9 +261,212 @@ def test_a_value_the_guard_cannot_compare_is_refused_naming_the_fix(cls, fix):
     assert str(refused.value).endswith(fix)
 
 
-def test_a_value_its_type_takes_as_the_same_object_passes_with_no_eq():
+def test_a_value_with_no_eq_is_refused_even_when_its_type_keeps_the_same_object():
+    # The check validates a copy, so "the same object came back" proves
+    # nothing; with no __eq__ it cannot tell the copy's result from the value.
     Row = note(Point | None)
     RowWrite, _ = dtos(Row, "title")
-    point = Point(x=3)
 
-    assert Row.from_dto(RowWrite(title=point)).title == point
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title=Point(x=3)))
+
+    assert str(refused.value).endswith("Give Point an __eq__ that compares its values.")
+
+
+class Counter(BaseModel):
+    n: int
+
+
+def bump(counter: Counter) -> Counter:
+    counter.n += 1
+    return counter
+
+
+def test_a_validator_that_changes_its_input_in_place_leaves_the_body_as_it_was():
+    Row = note(Annotated[Counter, AfterValidator(bump)] | None)
+    RowWrite, RowUpdate = dtos(Row, "title")
+    created = RowWrite.model_validate({"title": {"n": 0}})
+    changed = RowUpdate.model_validate({"title": {"n": 0}})
+    assert (created.title.n, changed.title.n) == (1, 1)
+
+    with pytest.raises(TypeError, match="comes back changed"):
+        Row.from_dto(created)
+    with pytest.raises(TypeError, match="comes back changed"):
+        Row(id=1, title=None).patch(changed)
+
+    assert (created.title.n, changed.title.n) == (1, 1)
+
+
+SECRET = "hunter2-YUdraA=="
+
+
+def bang_then_refuse(title: str) -> str:
+    """Takes a title once, then refuses its own output, naming it."""
+    if title.endswith("!"):
+        raise ValueError(f"{title} is already loud")
+    return title + "!"
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Annotated[str, AfterValidator(bang)],
+        Base64Bytes | bytes,
+        Annotated[str, AfterValidator(bang_then_refuse)],
+    ],
+    ids=["changed", "ambiguous-union", "refused-again"],
+)
+def test_a_refusal_names_the_field_and_its_type_and_never_the_value(annotation):
+    Row = note(annotation)
+    RowWrite, RowUpdate = dtos(Row, "title")
+
+    for call in (
+        lambda: Row.from_dto(RowWrite.model_validate({"title": SECRET})),
+        lambda: Row(id=1, title=b"" if "bytes" in str(annotation) else "").patch(
+            RowUpdate.model_validate({"title": SECRET})
+        ),
+    ):
+        with pytest.raises(TypeError) as refused:
+            call()
+        assert "NoteWrite.title" in str(refused.value) or "NoteUpdate" in str(
+            refused.value
+        )
+        for spelled in ("hunter2", "aGkh", "YUdraA"):
+            assert spelled not in str(refused.value), str(refused.value)
+
+
+def test_an_iterator_is_refused_naming_a_list_and_the_list_passes():
+    Row = note(Iterable[int])
+    RowWrite, _ = dtos(Row, "title")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title=[1, 2]))
+
+    assert str(refused.value) == (
+        "Note.from_dto() cannot read NoteWrite.title: it holds an iterator, which "
+        "can be read once, so Note.from_dto() cannot both check it and hand it to "
+        "Note. Declare the column as a list, as list[int] in place of Iterable[int]."
+    )
+
+    clear_registry()
+    REGISTRY.reset_for_test()
+    Row = note(list[int])
+    RowWrite, _ = dtos(Row, "title")
+    assert Row.from_dto(RowWrite(title=[1, 2])).title == [1, 2]
+
+
+@dataclasses.dataclass
+class Sealed:
+    x: int
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("sealed values are not copied")
+
+
+@dataclasses.dataclass
+class Copyable(Sealed):
+    def __deepcopy__(self, memo: Any) -> Any:
+        return Copyable(x=self.x)
+
+
+def test_a_value_that_cannot_be_copied_is_refused_and_the_fix_passes():
+    Row = note(Sealed | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title=Sealed(x=1)))
+
+    assert str(refused.value).endswith(
+        "Make Sealed copyable (define __deepcopy__), or declare the column with a "
+        "type that is."
+    )
+
+    clear_registry()
+    REGISTRY.reset_for_test()
+    Row = note(Copyable | None)
+    RowWrite, _ = dtos(Row, "title")
+    assert Row.from_dto(RowWrite(title=Copyable(x=1))).title == Copyable(x=1)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "sent"),
+    [
+        (Json[list[float]], "[NaN, 1.5]"),
+        (Json[dict[str, list[float]]], '{"k": [NaN]}'),
+        (list[float], [float("nan")]),
+    ],
+    ids=["json-list", "json-nested", "list"],
+)
+def test_nan_reads_back_as_the_same_value_at_any_depth(annotation, sent):
+    Row = note(annotation)
+    RowWrite, RowUpdate = dtos(Row, "title")
+
+    row = Row.from_dto(RowWrite.model_validate({"title": sent}))
+    created = repr(row.title)
+    assert row.patch(RowUpdate.model_validate({"title": sent})) == {"title"}
+
+    assert "nan" in created
+    assert repr(row.title) == created
+
+
+def aliased(alias: Any, **settings: Any) -> type[Model]:
+    class Badge(Model):
+        __ferro_dtos__ = {
+            "BadgeWrite": Write(lambda badge: (badge.label,)),
+            "BadgeUpdate": Update(lambda badge: (badge.label,)),
+        }
+        model_config = settings  # ty: ignore[invalid-assignment]
+
+        id: int | None = Field(default=None, primary_key=True)
+        label: str = Field(default="", validation_alias=alias)
+
+    return Badge
+
+
+@pytest.mark.parametrize(
+    ("alias", "settings", "client"),
+    [
+        ("tag", {}, {"tag": "hi"}),
+        (AliasPath("meta", "tag"), {"validate_by_name": True}, {"meta": {"tag": "hi"}}),
+    ],
+    ids=["a-key", "a-path-by-name"],
+)
+def test_a_column_the_model_reads_from_an_alias_takes_the_bodys_value(
+    alias, settings, client
+):
+    Badge = aliased(alias, **settings)
+    BadgeWrite, BadgeUpdate = dtos(Badge, "label")
+
+    assert Badge.from_dto(BadgeWrite.model_validate(client)).label == "hi"
+    row = Badge(id=1)
+    row.patch(BadgeUpdate.model_validate(client))
+    assert row.label == "hi"
+
+
+def test_a_column_the_model_reads_from_a_path_is_refused_by_from_dto_naming_only_its_fixes():
+    Badge = aliased(AliasPath("meta", "tag"))
+    BadgeWrite, BadgeUpdate = dtos(Badge, "label")
+    client = {"meta": {"tag": "hi"}}
+
+    with pytest.raises(TypeError) as refused:
+        Badge.from_dto(BadgeWrite.model_validate(client))
+
+    assert str(refused.value) == (
+        "Badge.from_dto() cannot build Badge: it reads label from a path, which no "
+        "keyword spells. Read Badge.label from a single key, as "
+        "validation_alias='<key>', or set validate_by_name=True in Badge's "
+        "model_config."
+    )
+    row = Badge(id=1)
+    row.patch(BadgeUpdate.model_validate(client))
+    assert row.label == "hi"
+
+
+def test_a_body_left_as_it_was_reads_the_same_twice():
+    Row = note(list[Counter])
+    RowWrite, _ = dtos(Row, "title")
+    body = RowWrite.model_validate({"title": [{"n": 1}]})
+    before = copy.deepcopy(body)
+
+    assert Row.from_dto(body).title == Row.from_dto(body).title == [Counter(n=1)]
+    assert body == before

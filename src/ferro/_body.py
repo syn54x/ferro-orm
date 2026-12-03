@@ -8,18 +8,26 @@ Pydantic's encoded types (`ENCODED`), whose held value its own validation
 would refuse or decode a second time. Only then is the type walked beside
 the value, and the held value written back in the input form its type takes.
 
-Before the values are handed over, the body's own class validates them once
-more, and every sent field must come back equal to what the body holds. A
-value its own type would change on the way to the row (a validator that
-does not return its own output unchanged, a type that decodes twice) is
-refused, naming the fix, where it would otherwise be stored changed.
+Before the values are handed over, the body's own class validates a copy of
+them once more, and every sent field must come back equal to what the body
+holds, compared with the held value as it was. A value its own type would
+change on the way to the row (a validator that does not return its own
+output unchanged, one that changes its input in place, a type that decodes
+twice) is refused, naming the fix, where it would otherwise be stored
+changed. A refusal names the field and its type, never the value.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import datetime
+import enum
 import types
 import typing
+from collections.abc import Iterator
+from decimal import Decimal
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import pydantic_core
@@ -27,6 +35,7 @@ from pydantic import BaseModel, EncodedBytes, EncodedStr, Json, ValidationError
 from pydantic.aliases import AliasChoices
 from pydantic.fields import FieldInfo
 from pydantic.types import _SecretBase
+from uuid import UUID
 
 if TYPE_CHECKING:
     from .models import Model
@@ -73,10 +82,12 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
 
     Raises:
         TypeError: A set field's value cannot be written back as input, or
-            does not validate back to itself; the message names the fix.
+            does not validate back to itself; the message names the field,
+            its type and the fix, and never the value.
     """
     cls = type(body)
     fields = cls.model_fields
+    named = cls.__name__
     values: dict[str, Any] = {}
     for name in sorted(body.model_fields_set):
         field = fields.get(name)
@@ -85,17 +96,74 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
             # the DTO lists, so it never reaches the row.
             continue
         held = getattr(body, name)
+        if isinstance(held, Iterator):
+            raise TypeError(
+                f"{by} cannot read {named}.{name}: it holds an iterator, which can "
+                f"be read once, so {by} cannot both check it and hand it to "
+                f"{model.__name__}. Declare the column as a list, as list[int] in "
+                "place of Iterable[int]."
+            )
         checked = _checked_type(field)
         try:
             values[name] = _input(checked, held, False) if _encodes(checked) else held
         except _Unreadable as unreadable:
             raise TypeError(
-                f"{by} cannot read {cls.__name__}.{name}: {unreadable.reason}. "
+                f"{by} cannot read {named}.{name}: {unreadable.reason}. "
                 f"{unreadable.fix}"
             ) from None
     if values:
         _refuse_changed(body, values, by, model)
     return values
+
+
+def model_input(model: type[Model], values: dict[str, Any], by: str) -> dict[str, Any]:
+    """Return `values` keyed as `model`'s own validation reads each column.
+
+    Args:
+        model: The model the row is built as.
+        values: Each column's value, by field name, as `held_values` returns them.
+        by: The call, as a refusal names it.
+
+    Returns:
+        The keywords to build `model` with.
+
+    Raises:
+        TypeError: A column is read from a path, which no keyword spells;
+            the message names the fix.
+    """
+    fields = model.model_fields
+    keyed: dict[str, Any] = {}
+    for name, value in values.items():
+        try:
+            keyed[_input_key(model, name, fields[name])] = value
+        except _Unreadable:
+            raise TypeError(
+                f"{by} cannot build {model.__name__}: it reads {name} from a path, "
+                "which no keyword spells. Read "
+                f"{model.__name__}.{name} from a single key, as "
+                "validation_alias='<key>', or set validate_by_name=True in "
+                f"{model.__name__}'s model_config."
+            ) from None
+    return keyed
+
+
+_ATOMS = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    Decimal,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    UUID,
+    enum.Enum,
+    PurePath,
+)
+"""Values no validator can change in place, so the check validates them as they are, with no copy."""
 
 
 def _fixes(model: type[Model]) -> str:
@@ -110,38 +178,51 @@ def _fixes(model: type[Model]) -> str:
 def _refuse_changed(
     body: BaseModel, values: dict[str, Any], by: str, model: type[Model]
 ) -> None:
-    """Refuse a body that, validated again from `values`, is not the body.
+    """Refuse a body whose values, validated again by its own class, do not come back as held.
 
-    The body's class validates the values once more, as one input, the way
-    it validated the client's; each sent field must come back as it is held,
-    or the row would hold a value the client's body does not.
+    The check validates a copy of each value, never the value the body
+    holds, so a validator that changes its input in place cannot change the
+    caller's body or hide its change; each result is compared with the held
+    value as it is.
     """
     cls = type(body)
     fields = cls.model_fields
     named = cls.__name__
+    copies: dict[str, Any] = {}
+    for name, value in values.items():
+        try:
+            copies[name] = value if isinstance(value, _ATOMS) else copy.deepcopy(value)
+        except Exception:
+            shown = type(value).__name__
+            raise TypeError(
+                f"{by} cannot read {named}.{name}: it holds a {shown} that "
+                f"copy.deepcopy cannot copy, so {by} cannot check that the value "
+                "reads back unchanged without risking the body's own value. Make "
+                f"{shown} copyable (define __deepcopy__), or declare the column "
+                "with a type that is."
+            ) from None
     try:
-        keyed = {
-            _input_key(cls, name, fields[name]): value for name, value in values.items()
-        }
-        again = cls.model_validate(keyed)
+        # Keyed by field name, so a field read from a path needs no key spelled.
+        again = cls.model_validate(copies, by_name=True)
     except Exception as error:
         # Raised here, never by the model, where it would read as the client's
         # mistake: the client sent values the DTO took. A validator may raise
         # anything on a value it was not written for, so nothing escapes as a
-        # crash naming no fix.
+        # crash naming no fix; the value itself is never printed.
+        where, said = named, type(error).__name__
         if isinstance(error, ValidationError):
-            said = error.errors(include_url=False)[0]["msg"]
-        elif isinstance(error, _Unreadable):
-            said = error.reason
-        else:
-            said = f"{type(error).__name__}: {error}"
+            first = error.errors(include_url=False)[0]
+            said = first["type"]
+            if first["loc"] and first["loc"][0] in fields:
+                where = f"{named}.{first['loc'][0]}"
         inside_json = any(
             _encodes(_checked_type(fields[name]), kinds=(Json,)) for name in values
         )
         raise TypeError(
-            f"{by} cannot read {named}: {named} does not validate the values it "
-            f"holds again ({said}). {_fixes(model)} If the body was built with "
-            "model_construct, build it by validating its input instead."
+            f"{by} cannot read {where}: its own type refuses the value it holds "
+            f"when it validates it again ({said}). {_fixes(model)} If the body "
+            "was built with model_construct, build it by validating its input "
+            "instead."
             + (
                 " A model inside Json[...] whose input is not its fields cannot be "
                 "written back: declare the column with the model outside "
@@ -151,35 +232,70 @@ def _refuse_changed(
             )
         ) from error
     for name in values:
-        held, got = getattr(body, name), getattr(again, name)
-        if got is held:
+        found = _difference(getattr(body, name), getattr(again, name))
+        if found is None:
             continue
-        try:
-            same = got == held
-        except Exception:
-            same = None
-        if not isinstance(same, bool):
-            shown = type(held).__name__
-            raise TypeError(
-                f"{by} cannot read {named}.{name}: it holds a {shown}, whose == "
-                f"does not answer True or False, so {by} cannot check the value "
-                f"reads back unchanged. Give {shown} an __eq__ that returns a bool."
-            ) from None
-        if same:
-            continue
-        if type(held).__eq__ is object.__eq__:
-            shown = type(held).__name__
+        kind, shown = found
+        if kind == "no_eq":
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds a {shown}, which "
-                f"defines no __eq__, and its type reads it back as a new {shown}, "
-                f"so {by} cannot check the value reads back unchanged. Give "
-                f"{shown} an __eq__ that compares its values."
+                f"defines no __eq__, so {by} cannot check that the value reads "
+                f"back unchanged. Give {shown} an __eq__ that compares its values."
+            )
+        if kind == "bad_eq":
+            raise TypeError(
+                f"{by} cannot read {named}.{name}: it holds a {shown}, whose == "
+                f"does not answer True or False, so {by} cannot check that the "
+                f"value reads back unchanged. Give {shown} an __eq__ that returns "
+                "a bool."
             )
         raise TypeError(
-            f"{by} cannot read {named}.{name}: it holds {held!r}, and its own type "
-            f"reads that back as {got!r}, so the row would hold a value the body "
-            f"does not. {_fixes(model)}"
+            f"{by} cannot read {named}.{name}: the {type(getattr(body, name)).__name__} "
+            "it holds comes back changed when its own type validates it again, so "
+            f"the row would hold a value the body does not. {_fixes(model)}"
         )
+
+
+def _difference(held: Any, got: Any) -> tuple[str, str] | None:
+    """How `got` differs from `held`: None for the same value, else why, with the class that decides it.
+
+    NaN is its own value, at any depth. A model, a list, a tuple and a dict
+    are compared item by item, so a NaN inside one is the same value too; a
+    leaf is compared with its own `==`, which must answer True or False, and
+    a class that defines no `__eq__` cannot be compared at all.
+    """
+    if isinstance(held, float) and isinstance(got, float):
+        same = held == got or (held != held and got != got)
+        return None if same else ("changed", "float")
+    if type(held) is type(got):
+        if isinstance(held, (list, tuple)):
+            if len(held) != len(got):
+                return ("changed", type(held).__name__)
+            for left, right in zip(held, got):
+                if (found := _difference(left, right)) is not None:
+                    return found
+            return None
+        if isinstance(held, dict):
+            if held.keys() != got.keys():
+                return ("changed", "dict")
+            for key in held:
+                if (found := _difference(held[key], got[key])) is not None:
+                    return found
+            return None
+        if isinstance(held, BaseModel):
+            return _difference(held.__dict__, got.__dict__) or _difference(
+                held.__pydantic_extra__ or {}, got.__pydantic_extra__ or {}
+            )
+    # An enum member is its own value, so identity is its equality.
+    if not isinstance(held, _ATOMS) and type(held).__eq__ is object.__eq__:
+        return ("no_eq", type(held).__name__)
+    try:
+        same = held == got
+    except Exception:
+        return ("bad_eq", type(held).__name__)
+    if not isinstance(same, bool):
+        return ("bad_eq", type(held).__name__)
+    return None if same else ("changed", type(held).__name__)
 
 
 def _checked_type(field: FieldInfo) -> Any:
@@ -329,7 +445,8 @@ def _input(annotation: Any, value: Any, spell: bool) -> Any:
             wanted = bytes if isinstance(item, EncodedBytes) else str
             if not isinstance(value, wanted):
                 raise _Unreadable(
-                    f"it holds {value!r} where its type decodes {wanted.__name__}",
+                    f"it holds a {type(value).__name__} where its type decodes "
+                    f"{wanted.__name__}",
                     "Build the body by validating its input, not with "
                     "model_construct or an assignment of another type.",
                 )
@@ -390,7 +507,8 @@ def _member(annotation: Any, members: tuple[Any, ...], value: Any) -> Any:
         return Any
     shown = repr(annotation).replace("typing.", "")
     raise _Unreadable(
-        f"it holds {value!r}, which {len(fits)} members of {shown} could have made, "
+        f"it holds a {type(value).__name__}, which {len(fits)} members of {shown} "
+        "could have made, "
         "and one of them is an encoded type, so the input that made it cannot "
         "be told",
         "Declare the union so that no two of its members hold the same class of "
@@ -426,7 +544,7 @@ def _plain(value: Any) -> Any:
 
 
 def _input_key(cls: type[BaseModel], name: str, field: FieldInfo) -> str:
-    """The key `cls`'s validation reads the field from."""
+    """The key `cls`'s validation reads the field from, for a model inside `Json[...]`."""
     config = cls.model_config
     alias = (
         field.validation_alias if field.validation_alias is not None else field.alias

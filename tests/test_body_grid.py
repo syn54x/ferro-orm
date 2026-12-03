@@ -11,6 +11,7 @@ dump (#1067), and the fetches #1062, #1064 and #1065 own differ with no DTO
 involved. `tests/test_patch_grid.py` pins those fetches.
 """
 
+import copy
 import dataclasses
 import enum
 import json
@@ -33,9 +34,12 @@ from pydantic import (
     ValidationError,
     create_model,
     field_serializer,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
     model_validator,
 )
 from pydantic import Field as PydanticField
+from pydantic_core import core_schema
 
 from ferro import Field, Model, Update, Write, clear_registry, reset_engine
 from ferro.dto import column, config, update_column
@@ -123,6 +127,51 @@ class Pair(NamedTuple):
 
 
 type B64 = Base64Bytes
+
+
+class Counter(BaseModel):
+    n: int
+
+
+@dataclasses.dataclass
+class Tally:
+    n: int
+
+
+def bump(counter: Any) -> Any:
+    """A validator that changes its input in place and returns it."""
+    counter.n += 1
+    return counter
+
+
+class Ticker:
+    """A type whose own core schema bumps the value it is handed in place."""
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Ticker) and other.n == self.n
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        def take(value: Any) -> "Ticker":
+            return bump(value if isinstance(value, Ticker) else cls(value["n"]))
+
+        return core_schema.no_info_plain_validator_function(
+            take,
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                lambda ticker: {"n": ticker.n}
+            ),
+        )
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> dict[str, Any]:
+        return {"type": "object", "properties": {"n": {"type": "integer"}}}
 
 
 def bang(value: str) -> str:
@@ -238,6 +287,25 @@ CASES: dict[str, tuple[Any, Any, Any, dict[str, Any]]] = {
         ["yo"],
         {},
     ),
+    "a counter a validator bumps in place": (
+        Annotated[Counter, AfterValidator(bump)],
+        {"n": 0},
+        {"n": 5},
+        {},
+    ),
+    "a list of counters a validator bumps in place": (
+        list[Annotated[Counter, AfterValidator(bump)]],
+        [{"n": 0}],
+        [{"n": 5}],
+        {},
+    ),
+    "a dataclass a validator bumps in place": (
+        Annotated[Tally, AfterValidator(bump)],
+        {"n": 0},
+        {"n": 5},
+        {},
+    ),
+    "a type whose own schema bumps in place": (Ticker, {"n": 0}, {"n": 5}, {}),
 }
 """id: (the column's type, a client's input to create, a client's input to change it to, Field() arguments)."""
 
@@ -251,6 +319,11 @@ REFUSED = {
     "hex type, also hex bytes ('dead')",
     "hex type, also hex bytes ('61626364')",
     "a list of values a validator changes",
+    # A validator that changes its input in place.
+    "a counter a validator bumps in place",
+    "a list of counters a validator bumps in place",
+    "a dataclass a validator bumps in place",
+    "a type whose own schema bumps in place",
     # The reader cannot tell which input made the value.
     "base64 or bytes",
     # The reader walks no such container.
@@ -318,6 +391,7 @@ def outcome(case: str, how: str, op: str) -> tuple[str, str]:
     except ValidationError as error:
         assert oracle is None, f"the DTO refuses what the model takes: {error}"
         return "refused", str(error)
+    before = copy.deepcopy(body)
     try:
         if op == "from_dto":
             row = Row.from_dto(body)
@@ -330,6 +404,7 @@ def outcome(case: str, how: str, op: str) -> tuple[str, str]:
     except TypeError as error:
         assert any(fix in str(error) for fix in FIXES), f"names no fix: {error}"
         assert "Build the row" not in str(error), str(error)
+        assert body == before, "the refusal changed the caller's body"
         return "refused", str(error)
     except ValidationError as error:
         return "refused", str(error)

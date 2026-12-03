@@ -50,7 +50,7 @@ from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
-from ._body import held_values
+from ._body import held_values, model_input
 from ._patch import validate_patch
 from .metaclass import (
     ModelMetaclass,
@@ -1044,7 +1044,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """
         _refuse_foreign_body(cls, body)
 
-        return cls(**held_values(body, f"{cls.__name__}.from_dto()", cls))
+        by = f"{cls.__name__}.from_dto()"
+        return cls(**model_input(cls, held_values(body, by, cls), by))
 
     @classmethod
     def dtos(cls) -> "dict[str, Dto]":

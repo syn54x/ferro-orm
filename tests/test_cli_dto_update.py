@@ -389,7 +389,7 @@ def test_patch_checks_the_type_and_constraints_of_a_value_a_dto_carries(
         account.patch(body)
 
     if refused_by is TypeError:
-        assert "patch() cannot read AccountUpdate: AccountUpdate does not validate" in (
+        assert "its own type refuses the value it holds when it validates it again" in (
             str(refused.value)
         )
         assert "build it by validating its input instead" in str(refused.value)
