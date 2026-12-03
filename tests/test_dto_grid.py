@@ -222,25 +222,8 @@ def judge_read(Thing, Dto, wrap, good="ab") -> str:
     return "correct"
 
 
-FINDINGS = {
-    (place, "encoder", "Update"): (
-        "patch() reads the update DTO's attributes, which the encoder already "
-        "decoded, and validates them through the model, which decodes them again"
-    )
-    for place in PLACES
-}
-"""Cells that fail against merged behaviour, each with its reason, until the fix lands."""
-
 CELLS = [
-    pytest.param(
-        place,
-        payload,
-        kind,
-        id=f"{place}/{payload}/{kind}",
-        marks=[pytest.mark.xfail(strict=True, reason=FINDINGS[place, payload, kind])]
-        if (place, payload, kind) in FINDINGS
-        else [],
-    )
+    pytest.param(place, payload, kind, id=f"{place}/{payload}/{kind}")
     for place in PLACES
     for payload in PAYLOADS
     for kind in KINDS

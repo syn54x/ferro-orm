@@ -142,14 +142,6 @@ def test_an_update_dto_decodes_what_the_column_decodes(
         dtos.LampUpdate(blob=b"hi")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "patch() reads the update DTO's attributes, which the encoder already "
-        "decoded, and validates the whole row through the model, which decodes "
-        "them again; an unsent encoded column is decoded again the same way"
-    ),
-)
 @pytest.mark.parametrize(
     "as_dto", [True, False], ids=["dto", "mapping-of-another-column"]
 )
