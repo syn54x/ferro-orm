@@ -13,6 +13,10 @@ generated module instead: that module imports the models again as
 """
 
 # --8<-- [start:models]
+from typing import Annotated
+
+from pydantic import BeforeValidator
+
 from ferro import Field, Forward, Model, Read, Relation, Update, Write
 
 
@@ -26,6 +30,12 @@ class Author(Model):
     email: str = Field(unique=True)
 
 
+# --8<-- [start:split-tags]
+def split_tags(tags: str | list[str]) -> list[str]:
+    return tags.split(",") if isinstance(tags, str) else tags
+
+
+# --8<-- [end:split-tags]
 class Article(Model):
     # --8<-- [start:declaration]
     __ferro_dtos__ = {
@@ -34,7 +44,12 @@ class Article(Model):
             nested={"author": "AuthorRead"},
         ),
         "ArticleWrite": Write(
-            lambda article: (article.author_id, article.title, article.summary)
+            lambda article: (
+                article.author_id,
+                article.title,
+                article.summary,
+                article.tags,
+            )
         ),
         "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
     }
@@ -44,6 +59,11 @@ class Article(Model):
     title: str = Field(max_length=120)
     summary: str | None = None
     author_id: int = Field(foreign_key=Author)
+    # --8<-- [start:tags]
+    tags: Annotated[
+        list[str], BeforeValidator(split_tags, json_schema_input_type=str | list[str])
+    ] = Field(default_factory=list, max_length=5)
+    # --8<-- [end:tags]
 
     author: Relation[Author] = Forward("author_id")
 
@@ -54,7 +74,6 @@ import asyncio
 import inspect
 import subprocess
 import sys
-from typing import Annotated
 
 from pydantic import BaseModel, ValidationError
 
@@ -90,6 +109,7 @@ class ArticleWrite(BaseModel):
     author_id: Annotated[int, column(Article, "author_id")]
     title: Annotated[str, column(Article, "title")]
     summary: str | None = column(Article, "summary")
+    tags: str | list[str] = column(Article, "tags")
 
 
 class ArticleUpdate(BaseModel):
@@ -111,7 +131,7 @@ from ferro.dto import require_current
 
 # Refuses this file, before it imports a model or builds a class, once sync
 # would write any other line of it differently.
-require_current("blog.models", "0e2dd598843c5518")
+require_current("blog.models", "0b09b1e29f2800d8")
 
 from blog.models import Article, Author
 from ferro.dto import column, config, nested, update_column
@@ -144,6 +164,7 @@ class ArticleWrite(BaseModel):
     author_id: Annotated[int, column(Article, "author_id")]
     title: Annotated[str, column(Article, "title")]
     summary: str | None = column(Article, "summary")
+    tags: str | list[str] = column(Article, "tags")
 
 
 class ArticleUpdate(BaseModel):
@@ -170,6 +191,15 @@ async def demo() -> None:
         article = await Article.create(**body.model_dump())
         assert (article.id, article.summary) == (1, None)
         # --8<-- [end:write]
+
+        # --8<-- [start:input-type]
+        body = ArticleWrite.model_validate_json(
+            '{"author_id": 1, "title": "On tags", "tags": "engines,history"}'
+        )
+        tagged = Article(**body.model_dump())
+        assert body.tags == "engines,history"
+        assert tagged.tags == ["engines", "history"]
+        # --8<-- [end:input-type]
 
         # --8<-- [start:write-refused]
         try:
