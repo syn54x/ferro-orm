@@ -130,8 +130,22 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
     raise TypeError(refusal)
 
 
-def _sent_values(body: BaseModel) -> dict[str, Any]:
+def _patch_fix(names: list[str]) -> str:
+    """How `patch` takes values its body cannot carry: a mapping."""
+    mapping = "{" + ", ".join(f"{name!r}: ..." for name in names) + "}"
+    return f"Pass the values as a mapping, as patch({mapping})."
+
+
+def _sent_values(
+    body: BaseModel,
+    by: str = "patch()",
+    fix: Callable[[list[str]], str] = _patch_fix,
+) -> dict[str, Any]:
     """The fields set on `body`, by field name, each as its own type reads it back.
+
+    `patch` and `from_dto` both read a body here. `by` names the caller in
+    a refusal, and `fix` writes the sentence that says how that caller takes
+    the named values instead.
 
     The body is dumped by alias, the spelling a nested model reads back, and
     each top-level key is mapped back to the body's field name, so the body's
@@ -145,22 +159,20 @@ def _sent_values(body: BaseModel) -> dict[str, Any]:
     """
     named = type(body).__name__
     set_names = sorted(body.model_fields_set)
-    mapping = "{" + ", ".join(f"{name!r}: ..." for name in set_names) + "}"
     if type(body).__pydantic_decorators__.model_serializers:
         raise TypeError(
-            f"patch() cannot read {named}: a @model_serializer shapes its dump as "
-            "a whole, so patch cannot read its fields one by one. Pass the values "
-            f"as a mapping, as patch({mapping})."
+            f"{by} cannot read {named}: a @model_serializer shapes its dump as "
+            f"a whole, so {by.removesuffix('()')} cannot read its fields one by one. "
+            f"{fix(set_names)}"
         )
     for name in set_names:
         unread = _unreadable_field(getattr(body, name), set())
         if unread is not None:
             holder, field_name, sent_as, read_as = unread
             raise TypeError(
-                f"patch() cannot read {named}.{name}: it holds a {holder}, whose "
+                f"{by} cannot read {named}.{name}: it holds a {holder}, whose "
                 f"{field_name} is sent as {sent_as!r} and read as {read_as}, so no "
-                "dump of it reads back. Pass the values as a mapping, as "
-                f"patch({{{name!r}: ...}})."
+                f"dump of it reads back. {fix([name])}"
             )
     dumped = body.model_dump(include=set(set_names), round_trip=True, by_alias=True)
     fields = type(body).model_fields
@@ -169,11 +181,11 @@ def _sent_values(body: BaseModel) -> dict[str, Any]:
         field = fields.get(name)
         key = (field.serialization_alias or name) if field is not None else name
         if key not in dumped:
+            then = fix([name])
             raise TypeError(
-                f"patch() cannot read {named}.{name}: it was set on the body, and "
+                f"{by} cannot read {named}.{name}: it was set on the body, and "
                 f"the body leaves it out of its dump. Stop excluding {name} on "
-                f"{named}, or pass the values as a mapping, as "
-                f"patch({{{name!r}: ...}})."
+                f"{named}, or {then[0].lower()}{then[1:]}"
             )
         values[name] = dumped[key]
     return values
@@ -229,6 +241,62 @@ def _read_keys(name: str, alias: Any, by_name: bool, by_alias: bool) -> set[str]
         elif isinstance(choice, AliasPath) and len(choice.path) == 1:
             keys.add(str(choice.path[0]))
     return keys
+
+
+def _refuse_foreign_body(model_cls: type, body: object) -> None:
+    """Refuse a body that is not one of `model_cls`'s write DTOs, naming what to pass.
+
+    A generated DTO class names its model and its declaration in
+    `__ferro_dto__`, and the model's own `dtos()` says the declaration's
+    kind, so no second record is kept.
+    """
+    named = model_cls.__name__
+    writes = [dto.name for dto in model_cls.dtos().values() if dto.kind == "write"]
+    choices = (
+        " or ".join(writes)
+        if writes
+        else f"a write DTO, after declaring one in {named}.__ferro_dtos__ and "
+        "running `ferro dto sync`"
+    )
+    takes = f"{named}.from_dto() takes one of {named}'s write DTOs"
+    marker = getattr(type(body), "__ferro_dto__", None)
+    shown = type(body).__name__
+    if (
+        not isinstance(body, BaseModel)
+        or not isinstance(marker, tuple)
+        or len(marker) != 2
+    ):
+        raise TypeError(
+            f"{takes}, a class `ferro dto sync` writes, and {shown} is not one. "
+            f"Pass {choices}, or build the row with {named}(...)."
+        )
+    owner, declared = marker
+    if owner is not model_cls:
+        owner_name = getattr(owner, "__name__", repr(owner))
+        raise TypeError(
+            f"{takes}, and {shown} is a DTO of {owner_name}. Pass {choices}, or "
+            f"build that row with {owner_name}.from_dto(body)."
+        )
+    dto = model_cls.dtos().get(declared)
+    if dto is None:
+        raise TypeError(
+            f"{takes}, and {shown} was written for {named}'s DTO {declared!r}, "
+            f"which {named} no longer declares. Run `ferro dto sync` and pass "
+            f"{choices}."
+        )
+    if dto.kind == "read":
+        raise TypeError(
+            f"{takes}, and {shown} is a read DTO, which carries a saved row out. "
+            f"Pass {choices}."
+        )
+    if dto.kind == "update":
+        from .relations import _snake
+
+        row = _snake(named)
+        raise TypeError(
+            f"{takes}, and {shown} is an update DTO, which changes a saved row. "
+            f"Apply it with {row}.patch(body) and save the row with save(only=...)."
+        )
 
 
 def _refuse_patch_name(model_cls: type, name: str) -> None:
@@ -1016,6 +1084,68 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         clear_stale_generated(self, values)
         prune_cached_relations(self)
         return frozenset(values)
+
+    @classmethod
+    def from_dto(cls, body: BaseModel) -> Self:
+        """Build an unsaved row from one of the model's own write DTOs.
+
+        The body's set fields are read as `patch` reads a body: its
+        round-trip dump, each value spelled as its own type reads it back
+        and each key mapped back to the body's field name, whatever the
+        DTO's alias settings. The model validates them as it validates any
+        constructor input, every validator included; a field the client
+        left out takes the model's default. Save the row with
+        `await row.save()`. The [DTOs guide](../guide/dtos.md#write-dtos)
+        shows a write DTO end to end.
+
+        Args:
+            body: A write DTO of this model, a class `ferro dto sync`
+                writes from a `Write` in the model's `__ferro_dtos__`.
+
+        Returns:
+            A new instance, not yet saved, holding the body's values.
+
+        Raises:
+            TypeError: `body` is not one of the model's write DTOs (another
+                model's DTO, a read or update DTO, or no generated DTO at
+                all), or it holds a value no dump of it reads back; the
+                message names what to pass instead.
+            ValidationError: The model refuses the values.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from pydantic import BaseModel
+
+            from ferro import Field, Model, Write
+            from ferro.dto import column, config
+
+
+            class Lamp(Model):
+                __ferro_dtos__ = {"LampWrite": Write(lambda lamp: (lamp.title,))}
+
+                id: int | None = Field(default=None, primary_key=True)
+                title: str = Field(max_length=40)
+
+
+            # The class `ferro dto sync` writes for LampWrite.
+            class LampWrite(BaseModel):
+                model_config = config(Lamp, extra="forbid")
+                __ferro_dto__ = (Lamp, "LampWrite")
+
+                title: str = column(Lamp, "title")
+
+
+            lamp = Lamp.from_dto(LampWrite(title="Desk"))
+            assert (lamp.id, lamp.title) == (None, "Desk")
+            ```
+        """
+        _refuse_foreign_body(cls, body)
+
+        def build_instead(names: list[str]) -> str:
+            given = ", ".join(f"{name}=..." for name in names)
+            return f"Build the row from the values instead, as {cls.__name__}({given})."
+
+        return cls(**_sent_values(body, f"{cls.__name__}.from_dto()", build_instead))
 
     @classmethod
     def dtos(cls) -> "dict[str, Dto]":

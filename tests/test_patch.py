@@ -18,6 +18,8 @@ from enum import StrEnum
 from types import SimpleNamespace
 
 import pytest
+from typing import Annotated
+
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 import ferro
@@ -255,6 +257,7 @@ def test_a_sent_column_is_held_to_the_tightened_rule():
     [
         ("patch", "the method that applies a partial update"),
         ("dtos", "the method that returns the model's DTOs"),
+        ("from_dto", "the method that builds a row from a write DTO"),
     ],
 )
 def test_a_field_named_as_a_model_method_is_refused_naming_the_rename(field, what):
@@ -848,3 +851,134 @@ def test_a_patched_model_class_is_collected_once_nothing_holds_it():
     gc.collect()
 
     assert held() is None
+
+
+def _lamps() -> SimpleNamespace:
+    """A lamp with a write, read and update DTO, a shop with a write DTO, as sync writes them."""
+    from pydantic import Field as PydanticField
+
+    from ferro import Read, Update, Write
+    from ferro.dto import column, config, read_column, update_column
+
+    class Split(BaseModel):
+        max_width: int = PydanticField(
+            validation_alias="inWidth", serialization_alias="outWidth"
+        )
+
+    class Lamp(Model):
+        __ferro_dtos__ = {
+            "LampWrite": Write(lambda lamp: (lamp.title, lamp.shade)),
+            "LampRead": Read(lambda lamp: (lamp.id, lamp.title)),
+            "LampUpdate": Update(lambda lamp: (lamp.title,)),
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        shade: Split | None = None
+
+    class Shop(Model):
+        __ferro_dtos__ = {"ShopWrite": Write(lambda shop: (shop.name,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        name: str = ""
+
+    class LampWrite(BaseModel):
+        model_config = config(Lamp, extra="forbid")
+        __ferro_dto__ = (Lamp, "LampWrite")
+
+        title: str = column(Lamp, "title")
+        shade: Split | None = column(Lamp, "shade")
+
+    class LampRead(BaseModel):
+        model_config = config(Lamp, kind="read")
+        __ferro_dto__ = (Lamp, "LampRead")
+
+        id: Annotated[int, read_column(Lamp, "id")]
+        title: Annotated[str, read_column(Lamp, "title")]
+
+    class LampUpdate(BaseModel):
+        model_config = config(Lamp, extra="forbid")
+        __ferro_dto__ = (Lamp, "LampUpdate")
+
+        title: str | None = update_column(Lamp, "title")
+
+    class ShopWrite(BaseModel):
+        model_config = config(Shop, extra="forbid")
+        __ferro_dto__ = (Shop, "ShopWrite")
+
+        name: str = column(Shop, "name")
+
+    return SimpleNamespace(**locals())
+
+
+def test_from_dto_builds_an_unsaved_row_the_model_validates():
+    m = _lamps()
+
+    lamp = m.Lamp.from_dto(m.LampWrite(title="Desk"))
+
+    assert type(lamp) is m.Lamp
+    assert (lamp.id, lamp.title, lamp.shade) == (None, "Desk", None)
+    assert lamp.model_fields_set == {"title"}
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            lambda m: m.ShopWrite(name="Corner"),
+            "Lamp.from_dto() takes one of Lamp's write DTOs, and ShopWrite is a "
+            "DTO of Shop. Pass LampWrite, or build that row with "
+            "Shop.from_dto(body).",
+        ),
+        (
+            lambda m: m.LampRead(id=1, title="Desk"),
+            "Lamp.from_dto() takes one of Lamp's write DTOs, and LampRead is a "
+            "read DTO, which carries a saved row out. Pass LampWrite.",
+        ),
+        (
+            lambda m: m.LampUpdate(title="Desk"),
+            "Lamp.from_dto() takes one of Lamp's write DTOs, and LampUpdate is "
+            "an update DTO, which changes a saved row. Apply it with "
+            "lamp.patch(body) and save the row with save(only=...).",
+        ),
+        (
+            lambda m: SimpleNamespace(title="Desk"),
+            "Lamp.from_dto() takes one of Lamp's write DTOs, a class `ferro dto "
+            "sync` writes, and SimpleNamespace is not one. Pass LampWrite, or "
+            "build the row with Lamp(...).",
+        ),
+    ],
+    ids=["another-models-dto", "read-dto", "update-dto", "not-a-dto"],
+)
+def test_from_dto_refuses_what_is_not_this_models_write_dto_naming_what_to_pass(
+    body, message
+):
+    m = _lamps()
+
+    with pytest.raises(TypeError) as refused:
+        m.Lamp.from_dto(body(m))
+
+    assert str(refused.value) == message
+
+
+def test_from_dto_refuses_a_body_it_cannot_read_back_as_patch_does():
+    m = _lamps()
+    body = m.LampWrite(title="Desk", shade=m.Split(inWidth=3))
+
+    with pytest.raises(TypeError) as created:
+        m.Lamp.from_dto(body)
+    with pytest.raises(TypeError) as patched:
+        m.Lamp(id=1).patch(body)
+
+    reason = (
+        "LampWrite.shade: it holds a Split, whose max_width is sent as "
+        "'outWidth' and read as 'inWidth', so no dump of it reads back."
+    )
+    assert str(created.value) == (
+        f"Lamp.from_dto() cannot read {reason} Build the row from the values "
+        "instead, as Lamp(shade=...)."
+    )
+    assert str(patched.value) == (
+        f"patch() cannot read {reason} Pass the values as a mapping, as "
+        "patch({'shade': ...})."
+    )

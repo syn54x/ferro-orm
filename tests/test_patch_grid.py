@@ -435,3 +435,144 @@ def test_a_body_that_dumps_by_alias_still_sets_its_fields_by_name():
 
     assert sent == {"full_name", "tags", "blob"}
     assert (row.full_name, row.tags, row.blob) == ("Ada", ["x"], b"hi")
+
+
+# -- a row created from a write DTO reads its body the way patch does --------------
+
+
+def declare_lamp():
+    """A lamp whose columns each need the body read back as the model reads input."""
+    from ferro import Write
+    from ferro.dto import column, config
+
+    class Lamp(Model):
+        __ferro_dtos__ = {
+            "LampWrite": Write(
+                lambda lamp: (lamp.full_name, lamp.tags, lamp.blob, lamp.hood)
+            ),
+            "LampCamelWrite": Write(lambda lamp: (lamp.full_name, lamp.tags)),
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        full_name: str = ""
+        tags: Json[list[str]] = "[]"
+        blob: Base64Bytes = b""
+        hood: Aliased | None = None
+
+    # The classes `ferro dto sync` writes for those declarations.
+    class LampWrite(BaseModel):
+        model_config = config(Lamp, extra="forbid")
+        __ferro_dto__ = (Lamp, "LampWrite")
+
+        full_name: str = column(Lamp, "full_name")
+        tags: list[str] = column(Lamp, "tags")
+        blob: bytes = column(Lamp, "blob")
+        hood: Aliased | None = column(Lamp, "hood")
+
+    class LampCamelWrite(BaseModel):
+        model_config = config(
+            Lamp,
+            extra="forbid",
+            alias_generator=to_camel,
+            serialize_by_alias=True,
+            validate_by_name=True,
+        )
+        __ferro_dto__ = (Lamp, "LampCamelWrite")
+
+        full_name: str = column(Lamp, "full_name")
+        tags: list[str] = column(Lamp, "tags")
+
+    return Lamp, LampWrite, LampCamelWrite
+
+
+CREATES = {
+    "json": ("LampWrite", {"tags": '["a", "b"]'}, {"tags": ["a", "b"]}),
+    "base64": ("LampWrite", {"blob": b"aGk="}, {"blob": b"hi"}),
+    "nested-alias": (
+        "LampWrite",
+        {"hood": Aliased(maxWidth=3)},
+        {"hood": Aliased(maxWidth=3)},
+    ),
+    "dto-alias-generator": (
+        "LampCamelWrite",
+        {"fullName": "Ada", "tags": '["x"]'},
+        {"full_name": "Ada", "tags": ["x"]},
+    ),
+}
+"""Each create case: the write DTO, the body as a client sends it, and what the row holds."""
+
+HYDRATION_FINDINGS = {
+    "json": "a Json[...] column is fetched back as its JSON text, not the list",
+    "dto-alias-generator": "a Json[...] column is fetched back as its JSON text",
+    "nested-alias": (
+        "a column holding a model with Field(alias=...) is saved under field "
+        "names and cannot be fetched back, as the model reads it by alias"
+    ),
+}
+"""Cases whose save and fetch fail against merged behaviour, with no DTO involved, each with its reason."""
+
+
+@pytest.mark.parametrize("case", CREATES)
+def test_a_row_created_from_a_write_dto_holds_what_was_sent(case):
+    Lamp, LampWrite, LampCamelWrite = declare_lamp()
+    name, sent, stored = CREATES[case]
+    Dto = {"LampWrite": LampWrite, "LampCamelWrite": LampCamelWrite}[name]
+
+    lamp = Lamp.from_dto(Dto.model_validate(sent))
+
+    assert lamp.id is None
+    for column, value in stored.items():
+        assert getattr(lamp, column) == value, column
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            case,
+            marks=[pytest.mark.xfail(strict=True, reason=HYDRATION_FINDINGS[case])]
+            if case in HYDRATION_FINDINGS
+            else [],
+        )
+        for case in CREATES
+    ],
+)
+async def test_a_row_created_from_a_write_dto_saves_and_reads_back_what_was_sent(
+    db_url, case
+):
+    import ferro
+    from ferro import engines
+
+    Lamp, LampWrite, LampCamelWrite = declare_lamp()
+    name, sent, stored = CREATES[case]
+    Dto = {"LampWrite": LampWrite, "LampCamelWrite": LampCamelWrite}[name]
+    await ferro.connect(db_url, auto_migrate=True)
+
+    lamp = Lamp.from_dto(Dto.model_validate(sent))
+    async with engines.session():
+        await lamp.save()
+    async with engines.session():
+        fetched = await Lamp.get(lamp.id)
+
+    for column, value in stored.items():
+        assert getattr(fetched, column) == value, column
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_row_created_from_a_camel_case_write_dto_saves_and_reads_back(db_url):
+    import ferro
+    from ferro import engines
+
+    Lamp, _, LampCamelWrite = declare_lamp()
+    await ferro.connect(db_url, auto_migrate=True)
+
+    lamp = Lamp.from_dto(LampCamelWrite.model_validate({"fullName": "Ada"}))
+    async with engines.session():
+        await lamp.save()
+    async with engines.session():
+        fetched = await Lamp.get(lamp.id)
+
+    assert (lamp.full_name, fetched.full_name) == ("Ada", "Ada")

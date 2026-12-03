@@ -111,6 +111,7 @@ _RESERVED_FIELDS = {
     "pk": "the primary-key accessor",
     "patch": "the method that applies a partial update",
     "dtos": "the method that returns the model's DTOs",
+    "from_dto": "the method that builds a row from a write DTO",
 }
 """Each name every model defines, which a field would hide, and what it names."""
 
