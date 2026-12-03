@@ -35,6 +35,7 @@ from pydantic import (
     AfterValidator,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
     PlainSerializer,
@@ -1030,7 +1031,8 @@ def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> Field
     attributes = {
         name: getattr(declared, name)
         for name in _FIELD_ATTRIBUTES
-        if name not in _OUTPUT_ATTRIBUTES
+        # The discriminator rides in the checked type (`_discriminated`).
+        if name not in _OUTPUT_ATTRIBUTES and name != "discriminator"
     }
     # Typed Any: from_annotation reads an Annotated form, though its
     # signature says type[Any].
@@ -1433,7 +1435,25 @@ def _write_runtime(model: type[Model], name: str) -> Any:
         for item in declared.metadata
         if not isinstance(item, (FerroField, *_SERIALIZERS))
     ]
+    annotation = _discriminated(annotation, declared)
     return Annotated[annotation, *metadata] if metadata else annotation
+
+
+def _discriminated(annotation: Any, declared: FieldInfo) -> Any:
+    """`annotation` with the field's `Field(discriminator=...)` in it, where the DTO's checked type keeps it.
+
+    Pydantic applies a field's discriminator to the schema it builds from the
+    field's own annotation, which a DTO field replaces with the type it takes
+    from the model, so the discriminator moves into that type. Every other
+    `Field()` option Pydantic applies to the type is already in the field's
+    metadata.
+    """
+    tag = declared.discriminator
+    if tag is None:
+        return annotation
+    return Annotated[
+        annotation, tag if isinstance(tag, Discriminator) else Discriminator(tag)
+    ]
 
 
 def _update_runtime(model: type[Model], name: str) -> Any:
@@ -1463,7 +1483,7 @@ def _read_runtime(model: type[Model], name: str) -> Any:
         named="a read DTO",
         fix="check the rule in a field validator on the model",
     )
-    bare = walk(declared.annotation)
+    bare = _discriminated(walk(declared.annotation), declared)
     if field_facts(model, name).primary_key:
         bare = _without_none(bare, where)
     sends = [

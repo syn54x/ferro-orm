@@ -368,3 +368,117 @@ def test_a_read_through_a_self_applied_or_recursive_alias_is_right_or_refused(
         outcome = "correct" if ok else f"wrong: read refuses {body!r}"
 
     assert outcome == expected
+
+
+# -- an option given on the column's Field() rides on the DTO's checked type too --
+
+OPTIONS_SOURCE = """
+from decimal import Decimal
+from typing import Literal
+
+from pydantic import BaseModel
+
+from ferro import Field, Model, {kind}
+
+
+class Cat(BaseModel):
+    kind: Literal["cat"] = "cat"
+
+
+class Dog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    barks: bool = True
+
+
+class Thing(Model):
+    __ferro_dtos__ = {{"ThingDto": {kind}(lambda thing: (thing.x,))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    x: {annotation}
+"""
+
+FIELD_OPTIONS = {
+    "discriminator": (
+        'Cat | Dog = Field(default_factory=Cat, discriminator="kind")',
+        (
+            {},
+            {"kind": "dog"},
+            {"kind": "fox"},
+            {"kind": "cat"},
+            {"kind": "dog", "barks": 0},
+        ),
+    ),
+    "union-mode": (
+        'int | str = Field(default=0, union_mode="left_to_right")',
+        ("1", 1, 1.5, "a"),
+    ),
+    "strict": ("int = Field(default=0, strict=True)", ("1", 1, 1.0)),
+    "coerce-numbers-to-str": (
+        'str = Field(default="", coerce_numbers_to_str=True)',
+        (5, 1.5, "a"),
+    ),
+    "fail-fast": (
+        "list[int] = Field(default_factory=list, fail_fast=True)",
+        (["a"], [1]),
+    ),
+    "pattern": ('str = Field(default="a", pattern=r"^a")', ("ab", "ba")),
+    "allow-inf-nan": (
+        "float = Field(default=0.0, allow_inf_nan=False)",
+        (float("inf"), 1.5),
+    ),
+    "max-digits": (
+        'Decimal = Field(default=Decimal("0"), max_digits=3)',
+        ("1.23", "12.34"),
+    ),
+}
+"""Each Field() option Pydantic applies to the column's schema, with bodies that tell it apart."""
+
+
+@pytest.mark.parametrize("kind", ["Write", "Update"])
+@pytest.mark.parametrize("option", FIELD_OPTIONS)
+def test_a_field_option_on_the_column_checks_on_the_dto_as_on_the_model(
+    project, capsys, option, kind
+):
+    annotation, probes = FIELD_OPTIONS[option]
+    source = OPTIONS_SOURCE.format(kind=kind, annotation=annotation)
+    write_source(project / "things.py", source)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    Thing = sys.modules["things"].Thing
+    Dto = importlib.import_module("things_dtos").ThingDto
+
+    for body in probes:
+        model_ok, row = accepts(lambda: Thing(x=body))
+        dto_ok, dto = accepts(lambda: Dto(x=body))
+        assert dto_ok == model_ok, (body, model_ok)
+        if not model_ok:
+            continue
+        if kind == "Write":
+            built = Thing.from_dto(dto)
+        else:
+            built = Thing()
+            built.patch(dto)
+        assert built.x == row.x, body
+    model, dto = Thing.model_json_schema(), Dto.model_json_schema()
+    expected = dict(model["properties"]["x"])
+    if kind == "Update":
+        # An update field shows no default: leaving it out leaves the column as it was.
+        expected.pop("default", None)
+    assert dto["properties"]["x"] == expected
+    assert dto.get("$defs") == model.get("$defs")
+
+
+def test_a_read_dto_reads_a_discriminated_column_by_its_tag(project, capsys):
+    annotation, _ = FIELD_OPTIONS["discriminator"]
+    source = OPTIONS_SOURCE.format(kind="Read", annotation=annotation)
+    write_source(project / "things.py", source)
+    assert sync(capsys)[0] == 0
+    models = sys.modules["things"]
+    Dto = importlib.import_module("things_dtos").ThingDto
+
+    read = Dto.model_validate(SimpleNamespace(x=models.Dog(barks=False)))
+
+    assert read.x == models.Dog(barks=False)
+    assert "discriminator" in Dto.model_json_schema()["properties"]["x"]
+    with pytest.raises(ValidationError, match="union_tag"):
+        Dto.model_validate(SimpleNamespace(x={"kind": "fox"}))
