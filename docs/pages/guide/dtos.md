@@ -137,7 +137,7 @@ A write or update DTO checks what the column's type checks: the type, the constr
 A model holds two kinds of validator, and they run in different places:
 
 - A validator written in a type, such as a `BeforeValidator` in the column's `Annotated` metadata, inside a `type` alias, under `| None` or on a container's item, is part of the type. It runs wherever the type is used: on the DTO, and again on the model that builds the row.
-- A validator on the model class, a `@field_validator` or a `@model_validator`, is a rule of the row. It runs on the model alone, once, when `Article(...)`, `create()` or `patch()` builds the row, so a validator that hashes a password applies once and one that compares two columns sees both.
+- A validator on the model class, a `@field_validator` or a `@model_validator`, is a rule of the row. It runs on the model alone, once, when `Article(...)` or `create()` builds the row, or when `patch()` validates it, so a validator that hashes a password applies once. A `@model_validator` sees every column; in a patch a `@field_validator` runs only on a column the patch sends, as [Patching a row](#patching-a-row) explains.
 
 `Article.tags` holds a validator in its type that takes a comma-separated string and stores a list:
 
@@ -254,6 +254,12 @@ It prints:
 by a field validator: starts=50, ends=10
 by a model validator: ends must be after starts
 ```
+
+A model validator in a patch sees the row the sent fields make, with three details that differ from the constructor or from Pydantic's own validated assignment:
+
+- A `mode="wrap"` model validator gets the row as a dict, as the constructor gives it, where Pydantic's own assignment passes the old instance.
+- A `mode="before"` model validator gets the stored values of the unsent columns and the sent values as they came. An edit it makes to an unsent column is dropped, since the patch writes only the sent fields.
+- A generated column the patch makes stale, because the patch sends one of its inputs, reads as `None`, as the instance holds it until the save reads it back. A `@field_validator` reading a later sent field from `info.data` sees that field's stored value, as assignment gives it.
 
 A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 

@@ -35,8 +35,17 @@ makes two `SchemaValidator`s:
   each sent field through the first, in field order. One `validate_python`
   on it runs the model validators once, in Pydantic's order.
 
-The swapped function reads the stored row and the sent names from the
-validation context key `ferro_patch`. Several refused fields are merged into
+The swapped function reads the stored row, the sent names and the
+instance's extras from the validation context key `ferro_patch`. Each class
+keeps its validator in its own `__ferro_patch_validator__`: the validator
+holds the class (its schema names it), so a cache keyed by the class would
+keep every patched class alive.
+
+A Pydantic object is read by field name, `model_dump(include=<fields set>,
+round_trip=True, by_alias=False)`, so a body that dumps by alias still sends
+`full_name`. A set field its dump leaves out (`exclude`, `exclude_if` on the
+body) and a body with a `@model_serializer` are refused, naming the mapping
+to pass instead; neither is ever dropped in silence. Several refused fields are merged into
 one `ValidationError`; a custom error keeps its type, message and context.
 
 ## What it costs
