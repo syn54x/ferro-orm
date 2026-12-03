@@ -7,6 +7,7 @@ a value that would reach the row changed is refused, naming fixes that work.
 
 import copy
 import dataclasses
+import traceback
 from collections.abc import Iterable, Sequence
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Json,
+    StringConstraints,
     create_model,
     field_validator,
     model_validator,
@@ -140,18 +142,64 @@ def lamp() -> type[Model]:
     return Lamp
 
 
-def test_a_key_the_dto_does_not_declare_never_reaches_the_row():
+def test_a_key_the_dto_does_not_declare_is_refused_naming_the_fields_it_lists():
     Lamp = lamp()
     LampWrite, LampUpdate = dtos(Lamp, "title", extra="allow")
     created_body = LampWrite.model_validate({"title": "t", "other": "sent"})
     update_body = LampUpdate.model_validate({"title": "u", "other": "sent"})
     assert "other" in created_body.model_fields_set
+    row = Lamp(id=1)
 
-    row = Lamp.from_dto(created_body)
-    sent = Lamp(id=1).patch(update_body)
+    with pytest.raises(TypeError) as created:
+        Lamp.from_dto(created_body)
+    with pytest.raises(TypeError) as patched:
+        row.patch(update_body)
 
-    assert (row.title, row.other) == ("t", "kept")
-    assert sent == {"title"}
+    assert str(created.value) == (
+        "Lamp.from_dto() cannot read LampWrite.other: LampWrite does not declare "
+        "other, a key it took as an extra, so the body sends a field its class "
+        "does not list. Send only the fields LampWrite lists: title."
+    )
+    assert str(patched.value).startswith("patch() cannot read LampUpdate.other: ")
+    assert row.other == "kept"
+
+
+@pytest.mark.parametrize(
+    ("added", "fix"),
+    [
+        (
+            "other",
+            "List other in Lamp's declaration of LampWrite and run ferro dto "
+            "sync, or drop other from Extended.",
+        ),
+        ("note", "Lamp has no column note: drop it from Extended."),
+    ],
+    ids=["a-column-the-dto-does-not-list", "no-such-column"],
+)
+def test_a_field_a_subclass_of_the_dto_adds_is_refused_naming_the_fix(added, fix):
+    Lamp = lamp()
+    LampWrite, LampUpdate = dtos(Lamp, "title")
+    Extended = create_model("Extended", __base__=LampWrite, **{added: (str, "")})
+    ExtendedUpdate = create_model(
+        "ExtendedUpdate", __base__=LampUpdate, **{added: (str, "")}
+    )
+    row = Lamp(id=1)
+
+    with pytest.raises(TypeError) as created:
+        Lamp.from_dto(Extended(title="a", **{added: "sent"}))
+    with pytest.raises(TypeError) as patched:
+        row.patch(ExtendedUpdate(title="a", **{added: "sent"}))
+
+    assert str(created.value) == (
+        f"Lamp.from_dto() cannot read Extended.{added}: Extended adds {added} to "
+        f"LampWrite, the DTO ferro dto sync writes, which lists title. {fix}"
+    )
+    assert str(patched.value).startswith(
+        f"patch() cannot read ExtendedUpdate.{added}: ExtendedUpdate adds"
+    )
+    assert row.other == "kept"
+    # The same subclass, with the added field left unset, builds the row.
+    assert Lamp.from_dto(Extended(title="a")).title == "a"
 
 
 @pytest.mark.parametrize(
@@ -684,3 +732,115 @@ def test_a_value_that_contains_itself_is_refused_naming_the_fix():
             "Hold a value that does not contain itself, such as a copy without "
             "the loop."
         )
+
+
+class Shade(BaseModel):
+    color: str
+
+
+class ShadeIn(BaseModel):
+    """The same one field as Shade, under a class of the body's own."""
+
+    color: str
+
+
+@dataclasses.dataclass
+class ShadeData:
+    color: str
+
+
+class Copied(BaseModel):
+    """A model Pydantic builds from any object's attributes."""
+
+    model_config = {"from_attributes": True}
+
+    color: str
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held", "shown"),
+    [
+        (Shade, ShadeIn | None, ShadeIn(color="red"), "ShadeIn"),
+        (Shade, ShadeData | None, ShadeData(color="red"), "ShadeData"),
+        (list[Shade], list[ShadeIn] | None, [ShadeIn(color="red")], "ShadeIn"),
+        (
+            dict[str, Shade],
+            dict[str, ShadeIn] | None,
+            {"k": ShadeIn(color="r")},
+            "ShadeIn",
+        ),
+        (Shade | int, ShadeIn | int | None, ShadeIn(color="red"), "ShadeIn"),
+    ],
+    ids=["model", "dataclass", "in-a-list", "in-a-dict", "in-a-union"],
+)
+def test_a_nested_value_of_a_class_the_column_does_not_take_is_refused_naming_the_fix(
+    column, body_type, held, shown
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type, None))
+    row = Lamp(id=1)
+
+    with pytest.raises(TypeError) as refused:
+        row.patch(Hand(shade=held))
+
+    assert str(refused.value) == (
+        f"patch() cannot read Hand.shade: it holds a {shown}, a class Lamp.shade's "
+        "type does not take, and the reader hands a nested value over as the "
+        "instance it is. Declare Hand.shade with the class Lamp.shade declares, "
+        "or pass patch a mapping."
+    )
+    assert row.shade is None
+
+    # Each fix: the column's own class in the body, or a mapping.
+    plain = held.model_dump() if isinstance(held, BaseModel) else held
+    if isinstance(held, ShadeData):
+        plain = {"color": held.color}
+    if isinstance(held, list):
+        plain = [item.model_dump() for item in held]
+    if isinstance(held, dict):
+        plain = {key: item.model_dump() for key, item in held.items()}
+    row.patch({"shade": plain})
+    assert row.shade is not None
+    Own = create_model("Own", shade=(column | None, None))
+    row.patch(Own.model_validate({"shade": plain}))
+    assert row.shade is not None
+
+
+def test_a_nested_class_the_column_takes_by_its_attributes_passes():
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: Copied | None = None
+
+    Hand = create_model("Hand", shade=(ShadeIn | None, None))
+    row = Lamp(id=1)
+
+    assert row.patch(Hand(shade=ShadeIn(color="red"))) == {"shade"}
+    assert row.shade == Copied(color="red")
+
+
+def hash_password(password: str) -> str:
+    return "HASH$" + password * 3
+
+
+def test_a_refusal_carries_no_cause_and_its_traceback_never_prints_the_value():
+    # The hash passes the length on the DTO and fails it when checked again.
+    Row = note(
+        Annotated[str, AfterValidator(hash_password), StringConstraints(max_length=40)]
+    )
+    RowWrite, RowUpdate = dtos(Row, "title")
+    # Built, so no source line the traceback quotes spells it.
+    password = "".join(["hun", "ter2"])
+
+    for call in (
+        lambda: Row.from_dto(RowWrite(title=password)),
+        lambda: Row(id=1).patch(RowUpdate(title=password)),
+    ):
+        with pytest.raises(TypeError) as refused:
+            call()
+        assert "its own type refuses the value it holds" in str(refused.value)
+        assert refused.value.__cause__ is None
+        printed = "".join(traceback.format_exception(refused.value))
+        assert "hunter2" not in printed
