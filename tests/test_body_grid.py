@@ -178,6 +178,16 @@ def bang(value: str) -> str:
     return value + "!"
 
 
+def append_x(items: list[str]) -> list[str]:
+    """Makes the list one longer on each run."""
+    return [*items, "x"]
+
+
+def add_key(counts: dict[str, int]) -> dict[str, int]:
+    """Adds one key on each run."""
+    return {**counts, f"k{len(counts)}": 0}
+
+
 def split_tolerant(value: Any) -> Any:
     return value.split(",") if isinstance(value, str) else value
 
@@ -306,6 +316,18 @@ CASES: dict[str, tuple[Any, Any, Any, dict[str, Any]]] = {
         {},
     ),
     "a type whose own schema bumps in place": (Ticker, {"n": 0}, {"n": 5}, {}),
+    "a validator that appends to its list": (
+        Annotated[list[str], AfterValidator(append_x)],
+        ["a"],
+        ["b"],
+        {},
+    ),
+    "a validator that adds a key to its dict": (
+        Annotated[dict[str, int], AfterValidator(add_key)],
+        {"a": 1},
+        {"b": 2},
+        {},
+    ),
 }
 """id: (the column's type, a client's input to create, a client's input to change it to, Field() arguments)."""
 
@@ -324,6 +346,9 @@ REFUSED = {
     "a list of counters a validator bumps in place",
     "a dataclass a validator bumps in place",
     "a type whose own schema bumps in place",
+    # A validator that makes its list longer or adds a dict key.
+    "a validator that appends to its list",
+    "a validator that adds a key to its dict",
     # The reader cannot tell which input made the value.
     "base64 or bytes",
     # The reader walks no such container.

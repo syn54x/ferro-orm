@@ -19,12 +19,14 @@ changed. A refusal names the field and its type, never the value.
 
 from __future__ import annotations
 
+import collections.abc
 import copy
 import dataclasses
 import datetime
 import enum
 import types
 import typing
+import weakref
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import PurePath
@@ -109,7 +111,7 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
             raise TypeError(_unlisted(cls, name, listed, model, by))
         field = fields[name]
         held = getattr(body, name)
-        if _holds_iterator(held):
+        if name in _iterating(cls) and _holds_iterator(held):
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds an iterator, which can "
                 f"be read once, so {by} cannot both check it and hand it to "
@@ -124,9 +126,8 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
                 f"{by} cannot read {named}.{name}: {unreadable.reason}. "
                 f"{unreadable.fix}"
             ) from None
-        column = model.model_fields.get(name)
-        if column is not None and (
-            foreign := _foreign_class(column.annotation, values[name])
+        if name in _nesting(model) and (
+            foreign := _foreign_class(model.model_fields[name].annotation, values[name])
         ):
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds a {foreign}, a class "
@@ -180,6 +181,41 @@ def _unlisted(
     )
 
 
+_NESTING: weakref.WeakKeyDictionary[type, frozenset[str]] = weakref.WeakKeyDictionary()
+"""Per model, the columns whose type names a model or dataclass class, decided once."""
+
+
+def _nesting(model: type[BaseModel]) -> frozenset[str]:
+    """The columns of `model` whose type names a model or dataclass class, so whose value `_foreign_class` walks."""
+    found = _NESTING.get(model)
+    if found is None:
+        found = frozenset(
+            name
+            for name, field in model.model_fields.items()
+            if _names_a_class(field.annotation, set())
+        )
+        _NESTING[model] = found
+    return found
+
+
+def _names_a_class(annotation: Any, seen: set[int]) -> bool:
+    """Whether a model or dataclass class appears anywhere in this type, or the walk cannot read it."""
+    if id(annotation) in seen:
+        return False
+    seen.add(id(annotation))
+    try:
+        annotation = _unaliased(annotation)
+        if isinstance(annotation, type) and (
+            issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
+        ):
+            return True
+        if typing.get_origin(annotation) is Annotated:
+            return _names_a_class(annotation.__origin__, seen)
+        return any(_names_a_class(arg, seen) for arg in typing.get_args(annotation))
+    except Exception:
+        return True
+
+
 def _foreign_class(annotation: Any, value: Any) -> str | None:
     """The class of a model or dataclass instance in `value` that `annotation` does not take where it sits, if any.
 
@@ -229,6 +265,64 @@ def _foreign_class(annotation: Any, value: Any) -> str | None:
             None,
         )
     return None
+
+
+_ITERATING: weakref.WeakKeyDictionary[type, frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Per body class, the fields whose type could hold an iterator, decided once."""
+
+_ITERABLES = (
+    collections.abc.Iterable,
+    collections.abc.Iterator,
+    collections.abc.Generator,
+)
+
+
+def _iterating(cls: type[BaseModel]) -> frozenset[str]:
+    """The fields of `cls` whose checked type could hold an iterator, so whose value is scanned for one."""
+    found = _ITERATING.get(cls)
+    if found is None:
+        found = frozenset(
+            name
+            for name, field in cls.model_fields.items()
+            if _may_iterate(_checked_type(field), set())
+        )
+        _ITERATING[cls] = found
+    return found
+
+
+def _may_iterate(annotation: Any, seen: set[int]) -> bool:
+    """Whether a value of this type could hold an iterator: an `Iterable`, an `Any`, or a type the walk cannot read."""
+    if id(annotation) in seen:
+        return False
+    seen.add(id(annotation))
+    try:
+        annotation = _unaliased(annotation)
+        if annotation in (Any, object) or isinstance(annotation, typing.TypeVar):
+            return True
+        origin = typing.get_origin(annotation)
+        if (origin or annotation) in _ITERABLES:
+            return True
+        if origin is Annotated:
+            return _may_iterate(annotation.__origin__, seen)
+        if origin is Literal:
+            return False
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            return any(
+                _may_iterate(_checked_type(field), seen)
+                for field in annotation.model_fields.values()
+            )
+        if (
+            typing.is_typeddict(annotation)
+            or _is_named_tuple(annotation)
+            or dataclasses.is_dataclass(annotation)
+        ):
+            return any(_may_iterate(hint, seen) for hint in _hints(annotation).values())
+        return any(_may_iterate(arg, seen) for arg in typing.get_args(annotation))
+    except Exception:
+        # A type this walk cannot read is scanned, never skipped.
+        return True
 
 
 def _holds_iterator(value: Any) -> bool:
@@ -367,7 +461,15 @@ def _refuse_changed(
             # Not chained: a ValidationError's text carries the input value.
         ) from None
     for name in values:
-        found = _difference(getattr(body, name), getattr(again, name))
+        held, got = getattr(body, name), getattr(again, name)
+        try:
+            # Only a plain True passes here; NaN, a non-bool answer or a
+            # raising == go to the walk, which decides and names the reason.
+            if (held == got) is True:
+                continue
+        except Exception:
+            pass
+        found = _difference(held, got)
         if found is None:
             continue
         kind, shown = found
