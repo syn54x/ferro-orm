@@ -4,8 +4,9 @@ One test over place x payload x kind, with the model as the oracle:
 
 - a write or update DTO accepts exactly the bodies the model accepts for the
   column, and the row built or patched from it holds what the model stores
-  (a type-level validator runs on the DTO and again on the model, so the
-  payloads here are idempotent; `test_dto_runtime.py` pins one that is not);
+  (a type-level validator runs on the DTO, again as `from_dto` and `patch`
+  check the body reads back, and on the model, so the payloads here are
+  idempotent; `tests/test_body.py` pins one that is not, which is refused);
 - a read DTO accepts a stored value that breaks only a constraint or a
   validator, refuses a value of the wrong type, and sends a value as the model
   sends it.
@@ -136,11 +137,6 @@ REFUSED = {
     ("recursive-alias", "input-validator", "Read"),
     ("parameter-default", "encoder", "Read"),
     ("recursive-alias", "encoder", "Read"),
-    # A write or update type leaves a serializer behind the same way.
-    ("parameter-default", "serializer", "Write"),
-    ("parameter-default", "serializer", "Update"),
-    ("recursive-alias", "serializer", "Write"),
-    ("recursive-alias", "serializer", "Update"),
 }
 """Every cell sync refuses, naming a fix; every other cell checks as the model does."""
 
@@ -197,7 +193,7 @@ def judge_inbound(Thing, Dto, kind, wrap, probes, good="ab") -> str:
         if not model_ok:
             continue
         if kind == "Write":
-            built = Thing(**dto.model_dump())
+            built = Thing.from_dto(dto)
         else:
             built = Thing(x=wrap(good))
             built.patch(dto)

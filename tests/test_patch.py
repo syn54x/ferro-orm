@@ -156,8 +156,8 @@ def test_patch_with_a_pydantic_object_sends_only_its_set_fields():
     assert (article.title, article.summary) == ("New", "s")
 
 
-def test_patch_with_a_pydantic_object_stores_its_round_trip_dump():
-    """A body turns back into input as `Model(**body.model_dump())` does, so its own serializer runs."""
+def test_patch_with_a_pydantic_object_stores_the_value_it_holds_not_its_dump():
+    """A body is read by the values it holds, so its own serializer never reaches the row."""
     from typing import Annotated
 
     from pydantic import PlainSerializer
@@ -171,7 +171,7 @@ def test_patch_with_a_pydantic_object_stores_its_round_trip_dump():
 
     article.patch(ArticleChanges(low=3))
 
-    assert article.low == 4
+    assert article.low == 3
 
 
 def test_a_one_way_serializer_on_the_models_column_does_not_reach_what_patch_stores():
@@ -741,54 +741,32 @@ def test_a_body_that_dumps_by_alias_is_read_by_field_name():
         assert user.full_name == "Ada"
 
 
-@pytest.mark.parametrize("setting", ["exclude", "exclude_if"])
-def test_a_set_field_the_body_leaves_out_of_its_dump_is_refused_naming_the_fix(
-    setting,
-):
+@pytest.mark.parametrize("setting", ["exclude", "exclude_if", "model_serializer"])
+def test_a_set_field_is_read_whatever_the_body_does_to_its_dump(setting):
+    from pydantic import model_serializer
+
     User = _user()
     option = {"exclude": True} if setting == "exclude" else {"exclude_if": bool}
 
     class Changes(BaseModel):
-        full_name: str | None = Field(default=None, **option)
+        full_name: str | None = Field(
+            default=None, **(option if setting != "model_serializer" else {})
+        )
         nickname: str | None = None
 
-    user = User(id=1)
-    before = _state(user)
+        if setting == "model_serializer":
 
-    with pytest.raises(TypeError) as refused:
-        user.patch(Changes(full_name="Ada", nickname="A"))
-
-    assert str(refused.value) == (
-        "patch() cannot read Changes.full_name: it was set on the body, and the "
-        "body leaves it out of its dump. Stop excluding full_name on Changes, or "
-        "pass the values as a mapping, as patch({'full_name': ...})."
-    )
-    assert _state(user) == before
-
-
-def test_a_body_with_a_model_serializer_is_refused_naming_the_mapping():
-    from pydantic import model_serializer
-
-    User = _user()
-
-    class Shaped(BaseModel):
-        full_name: str | None = None
-
-        @model_serializer
-        def as_one(self):
-            return {"name": self.full_name}
+            @model_serializer
+            def as_one(self):
+                return {"name": self.full_name}
 
     user = User(id=1)
 
-    with pytest.raises(TypeError) as refused:
-        user.patch(Shaped(full_name="Ada"))
-
-    assert str(refused.value) == (
-        "patch() cannot read Shaped: a @model_serializer shapes its dump as a "
-        "whole, so patch cannot read its fields one by one. Pass the values as a "
-        "mapping, as patch({'full_name': ...})."
-    )
-    assert user.full_name == ""
+    assert user.patch(Changes(full_name="Ada", nickname="A")) == {
+        "full_name",
+        "nickname",
+    }
+    assert (user.full_name, user.nickname) == ("Ada", "A")
 
 
 def test_a_generated_update_dto_is_read_by_field_name():
@@ -1003,24 +981,14 @@ def test_from_dto_accepts_a_write_dto_without_resolving_the_models_declarations(
     assert lamp.title == "Desk"
 
 
-def test_from_dto_refuses_a_body_it_cannot_read_back_as_patch_does():
+def test_from_dto_and_patch_hand_a_nested_model_over_as_the_instance_it_is():
+    """A model read from one key and sent as another is never dumped, so it needs no spelling."""
     m = _lamps()
-    body = m.LampWrite(title="Desk", shade=m.Split(inWidth=3))
+    shade = m.Split(inWidth=3)
+    body = m.LampWrite(title="Desk", shade=shade)
 
-    with pytest.raises(TypeError) as created:
-        m.Lamp.from_dto(body)
-    with pytest.raises(TypeError) as patched:
-        m.Lamp(id=1).patch(body)
+    created = m.Lamp.from_dto(body)
+    patched = m.Lamp(id=1)
+    patched.patch(body)
 
-    reason = (
-        "LampWrite.shade: it holds a Split, whose max_width is sent as "
-        "'outWidth' and read as 'inWidth', so no dump of it reads back."
-    )
-    assert str(created.value) == (
-        f"Lamp.from_dto() cannot read {reason} Build the row from the values "
-        "instead, as Lamp(shade=...)."
-    )
-    assert str(patched.value) == (
-        f"patch() cannot read {reason} Pass the values as a mapping, as "
-        "patch({'shade': ...})."
-    )
+    assert created.shade == shade == patched.shade
