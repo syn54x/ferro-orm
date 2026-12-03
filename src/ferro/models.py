@@ -247,49 +247,50 @@ def _refuse_foreign_body(model_cls: type, body: object) -> None:
     """Refuse a body that is not one of `model_cls`'s write DTOs, naming what to pass.
 
     A generated DTO class names its model and its declaration in
-    `__ferro_dto__`, and the model's own `dtos()` says the declaration's
-    kind, so no second record is kept.
+    `__ferro_dto__`, and the model's own `__ferro_dtos__` holds that
+    declaration's `Write`, `Read` or `Update`, so a body is accepted without
+    resolving any declaration and no second record is kept. The text of
+    what to pass is built only when a body is refused.
     """
+    from .dto import FERRO_DTOS, Read, Update, Write
+
+    declared = model_cls.__dict__.get(FERRO_DTOS)
+    declared = declared if isinstance(declared, dict) else {}
+    marker = getattr(type(body), "__ferro_dto__", None)
+    is_dto = (
+        isinstance(body, BaseModel) and isinstance(marker, tuple) and len(marker) == 2
+    )
+    owner, name = marker if is_dto else (None, None)
+    wrapper = declared.get(name) if owner is model_cls else None
+    if isinstance(wrapper, Write):
+        return
     named = model_cls.__name__
-    writes = [dto.name for dto in model_cls.dtos().values() if dto.kind == "write"]
+    writes = [key for key, value in declared.items() if isinstance(value, Write)]
     choices = (
         " or ".join(writes)
         if writes
-        else f"a write DTO, after declaring one in {named}.__ferro_dtos__ and "
+        else f"a write DTO, after declaring one in {named}.{FERRO_DTOS} and "
         "running `ferro dto sync`"
     )
     takes = f"{named}.from_dto() takes one of {named}'s write DTOs"
-    marker = getattr(type(body), "__ferro_dto__", None)
     shown = type(body).__name__
-    if (
-        not isinstance(body, BaseModel)
-        or not isinstance(marker, tuple)
-        or len(marker) != 2
-    ):
+    if not is_dto:
         raise TypeError(
             f"{takes}, a class `ferro dto sync` writes, and {shown} is not one. "
             f"Pass {choices}, or build the row with {named}(...)."
         )
-    owner, declared = marker
     if owner is not model_cls:
         owner_name = getattr(owner, "__name__", repr(owner))
         raise TypeError(
             f"{takes}, and {shown} is a DTO of {owner_name}. Pass {choices}, or "
             f"build that row with {owner_name}.from_dto(body)."
         )
-    dto = model_cls.dtos().get(declared)
-    if dto is None:
-        raise TypeError(
-            f"{takes}, and {shown} was written for {named}'s DTO {declared!r}, "
-            f"which {named} no longer declares. Run `ferro dto sync` and pass "
-            f"{choices}."
-        )
-    if dto.kind == "read":
+    if isinstance(wrapper, Read):
         raise TypeError(
             f"{takes}, and {shown} is a read DTO, which carries a saved row out. "
             f"Pass {choices}."
         )
-    if dto.kind == "update":
+    if isinstance(wrapper, Update):
         from .relations import _snake
 
         row = _snake(named)
@@ -297,6 +298,10 @@ def _refuse_foreign_body(model_cls: type, body: object) -> None:
             f"{takes}, and {shown} is an update DTO, which changes a saved row. "
             f"Apply it with {row}.patch(body) and save the row with save(only=...)."
         )
+    raise TypeError(
+        f"{takes}, and {shown} was written for {named}'s DTO {name!r}, which "
+        f"{named} no longer declares. Run `ferro dto sync` and pass {choices}."
+    )
 
 
 def _refuse_patch_name(model_cls: type, name: str) -> None:

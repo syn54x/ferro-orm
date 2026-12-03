@@ -947,8 +947,18 @@ def test_from_dto_builds_an_unsaved_row_the_model_validates():
             "sync` writes, and SimpleNamespace is not one. Pass LampWrite, or "
             "build the row with Lamp(...).",
         ),
+        (
+            lambda m: type(
+                "LampGoneWrite",
+                (m.LampWrite,),
+                {"__ferro_dto__": (m.Lamp, "LampGoneWrite")},
+            )(title="Desk"),
+            "Lamp.from_dto() takes one of Lamp's write DTOs, and LampGoneWrite "
+            "was written for Lamp's DTO 'LampGoneWrite', which Lamp no longer "
+            "declares. Run `ferro dto sync` and pass LampWrite.",
+        ),
     ],
-    ids=["another-models-dto", "read-dto", "update-dto", "not-a-dto"],
+    ids=["another-models-dto", "read-dto", "update-dto", "not-a-dto", "gone"],
 )
 def test_from_dto_refuses_what_is_not_this_models_write_dto_naming_what_to_pass(
     body, message
@@ -959,6 +969,38 @@ def test_from_dto_refuses_what_is_not_this_models_write_dto_naming_what_to_pass(
         m.Lamp.from_dto(body(m))
 
     assert str(refused.value) == message
+
+
+def test_from_dto_names_how_to_declare_a_write_dto_when_the_model_has_none():
+    m = _lamps()
+    m.Lamp.__ferro_dtos__ = {"LampRead": m.Lamp.__ferro_dtos__["LampRead"]}
+
+    with pytest.raises(TypeError) as refused:
+        m.Lamp.from_dto(m.LampRead(id=1, title="Desk"))
+
+    assert str(refused.value) == (
+        "Lamp.from_dto() takes one of Lamp's write DTOs, and LampRead is a read "
+        "DTO, which carries a saved row out. Pass a write DTO, after declaring "
+        "one in Lamp.__ferro_dtos__ and running `ferro dto sync`."
+    )
+
+
+def test_from_dto_accepts_a_write_dto_without_resolving_the_models_declarations():
+    from ferro import Read
+    from ferro.dto import DtoRefusal
+
+    m = _lamps()
+    # A declaration the resolver refuses (no such column), beside a valid one.
+    m.Lamp.__ferro_dtos__ = {
+        **m.Lamp.__ferro_dtos__,
+        "LampBroken": Read(lambda lamp: (lamp.missing,)),
+    }
+    with pytest.raises(DtoRefusal):
+        m.Lamp.dtos()
+
+    lamp = m.Lamp.from_dto(m.LampWrite(title="Desk"))
+
+    assert lamp.title == "Desk"
 
 
 def test_from_dto_refuses_a_body_it_cannot_read_back_as_patch_does():

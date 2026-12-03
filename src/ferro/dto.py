@@ -35,10 +35,12 @@ from pydantic import (
     AfterValidator,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
     PlainSerializer,
     PlainValidator,
+    Tag,
     WrapSerializer,
     WrapValidator,
 )
@@ -1014,9 +1016,9 @@ _FIELD_ATTRIBUTES = tuple(
 _OUTPUT_ATTRIBUTES = frozenset({"serialization_alias", "exclude", "exclude_if"})
 """The `Field()` arguments that shape only how a model sends a value out.
 
-A write or update field leaves them behind, so `body.model_dump()` holds
-what the client sent and rebuilds the row through `Model(**...)` or
-`patch()`. A read field keeps them, so it sends a row as the model does.
+A write or update field leaves them behind, so the body's dump holds what
+the client sent, which `Model.from_dto` and `patch()` read. A read field
+keeps them, so it sends a row as the model does.
 """
 
 
@@ -1030,7 +1032,8 @@ def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> Field
     attributes = {
         name: getattr(declared, name)
         for name in _FIELD_ATTRIBUTES
-        if name not in _OUTPUT_ATTRIBUTES
+        # The discriminator rides in the checked type (`_discriminated`).
+        if name not in _OUTPUT_ATTRIBUTES and name != "discriminator"
     }
     # Typed Any: from_annotation reads an Annotated form, though its
     # signature says type[Any].
@@ -1309,10 +1312,14 @@ def _read_item(item: Any) -> Any:
     `Base64Bytes`, both validates and serializes: the read field keeps how
     it sends a value and not how it reads one, since a stored value is
     already what the item made it. Anything else (a docstring, a JSON
-    schema note) checks nothing and is kept.
+    schema note) checks nothing and is kept. A union's `Tag` and
+    `Discriminator`, and the discriminator of a `Field(...)` in the type,
+    select which member reads a stored value, so they are kept too.
     """
-    if isinstance(item, _SERIALIZERS):
+    if isinstance(item, (*_SERIALIZERS, Tag, Discriminator)):
         return item
+    if isinstance(item, FieldInfo) and item.discriminator is not None:
+        return PydanticField(discriminator=item.discriminator)
     if isinstance(item, (*_VALIDATORS, *_CONSTRAINTS)):
         return None
     if hasattr(item, "__get_pydantic_core_schema__"):
@@ -1433,7 +1440,26 @@ def _write_runtime(model: type[Model], name: str) -> Any:
         for item in declared.metadata
         if not isinstance(item, (FerroField, *_SERIALIZERS))
     ]
+    annotation = _discriminated(annotation, declared)
     return Annotated[annotation, *metadata] if metadata else annotation
+
+
+def _discriminated(annotation: Any, declared: FieldInfo) -> Any:
+    """`annotation` with the field's `Field(discriminator=...)` in it, where the DTO's checked type keeps it.
+
+    Pydantic applies a field's discriminator to the schema it builds from the
+    field's own annotation, which a DTO field replaces with the type it takes
+    from the model, so the discriminator moves into that type. It goes in as
+    `Field(discriminator=...)`, which Pydantic applies to the built schema
+    of the type as it does for the model's field, so every spelling the
+    model takes (a `type` alias, a callable `Discriminator`) works the same.
+    Every other `Field()` option Pydantic applies to the type is already in
+    the field's metadata.
+    """
+    tag = declared.discriminator
+    if tag is None:
+        return annotation
+    return Annotated[annotation, PydanticField(discriminator=tag)]
 
 
 def _update_runtime(model: type[Model], name: str) -> Any:
@@ -1463,7 +1489,7 @@ def _read_runtime(model: type[Model], name: str) -> Any:
         named="a read DTO",
         fix="check the rule in a field validator on the model",
     )
-    bare = walk(declared.annotation)
+    bare = _discriminated(walk(declared.annotation), declared)
     if field_facts(model, name).primary_key:
         bare = _without_none(bare, where)
     sends = [

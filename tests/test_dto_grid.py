@@ -368,3 +368,175 @@ def test_a_read_through_a_self_applied_or_recursive_alias_is_right_or_refused(
         outcome = "correct" if ok else f"wrong: read refuses {body!r}"
 
     assert outcome == expected
+
+
+# -- an option given on the column's Field() rides on the DTO's checked type too --
+
+OPTIONS_SOURCE = """
+from decimal import Decimal
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Discriminator, Tag
+from pydantic import Field as PydanticField
+
+from ferro import Field, Model, {kind}
+
+
+class Cat(BaseModel):
+    kind: Literal["cat"] = "cat"
+
+
+class Dog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    barks: bool = True
+
+
+class Kitten(BaseModel):
+    kind: Literal["cat", "kitten"] = "cat"
+
+
+type Pet = Cat | Dog
+
+
+def pick(value):
+    return value.get("kind") if isinstance(value, dict) else getattr(value, "kind", None)
+
+
+
+
+class Thing(Model):
+    __ferro_dtos__ = {{"ThingDto": {kind}(lambda thing: (thing.x,))}}
+
+    id: int | None = Field(default=None, primary_key=True)
+    x: {annotation}
+"""
+
+FIELD_OPTIONS = {
+    "discriminator": (
+        'Cat | Dog = Field(default_factory=Cat, discriminator="kind")',
+        (
+            {},
+            {"kind": "dog"},
+            {"kind": "fox"},
+            {"kind": "cat"},
+            {"kind": "dog", "barks": 0},
+        ),
+    ),
+    "discriminator-alias": (
+        'Pet = Field(default_factory=Cat, discriminator="kind")',
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-callable": (
+        "Annotated[Cat, Tag('cat')] | Annotated[Dog, Tag('dog')] = "
+        "Field(default_factory=Cat, discriminator=Discriminator(pick))",
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-callable-in-type": (
+        "Annotated[Annotated[Cat, Tag('cat')] | Annotated[Dog, Tag('dog')], "
+        "Discriminator(pick)] = Field(default_factory=Cat)",
+        ({}, {"kind": "dog"}, {"kind": "fox"}, {"kind": "cat"}),
+    ),
+    "discriminator-nullable": (
+        'Cat | Dog | None = Field(default=None, discriminator="kind")',
+        (None, {}, {"kind": "dog"}, {"kind": "fox"}),
+    ),
+    "discriminator-nested": (
+        'list[Annotated[Cat | Dog, PydanticField(discriminator="kind")]] = '
+        "Field(default_factory=list)",
+        ([{}], [{"kind": "dog"}], [{"kind": "fox"}], []),
+    ),
+    "discriminator-multi-value-tag": (
+        'Kitten | Dog = Field(default_factory=Kitten, discriminator="kind")',
+        ({"kind": "kitten"}, {"kind": "cat"}, {"kind": "dog"}, {"kind": "fox"}),
+    ),
+    "union-mode": (
+        'int | str = Field(default=0, union_mode="left_to_right")',
+        ("1", 1, 1.5, "a"),
+    ),
+    "strict": ("int = Field(default=0, strict=True)", ("1", 1, 1.0)),
+    "coerce-numbers-to-str": (
+        'str = Field(default="", coerce_numbers_to_str=True)',
+        (5, 1.5, "a"),
+    ),
+    "fail-fast": (
+        "list[int] = Field(default_factory=list, fail_fast=True)",
+        (["a"], [1]),
+    ),
+    "pattern": ('str = Field(default="a", pattern=r"^a")', ("ab", "ba")),
+    "allow-inf-nan": (
+        "float = Field(default=0.0, allow_inf_nan=False)",
+        (float("inf"), 1.5),
+    ),
+    "max-digits": (
+        'Decimal = Field(default=Decimal("0"), max_digits=3)',
+        ("1.23", "12.34"),
+    ),
+}
+"""Each Field() option Pydantic applies to the column's schema, with bodies that tell it apart."""
+
+
+@pytest.mark.parametrize("kind", ["Write", "Update"])
+@pytest.mark.parametrize("option", FIELD_OPTIONS)
+def test_a_field_option_on_the_column_checks_on_the_dto_as_on_the_model(
+    project, capsys, option, kind
+):
+    annotation, probes = FIELD_OPTIONS[option]
+    source = OPTIONS_SOURCE.format(kind=kind, annotation=annotation)
+    write_source(project / "things.py", source)
+    code, _, err = sync(capsys)
+    assert code == 0, err
+    Thing = sys.modules["things"].Thing
+    Dto = importlib.import_module("things_dtos").ThingDto
+
+    for body in probes:
+        model_ok, row = accepts(lambda: Thing(x=body))
+        dto_ok, dto = accepts(lambda: Dto(x=body))
+        assert dto_ok == model_ok, (body, model_ok)
+        if not model_ok:
+            continue
+        if kind == "Write":
+            built = Thing.from_dto(dto)
+        else:
+            built = Thing()
+            built.patch(dto)
+        assert built.x == row.x, body
+    model, dto = Thing.model_json_schema(), Dto.model_json_schema()
+    expected = dict(model["properties"]["x"])
+    if kind == "Update":
+        # An update field shows no default: leaving it out leaves the column as it was.
+        expected.pop("default", None)
+    assert dto["properties"]["x"] == expected
+    assert dto.get("$defs") == model.get("$defs")
+
+
+@pytest.mark.parametrize(
+    ("option", "stored", "wrap"),
+    [
+        ("discriminator", "Dog(barks=False)", lambda v: v),
+        ("discriminator-alias", "Dog(barks=False)", lambda v: v),
+        ("discriminator-callable", "Dog(barks=False)", lambda v: v),
+        ("discriminator-callable-in-type", "Dog(barks=False)", lambda v: v),
+        ("discriminator-nullable", "Dog(barks=False)", lambda v: v),
+        ("discriminator-nested", "Dog(barks=False)", lambda v: [v]),
+        ("discriminator-multi-value-tag", "Kitten(kind='kitten')", lambda v: v),
+    ],
+)
+def test_a_read_dto_reads_a_discriminated_column_by_its_tag(
+    project, capsys, option, stored, wrap
+):
+    annotation, _ = FIELD_OPTIONS[option]
+    source = OPTIONS_SOURCE.format(kind="Read", annotation=annotation)
+    write_source(project / "things.py", source)
+    assert sync(capsys)[0] == 0
+    models = sys.modules["things"]
+    Dto = importlib.import_module("things_dtos").ThingDto
+    value = wrap(eval(stored, vars(models)))
+
+    read = Dto.model_validate(SimpleNamespace(x=value))
+
+    assert read.x == value
+    assert read.model_dump() == {
+        "x": models.Thing.model_construct(x=value).model_dump()["x"]
+    }
+    with pytest.raises(ValidationError, match="union_tag"):
+        Dto.model_validate(SimpleNamespace(x=wrap({"kind": "fox"})))

@@ -369,6 +369,9 @@ class LampUpdate(BaseModel):
 """
 """What `ferro dto sync` wrote for `PLAIN` before a DTO took its type by reference, digest left out."""
 
+DIGEST_BEFORE = "36ba9890918135fd"
+"""The digest the earlier format wrote for that text: sha256 of the file without its check block, cut to 16 hex digits."""
+
 PLAIN = """
 from ferro import Field, Model, Update, Write
 
@@ -388,22 +391,16 @@ class Lamp(Model):
 def test_a_file_written_before_the_runtime_type_was_taken_by_reference_reads_as_stale_once(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
-    import hashlib
-
-    from ferro._dto_source import _source
-    from ferro.dto import module_dtos
     from tests.test_cli_dto_check import check
 
     write_source(project / "lamps.py", textwrap.dedent(PLAIN))
     assert sync(capsys)[0] == 0
     written_now = (project / "lamps_dtos.py").read_text()
-    # Before, the digest was taken over the same text with no format line.
-    header, imports, rest = _source("lamps", module_dtos("lamps"))
-    old = hashlib.sha256((header + imports + rest).encode()).hexdigest()[:16]
-    written_before = WRITTEN_BEFORE.format(digest=old)
+    written_before = WRITTEN_BEFORE.format(digest=DIGEST_BEFORE)
     (now,) = re.findall(r'require_current\("lamps", "([0-9a-f]+)"\)', written_now)
-    assert now != old
-    assert written_now.replace(now, old) == written_before
+    # The same text, under a digest the earlier format gave it.
+    assert now != DIGEST_BEFORE
+    assert written_now.replace(now, DIGEST_BEFORE) == written_before
     write_source(project / "lamps_dtos.py", written_before)
     sys.modules.pop("lamps_dtos", None)
 
