@@ -176,7 +176,7 @@ def test_the_nested_fields_follow_the_listed_columns_typed_as_the_targets_dto(
     dtos.ArticleRead.model_rebuild()
 
     assert (
-        "    title: str\n"
+        '    title: Annotated[str, read_column(Article, "title")]\n'
         '    author: Annotated["AuthorRead", nested(Article, "author")]\n'
         '    editor: Annotated["AuthorRead | None", nested(Article, "editor")]\n'
     ) in text

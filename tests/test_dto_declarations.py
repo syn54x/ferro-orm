@@ -449,6 +449,7 @@ def test_a_column_rule_holds_for_a_field_declared_with_an_alias(wrapper, column,
 def test_dtos_carry_what_the_resolver_decided_for_each_field():
     from typing import Annotated
 
+    from annotated_types import MaxLen
     from pydantic import PlainSerializer, field_validator
 
     class Writer(Model):
@@ -484,20 +485,24 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
 
     read, write = Article.dtos()["ArticleRead"], Article.dtos()["ArticleWrite"]
 
-    assert [column.field_type for column in read.columns] == [
+    # What the file prints: the model's spelling, the key without None.
+    assert [column.field_type for column in read.columns] == [int, str, int]
+    # What the field checks: no constraint, each serializer kept.
+    assert [column.runtime_type for column in read.columns] == [
         int,
         str,
         Annotated[int, as_text],
     ]
     assert read.columns[0].annotation == int | None
-    assert [column.serializers for column in read.columns] == [(), (), (as_text,)]
     assert [(n.name, n.target, n.model, n.nullable) for n in read.nested_fields] == [
         ("writer", "WriterRead", Writer, False),
         ("editor", "WriterRead", Writer, True),
     ]
-    assert [(column.field_type, column.serializers) for column in write.columns] == [
-        (str, ()),
-        (int, ()),
+    assert [column.field_type for column in write.columns] == [str, int]
+    # The column's constraint checks on the DTO; its serializer is left behind.
+    assert [column.runtime_type for column in write.columns] == [
+        Annotated[str, MaxLen(120)],
+        int,
     ]
     update = Article.dtos()["ArticleUpdate"]
     assert [column.field_type for column in update.columns] == [str | None, int | None]
@@ -663,52 +668,6 @@ def test_the_dto_rules_and_the_compile_read_one_derivation_of_a_columns_facts():
         Account.dtos()
 
 
-@pytest.mark.parametrize(
-    ("validators", "expected"),
-    [
-        ("plain-without-input", list[str]),
-        ("outer-before-wins", str | list[str]),
-        ("undeclared-outer-passes-inward", int | list[str]),
-        ("input-type-constraint-left-behind", str),
-    ],
-)
-def test_the_outermost_declared_input_type_types_the_write_field(validators, expected):
-    from typing import Annotated
-
-    from annotated_types import MaxLen
-    from pydantic import BeforeValidator, PlainValidator, WrapValidator
-
-    def keep(value):
-        return value
-
-    def wrap(value, handler):
-        return handler(value)
-
-    chosen = {
-        "plain-without-input": [PlainValidator(keep)],
-        "outer-before-wins": [
-            BeforeValidator(keep, json_schema_input_type=int | list[str]),
-            BeforeValidator(keep, json_schema_input_type=str | list[str]),
-        ],
-        "undeclared-outer-passes-inward": [
-            BeforeValidator(keep, json_schema_input_type=int | list[str]),
-            WrapValidator(wrap),
-        ],
-        "input-type-constraint-left-behind": [
-            BeforeValidator(keep, json_schema_input_type=Annotated[str, MaxLen(9)])
-        ],
-    }[validators]
-
-    class Article(Model):
-        __ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.tags,))}
-
-        id: int | None = Field(default=None, primary_key=True)
-        tags: Annotated[list[str], *chosen] = Field(default_factory=list)
-
-    (column,) = Article.dtos()["ArticleWrite"].columns
-    assert column.field_type == expected
-
-
 def _keep(value):
     return value
 
@@ -757,7 +716,20 @@ type _TagsOf[T] = Annotated[
 ]
 """The same, generic, so a field gives it its argument."""
 
-_DEPTH_CASES = {
+_TYPE_CASES = {
+    "no-validator": list[str],
+    "annotated-before": Annotated[list[str], _annotated("before")],
+    "annotated-before-with-input": Annotated[
+        list[str], _annotated("before", _TEXT_OR_LIST)
+    ],
+    "annotated-wrap": Annotated[list[str], _annotated("wrap")],
+    "annotated-wrap-with-input": Annotated[
+        list[str], _annotated("wrap", _TEXT_OR_LIST)
+    ],
+    "annotated-plain": Annotated[list[str], _annotated("plain")],
+    "annotated-plain-with-input": Annotated[
+        list[str], _annotated("plain", _TEXT_OR_LIST)
+    ],
     "input-type-under-none": Annotated[
         list[str], BeforeValidator(_keep, json_schema_input_type=_TEXT_OR_LIST)
     ]
@@ -783,76 +755,72 @@ _DEPTH_CASES = {
     ]
     | None,
 }
-"""Columns whose input type is declared inside the column's type, not on the field."""
+"""Column types whose validators sit in the type: on the field, in an alias, under `None`, on an item."""
 
-_FIELD_CONSTRAINTS_DROPPED = {
-    "input-type-under-none",
-    "input-type-in-an-alias",
-    "input-type-in-an-alias-under-none",
-    "input-type-in-a-generic-alias",
-    "input-type-in-a-generic-alias-under-none",
-    "input-type-on-one-member-of-a-wider-union",
-    "input-types-on-two-members",
+_DECORATOR_CASES = {
+    "decorator-before": {"v": ("before", None)},
+    "decorator-wrap": {"v": ("wrap", None)},
+    "decorator-plain": {"v": ("plain", None)},
 }
-"""Depth cases where the field's own constraint applies to the node whose input is taken."""
+"""Validators on the model class that declare no input type: they run on the model alone."""
 
-_INPUT_CASES = {
-    "no-validator": ([], {}),
-    "annotated-before": ([_annotated("before")], {}),
-    "annotated-before-with-input": ([_annotated("before", _TEXT_OR_LIST)], {}),
-    "annotated-wrap": ([_annotated("wrap")], {}),
-    "annotated-wrap-with-input": ([_annotated("wrap", _TEXT_OR_LIST)], {}),
-    "annotated-plain": ([_annotated("plain")], {}),
-    "annotated-plain-with-input": ([_annotated("plain", _TEXT_OR_LIST)], {}),
-    "decorator-before": ([], {"v": ("before", None)}),
-    "decorator-before-with-input": ([], {"v": ("before", _TEXT_OR_LIST)}),
-    "decorator-wrap": ([], {"v": ("wrap", None)}),
-    "decorator-wrap-with-input": ([], {"v": ("wrap", _TEXT_OR_LIST)}),
-    "decorator-plain": ([], {"v": ("plain", None)}),
-    "decorator-plain-with-input": ([], {"v": ("plain", _TEXT_OR_LIST)}),
-    "decorator-over-annotated": (
-        [_annotated("before", int)],
-        {"v": ("before", _TEXT_OR_LIST)},
-    ),
-    "two-stacked-decorators": (
-        [],
-        {"first": ("before", int), "second": ("before", _TEXT_OR_LIST)},
-    ),
-    "star-decorator": ([], {"v": ("before", _TEXT_OR_LIST, ("*",))}),
+_REFUSED_DECORATOR_CASES = {
+    "decorator-before-with-input": {"v": ("before", _TEXT_OR_LIST)},
+    "decorator-wrap-with-input": {"v": ("wrap", _TEXT_OR_LIST)},
+    "decorator-plain-with-input": {"v": ("plain", _TEXT_OR_LIST)},
+    "two-stacked-decorators": {"first": ("before", int), "second": ("before", None)},
+    "star-decorator": {"v": ("before", _TEXT_OR_LIST, ("*",))},
 }
+"""Validators on the model class that declare the input they take, which a DTO cannot run."""
 
 
-@pytest.mark.parametrize("case", [*_INPUT_CASES, *_DEPTH_CASES])
-def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(case):
-    """Pin the input-type rule against pydantic's own JSON schema of the model's input."""
-    from typing import Annotated
-
-    from pydantic import create_model
-
-    from ferro.dto import column, config
-
-    if case in _DEPTH_CASES:
-        annotation, decorators = _DEPTH_CASES[case], {}
-    else:
-        annotated, decorators = _INPUT_CASES[case]
-        annotation = Annotated[list[str], *annotated] if annotated else list[str]
+def _tagged_article(annotation, decorators):
     namespace = {
         "__module__": __name__,
         "__annotations__": {"id": int | None, "tags": annotation},
-        "__ferro_dtos__": {"ArticleWrite": Write(lambda article: (article.tags,))},
+        "__ferro_dtos__": {
+            "ArticleWrite": Write(lambda article: (article.tags,)),
+            "ArticleUpdate": Update(lambda article: (article.tags,)),
+            "ArticleRead": Read(lambda article: (article.tags,)),
+        },
         "id": Field(default=None, primary_key=True),
         "tags": Field(default_factory=list, max_length=3),
     }
     for name, spec in decorators.items():
         namespace[name] = _decorator(*spec)
-    Article = type("Article", (Model,), namespace)
+    return type("Article", (Model,), namespace)
 
-    (tags,) = Article.dtos()["ArticleWrite"].columns
-    ArticleWrite = create_model(
-        "ArticleWrite",
-        __config__=config(Article, extra="forbid"),
-        tags=(tags.field_type, column(Article, "tags")),
+
+def _dto_classes(Article):
+    from pydantic import create_model
+
+    from ferro.dto import column, config, read_column, update_column
+
+    dtos = Article.dtos()
+    (write,) = dtos["ArticleWrite"].columns
+    (update,) = dtos["ArticleUpdate"].columns
+    (read,) = dtos["ArticleRead"].columns
+    return (
+        create_model(
+            "ArticleWrite",
+            __config__=config(Article, extra="forbid"),
+            tags=(write.field_type, column(Article, "tags")),
+        ),
+        create_model(
+            "ArticleUpdate",
+            __config__=config(Article, extra="forbid"),
+            tags=(update.field_type, update_column(Article, "tags")),
+        ),
+        create_model(
+            "ArticleRead",
+            __config__=config(Article, kind="read"),
+            tags=(Annotated[read.field_type, read_column(Article, "tags")], ...),
+        ),
     )
+
+
+def _shown(model, mode):
+    """The `tags` property of a class's JSON schema, `$ref`s inlined and nested `anyOf`s flattened."""
 
     def inline(node, definitions):
         if isinstance(node, dict):
@@ -880,38 +848,91 @@ def test_a_write_fields_input_matches_what_pydantic_shows_for_the_models_field(c
             node["anyOf"] = members
         return node
 
-    def shown(model):
-        whole = model.model_json_schema(mode="validation")
-        schema = flat(inline(whole["properties"]["tags"], whole.get("$defs", {})))
-        schema.pop("title", None)
-        schema.pop("default", None)
-        return schema
+    whole = model.model_json_schema(mode=mode)
+    schema = flat(inline(whole["properties"]["tags"], whole.get("$defs", {})))
+    schema.pop("title", None)
+    schema.pop("default", None)
+    return schema
 
-    def without_max_items(node):
-        if isinstance(node, dict):
-            return {
-                key: without_max_items(value)
-                for key, value in node.items()
-                if key not in ("maxItems", "maxLength")
-            }
-        if isinstance(node, list):
-            return [without_max_items(item) for item in node]
-        return node
 
-    model_input, dto_input = shown(Article), shown(ArticleWrite)
-    if case in ("annotated-plain", "decorator-plain"):
-        # Pydantic shows any input for a plain validator that declares none;
-        # a DTO keeps the declared type, with its constraint.
-        assert model_input == {}
-        assert dto_input == {
-            "items": {"type": "string"},
-            "maxItems": 3,
-            "type": "array",
+def _without(node, keys):
+    if isinstance(node, dict):
+        return {
+            key: _without(value, keys) for key, value in node.items() if key not in keys
         }
-    elif case in _FIELD_CONSTRAINTS_DROPPED:
-        # Pydantic shows the field's max_length on the input it accepts, but
-        # checks it after the validator; a DTO takes the input without it.
-        assert "maxItems" in str(model_input) or "maxLength" in str(model_input)
-        assert dto_input == flat(without_max_items(model_input))
+    if isinstance(node, list):
+        return [_without(item, keys) for item in node]
+    return node
+
+
+def _without_null(node):
+    """A schema as an update field of a non-nullable column shows it: no `null` member."""
+    members = [member for member in node.get("anyOf", ()) if member != {"type": "null"}]
+    if "anyOf" not in node or len(members) == len(node["anyOf"]):
+        return node
+    rest = {key: value for key, value in node.items() if key != "anyOf"}
+    return {**members[0], **rest} if len(members) == 1 else {"anyOf": members, **rest}
+
+
+_PLAIN = {
+    "input-type-under-none": list[str] | None,
+    "input-type-in-an-alias-under-none": list[str] | None,
+    "input-type-in-a-generic-alias-under-none": list[str] | None,
+    "input-type-on-a-containers-item": list[str],
+    "input-type-on-one-member-of-a-wider-union": list[str] | int | None,
+    "input-types-on-two-members": list[str] | tuple[str, ...] | None,
+}
+"""Each case's type with every validator taken out, written by hand; `list[str]` for the rest."""
+
+
+@pytest.mark.parametrize("mode", ["validation", "serialization"])
+@pytest.mark.parametrize("case", [*_TYPE_CASES, *_DECORATOR_CASES])
+def test_a_dtos_json_schema_is_the_models_for_a_type_level_validator(case, mode):
+    """Pin each DTO's JSON schema against pydantic's own schema of the model's field.
+
+    A write field shows what the model shows, an input type a validator in the
+    type declares included; an update field the same, with `null` only where
+    the column is nullable; a read field the column's type alone, with no
+    constraint and no declared input type.
+    """
+    from pydantic import TypeAdapter
+
+    annotation = _TYPE_CASES.get(case, list[str])
+    Article = _tagged_article(annotation, _DECORATOR_CASES.get(case, {}))
+    ArticleWrite, ArticleUpdate, ArticleRead = _dto_classes(Article)
+
+    model = _shown(Article, mode)
+    write, update, read = (
+        _shown(dto, mode) for dto in (ArticleWrite, ArticleUpdate, ArticleRead)
+    )
+
+    if case == "decorator-plain":
+        # A plain validator on the model class replaces the field's checks; it
+        # runs on the model alone, so the DTO checks the declared type.
+        shown = {"items": {"type": "string"}, "type": "array"}
+        assert model == ({} if mode == "validation" else shown)
+        assert write == {"items": {"type": "string"}, "maxItems": 3, "type": "array"}
     else:
-        assert dto_input == model_input
+        assert write == model
+    nullable = {"type": "null"} in model.get("anyOf", ())
+    assert update == (write if nullable else _without_null(write))
+    plain = TypeAdapter(_PLAIN.get(case, list[str])).json_schema(mode=mode)
+    assert read == plain
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_DECORATOR_CASES))
+def test_a_decorators_declared_input_type_is_refused_on_write_and_update(case):
+    from pydantic import create_model
+
+    Article = _tagged_article(list[str], _REFUSED_DECORATOR_CASES[case])
+    Article.__ferro_dtos__ = {"ArticleWrite": Write(lambda article: (article.tags,))}
+
+    with pytest.raises(DtoRefusal) as refused:
+        Article.dtos()
+
+    assert "Article.tags: Article." in str(refused.value)
+    assert "move the validator into the column's type" in str(refused.value)
+    from ferro.dto import column
+
+    with pytest.raises(DtoRefusal):
+        create_model("ArticleWrite", tags=(list[str], column(Article, "tags")))

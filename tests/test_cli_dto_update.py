@@ -22,7 +22,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from tests.test_cli_dto_sync import sync
 from tests.conftest import write_source
@@ -451,19 +451,19 @@ def test_a_read_dto_still_sends_the_column_through_its_serializer(invoices):
     assert read.model_dump() == {"cents": 19, "watts": "60 W"}
 
 
-def test_a_validator_inside_a_type_alias_runs_once_on_the_model(
+def test_a_validator_in_the_columns_type_runs_on_the_dto_and_again_on_the_model(
     project: Path, invoices
 ):
     models, dtos = invoices
     text = (project / "articles_dtos.py").read_text()
 
     body = dtos.InvoiceWrite(slug="On Sorting")
-    assert models.CALLS == []
+    assert (body.slug, models.CALLS) == ("on-sorting", ["On Sorting"])
     invoice = models.Invoice(**body.model_dump())
 
     assert invoice.slug == "on-sorting"
-    assert models.CALLS == ["On Sorting"]
-    assert "Slug" not in text
+    assert models.CALLS == ["On Sorting", "on-sorting"]
+    assert '    slug: Slug = column(Invoice, "slug")\n' in text
 
 
 TITLED = """
@@ -484,18 +484,20 @@ class Article(Model):
 """
 
 
-def test_an_alias_holding_a_validator_beside_a_constraint_is_refused_naming_the_fix(
+def test_an_alias_holding_a_validator_beside_a_constraint_checks_both_on_the_dto(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     write_source(project / "articles.py", TITLED)
+    assert sync(capsys)[0] == 0
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
 
-    code, out, err = sync(capsys)
-
-    assert code == 1, out
-    assert "Article.title" in err
-    assert "its own `type` statement" in err
-    assert "Traceback" not in out + err
-    assert not (project / "articles_dtos.py").exists()
+    assert ArticleWrite(title=" ab ").title == "ab"
+    with pytest.raises(ValidationError, match="at most 5 characters"):
+        ArticleWrite(title="abcdef")
+    assert (
+        '    title: Title = column(Article, "title")\n'
+        in (project / "articles_dtos.py").read_text()
+    )
 
 
 TAGGED = """
@@ -537,62 +539,60 @@ def tagged(project: Path, capsys: pytest.CaptureFixture[str]):
     return sys.modules["articles"], importlib.import_module("articles_dtos")
 
 
-def test_a_column_takes_its_declared_type_without_an_input_type(project: Path, tagged):
+def test_a_before_validator_in_the_columns_type_runs_on_the_dto(project: Path, tagged):
     models, dtos = tagged
     text = (project / "articles_dtos.py").read_text()
 
     assert '    tags: list[str] = column(Article, "tags")\n' in text
     assert '    tags: list[str] | None = update_column(Article, "tags")\n' in text
-    with pytest.raises(ValidationError):
-        dtos.ArticleWrite(tags="a,b")
+    assert dtos.ArticleWrite(tags="a,b").tags == ["a", "b"]
     models.CALLS.clear()
-    article = models.Article(**dtos.ArticleWrite(tags=["a", "b"]).model_dump())
+    article = models.Article(**dtos.ArticleWrite(tags="a,b").model_dump())
     assert article.tags == ["a", "b"]
-    assert models.CALLS.count(["a", "b"]) == 1
+    assert models.CALLS[:2] == ["a,b", ["a", "b"]]
 
 
-def test_a_declared_input_type_is_the_dto_fields_type_without_constraints(
+def test_a_declared_input_type_is_taken_and_the_constraints_check_the_result(
     project: Path, tagged
 ):
     models, dtos = tagged
     text = (project / "articles_dtos.py").read_text()
 
-    assert '    labels: str | list[str] = column(Article, "labels")\n' in text
-    assert (
-        '    labels: str | list[str] | None = update_column(Article, "labels")\n'
-        in text
-    )
-    body = dtos.ArticleWrite(labels="a,b")
-    assert dtos.ArticleWrite(labels="a,b,c").labels == "a,b,c"
-    with pytest.raises(ValidationError):
-        dtos.ArticleWrite(labels=7)
-    assert models.Article(**body.model_dump()).labels == ["a", "b"]
-    with pytest.raises(ValidationError, match="at most 2 items"):
-        models.Article(**dtos.ArticleWrite(labels="a,b,c").model_dump())
+    assert '    labels: list[str] = column(Article, "labels")\n' in text
+    assert '    labels: list[str] | None = update_column(Article, "labels")\n' in text
+    assert dtos.ArticleWrite(labels="a,b").labels == ["a", "b"]
+    for refused in ("a,b,c", 7):
+        with pytest.raises(ValidationError):
+            dtos.ArticleWrite(labels=refused)
     article = models.Article(id=1)
     article.patch(dtos.ArticleUpdate(labels="c,d"))
     assert article.labels == ["c", "d"]
 
 
-def test_field_type_is_what_the_generated_file_writes(tagged):
-    models, _ = tagged
+def test_field_type_is_what_the_file_prints_and_runtime_type_what_the_field_checks(
+    tagged,
+):
+    models, dtos = tagged
 
     write, update = (
         models.Article.dtos()["ArticleWrite"],
         models.Article.dtos()["ArticleUpdate"],
     )
 
-    assert [column.field_type for column in write.columns] == [
-        list[str],
-        str | list[str],
-    ]
+    assert [column.field_type for column in write.columns] == [list[str], list[str]]
     assert [column.field_type for column in update.columns] == [
         list[str] | None,
-        str | list[str] | None,
+        list[str] | None,
     ]
+    for dto in (write, update):
+        for column in dto.columns:
+            assert TypeAdapter(column.runtime_type).validate_python("a,b") == ["a", "b"]
+    with pytest.raises(ValidationError):
+        TypeAdapter(update.columns[0].runtime_type).validate_python(None)
+    assert dtos.ArticleWrite(labels="a,b").labels == ["a", "b"]
 
 
-def test_adding_an_input_type_makes_the_file_stale(
+def test_an_input_type_added_inside_the_columns_type_needs_no_new_file(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     from tests.test_cli_dto_check import check
@@ -604,15 +604,19 @@ def test_adding_an_input_type_makes_the_file_stale(
     rewrite_articles(project, TAGGED.replace("INPUT_TYPE", "str | list[str]"))
 
     code, out = check(capsys)
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
 
-    assert code == 3, out
-    assert "articles_dtos.py is stale" in out
+    assert code == 0, out
+    labels = ArticleWrite.model_json_schema()["properties"]["labels"]
+    assert {"type": "string"} in labels["anyOf"]
 
 
 DECORATED = """
 from pydantic import field_validator
 
 from ferro import Field, Model, Write
+
+CALLS: list[object] = []
 
 
 class Article(Model):
@@ -624,48 +628,46 @@ class Article(Model):
     @field_validator("tags", mode="before"OPTIONS)
     @classmethod
     def split(cls, value):
+        CALLS.append(value)
         return value.split(",") if isinstance(value, str) else value
 """
 
 
-@pytest.mark.parametrize(
-    ("before", "after"),
-    [
-        ("", ", json_schema_input_type=str | list[str]"),
-        (", json_schema_input_type=str | list[str]", ", json_schema_input_type=str"),
-    ],
-    ids=["input-type-added", "input-type-changed"],
-)
-def test_a_decorators_input_type_change_makes_the_file_stale(
-    project: Path, capsys: pytest.CaptureFixture[str], before: str, after: str
+def test_a_field_validator_on_the_model_class_runs_on_the_model_alone(
+    project: Path, capsys: pytest.CaptureFixture[str]
 ):
-    from tests.test_cli_dto_check import check
-    from tests.test_cli_dto_sync import rewrite_articles
-
-    write_source(project / "articles.py", DECORATED.replace("OPTIONS", before))
+    write_source(project / "articles.py", DECORATED.replace("OPTIONS", ""))
     assert sync(capsys)[0] == 0
-    rewrite_articles(project, DECORATED.replace("OPTIONS", after))
+    models = sys.modules["articles"]
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
 
-    code, out = check(capsys)
+    body = ArticleWrite(tags=["a", "b"])
+    assert models.CALLS == []
+    with pytest.raises(ValidationError):
+        ArticleWrite(tags="a,b")
 
-    assert code == 3, out
-    assert "articles_dtos.py is stale" in out
+    assert models.Article(**body.model_dump()).tags == ["a", "b"]
+    assert models.CALLS == [["a", "b"]]
 
 
-def test_a_decorators_input_type_lets_the_write_dto_take_it(
+def test_a_decorators_input_type_is_refused_naming_the_fix(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     write_source(
         project / "articles.py",
         DECORATED.replace("OPTIONS", ", json_schema_input_type=str | list[str]"),
     )
-    assert sync(capsys)[0] == 0
-    Article = sys.modules["articles"].Article
-    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
 
-    body = ArticleWrite(tags="a,b")
+    code, out, err = sync(capsys)
 
-    assert Article(**body.model_dump()).tags == ["a", "b"]
+    assert code == 1, out
+    assert "Article.tags: Article.split declares the input it takes" in err
+    assert (
+        "move the validator into the column's type, as `tags: Annotated[<type>, "
+        "BeforeValidator(<function>, json_schema_input_type=<input type>)]`" in err
+    )
+    assert "Traceback" not in out + err
+    assert not (project / "articles_dtos.py").exists()
 
 
 AT_DEPTH = """
@@ -750,38 +752,30 @@ def at_depth(project: Path, capsys: pytest.CaptureFixture[str]):
     return sys.modules["articles"], importlib.import_module("articles_dtos")
 
 
-def test_an_input_type_inside_the_columns_type_types_the_dto_field(at_depth):
+def test_a_validator_anywhere_in_the_columns_type_leaves_the_printed_type_alone(
+    project: Path, at_depth
+):
     models, _ = at_depth
+    text = (project / "articles_dtos.py").read_text()
 
     dtos = models.Article.dtos()
 
-    assert [column.field_type for column in dtos["ArticleWrite"].columns] == [
-        str | int | None,
-        str | list[str],
-        str | list[str] | None,
-        list[str],
-        str | list[str],
-        str | list[str] | None,
-        str | list[str] | int | None,
-        str | list[str] | tuple[str, ...] | None,
-    ]
-    assert [column.field_type for column in dtos["ArticleUpdate"].columns] == [
-        str | int | None,
-        str | list[str] | None,
-        str | list[str] | None,
-        list[str] | None,
-        str | list[str] | None,
-        str | list[str] | None,
-        str | list[str] | int | None,
-        str | list[str] | tuple[str, ...] | None,
-    ]
+    declared = [field.annotation for field in models.Article.model_fields.values()][1:]
+    assert [column.field_type for column in dtos["ArticleWrite"].columns] == declared
+    for line in (
+        '    price: int | None = column(Article, "price")\n',
+        '    tags: Tags = column(Article, "tags")\n',
+        '    labels: Tags | None = column(Article, "labels")\n',
+        '    sizes: list[int] = column(Article, "sizes")\n',
+        '    topics: TagsOf[str] = column(Article, "topics")\n',
+        '    keywords: TagsOf[str] | None = update_column(Article, "keywords")\n',
+        '    pair: list[str] | tuple[str, ...] | None = update_column(Article, "pair")\n',
+    ):
+        assert line in text
 
 
-def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
-    project: Path, at_depth
-):
+def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(at_depth):
     models, dtos = at_depth
-    text = (project / "articles_dtos.py").read_text()
     sent = {
         "price": "2.50",
         "tags": "a,b",
@@ -797,8 +791,6 @@ def test_a_body_the_model_accepts_passes_the_dto_and_the_model_transforms_it(
     patched = models.Article(id=1)
     patched.patch(dtos.ArticleUpdate(**sent))
 
-    assert '    price: str | int | None = column(Article, "price")\n' in text
-    assert '    sizes: list[str] = column(Article, "sizes")\n' in text
     for article in (created, patched):
         assert (article.price, article.tags, article.labels, article.sizes) == (
             250,
@@ -831,47 +823,44 @@ class Item(Model):
 
 
 @pytest.mark.parametrize("kind", ["Write", "Update"])
-def test_an_update_fields_refusal_quotes_the_type_as_the_model_declares_it(
+def test_a_constraint_on_a_containers_item_checks_on_the_dto(
     project: Path, capsys: pytest.CaptureFixture[str], kind: str
 ):
     write_source(project / "articles.py", SIZED.replace("KIND", kind))
+    assert sync(capsys)[0] == 0
+    ItemDto = importlib.import_module("articles_dtos").ItemDto
 
-    code, out, err = sync(capsys)
+    assert ItemDto(sizes=[1, 2]).sizes == [1, 2]
+    with pytest.raises(ValidationError, match="greater than 0"):
+        ItemDto(sizes=[0])
+    assert "    sizes: list[int]" in (project / "articles_dtos.py").read_text()
 
-    assert code == 1, out
-    assert "Item.sizes: ferro dto sync cannot write the field's type list[" in err
-    assert "| None as source" not in err
 
+UNWRITABLE = """
+from typing import Literal
 
-UNWRITABLE_INPUT = """
-from typing import Annotated, Literal
-
-from pydantic import BeforeValidator
-
-from ferro import Field, Model, KIND
+from ferro import Field, Model, Update, Write
 
 
 class Item(Model):
     __ferro_dtos__ = {"ItemDto": KIND(lambda item: (item.sizes,))}
 
     id: int | None = Field(default=None, primary_key=True)
-    sizes: Annotated[
-        list[str], BeforeValidator(list, json_schema_input_type=Literal[1.5] | list[str])
-    ] = Field(default_factory=list)
+    sizes: list[Literal[1.5]] = Field(default_factory=list)
 """
 
 
 @pytest.mark.parametrize("kind", ["Write", "Update"])
-def test_a_refusal_quotes_the_declared_input_type_it_could_not_write(
+def test_an_update_fields_refusal_quotes_the_type_as_the_model_declares_it(
     project: Path, capsys: pytest.CaptureFixture[str], kind: str
 ):
-    write_source(project / "articles.py", UNWRITABLE_INPUT.replace("KIND", kind))
+    write_source(project / "articles.py", UNWRITABLE.replace("KIND", kind))
 
     code, out, err = sync(capsys)
 
     assert code == 1, out
     assert (
-        "Item.sizes: ferro dto sync cannot write the field's declared input type "
-        "Literal[1.5] | list[str] as source" in err
+        "Item.sizes: ferro dto sync cannot write the field's type "
+        "list[Literal[1.5]] as source" in err
     )
     assert "| None as source" not in err

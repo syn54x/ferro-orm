@@ -5,11 +5,15 @@ class ArticleRead(BaseModel):
     model_config = config(Article, kind="read")
     __ferro_dto__ = (Article, "ArticleRead")
 
-    title: str
-    id: int
-    price: Annotated[Decimal, serializers(Article, "price")]
-    title_length: int
+    title: Annotated[str, read_column(Article, "title")]
+    id: Annotated[int, read_column(Article, "id")]
+    price: Annotated[Decimal, read_column(Article, "price")]
+    title_length: Annotated[int, read_column(Article, "title_length")]
 ```
+
+Each field prints the column's type as the model spells it and checks the
+type `read_column` takes from the model: no constraint or validator, the
+key without `None`, each serializer kept.
 
 Every test runs the command in-process inside a throwaway project under
 `tmp_path` whose `ferro.toml` names `articles`, then imports the file it
@@ -33,7 +37,7 @@ from pydantic import AfterValidator, BaseModel, PlainSerializer, ValidationError
 
 import ferro
 from ferro import Field, Model
-from ferro.dto import DtoRefusal, serializers
+from ferro.dto import DtoRefusal, read_column
 from tests.test_cli_dto_sync import sync
 from tests.conftest import write_source
 
@@ -129,7 +133,10 @@ def test_the_fields_are_in_the_lambdas_order_and_all_required(
 ):
     text = (project / "articles_dtos.py").read_text()
 
-    assert "    title: str\n    id: int\n" in text
+    assert (
+        '    title: Annotated[str, read_column(Article, "title")]\n'
+        '    id: Annotated[int, read_column(Article, "id")]\n'
+    ) in text
     assert list(ArticleRead.model_validate(row()).model_dump()) == [
         "title",
         "id",
@@ -172,8 +179,11 @@ def test_a_serializer_in_the_annotated_metadata_is_kept(
 ):
     text = (project / "articles_dtos.py").read_text()
 
-    assert '    price: Annotated[Decimal, serializers(Article, "price")]\n' in text
-    assert "    title_length: int\n" in text
+    assert '    price: Annotated[Decimal, read_column(Article, "price")]\n' in text
+    assert (
+        '    title_length: Annotated[int, read_column(Article, "title_length")]\n'
+        in text
+    )
     assert ArticleRead.model_validate(row()).model_dump()["price"] == "2.50"
 
 
@@ -285,7 +295,7 @@ def test_a_value_of_the_wrong_type_is_refused_naming_the_field(
     assert [error["loc"] for error in refused.value.errors()] == [("id",)]
 
 
-def test_serializers_returns_the_annotated_serializers_and_nothing_else():
+def test_read_column_keeps_the_annotated_serializers_and_nothing_else():
     class Invoice(Model):
         id: int | None = Field(default=None, primary_key=True)
         total: Annotated[
@@ -293,7 +303,7 @@ def test_serializers_returns_the_annotated_serializers_and_nothing_else():
         ]
 
     class InvoiceRead(BaseModel):
-        total: Annotated[Decimal, serializers(Invoice, "total")]
+        total: Annotated[Decimal, read_column(Invoice, "total")]
 
     assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
     assert InvoiceRead.model_fields["total"].is_required()
@@ -373,6 +383,11 @@ def article(**values: object) -> SimpleNamespace:
     return SimpleNamespace(**{**stored, **values})
 
 
+def printed(name: str, annotation: str, model: str = "Article") -> str:
+    """The line a generated read class prints for a field."""
+    return f'    {name}: Annotated[{annotation}, read_column({model}, "{name}")]\n'
+
+
 def read_class(project: Path, capsys: pytest.CaptureFixture[str], body: str) -> type:
     write_source(project / "articles.py", textwrap.dedent(body))
     code, _, err = sync(capsys)
@@ -428,18 +443,18 @@ def test_a_constraint_inside_a_type_alias_is_left_behind(
     assert ArticleRead.model_validate(article()).model_dump()["tip"] is None
     assert_no_constraint(ArticleRead.model_json_schema())
     text = (project / "articles_dtos.py").read_text()
-    for line in (
-        "title: str",
-        "tags: list[str]",
-        'price: Annotated[Decimal, serializers(Article, "price")]',
-        "pair: tuple[str, str]",
-        "pairs: tuple[list[str], list[str]]",
-        "heading: str",
-        "short: list[int]",
-        'prices: list[Annotated[Decimal, serializers(Article, "prices")]]',
-        'tip: Annotated[Decimal, serializers(Article, "tip")] | None',
+    for name, annotation in (
+        ("title", "Title"),
+        ("tags", "Tags"),
+        ("price", "Money"),
+        ("pair", "Pair[Title]"),
+        ("pairs", "Pair[list[Title]]"),
+        ("heading", "Heading"),
+        ("short", "Short[int]"),
+        ("prices", "list[Money]"),
+        ("tip", "Decimal | None"),
     ):
-        assert f"    {line}\n" in text
+        assert printed(name, annotation) in text
 
 
 def test_a_setting_that_constrains_or_changes_a_value_is_left_behind(
@@ -513,14 +528,14 @@ async def test_a_generic_aliass_arguments_fill_its_own_parameters(
         SimpleNamespace(counts={old: 1}, plain=[], titled=[old], kept=0, const=0)
     ).titled == [old]
     text = (project / "articles_dtos.py").read_text()
-    for line in (
-        "counts: dict[str, int]",
-        "plain: First[int, str]",
-        "titled: list[str]",
-        "kept: Const[int]",
-        "const: int",
+    for name, annotation in (
+        ("counts", "Swap[int, Title]"),
+        ("plain", "First[int, str]"),
+        ("titled", "First[Title, int]"),
+        ("kept", "Const[int]"),
+        ("const", "Const[Title]"),
     ):
-        assert f"    {line}\n" in text
+        assert printed(name, annotation) in text
 
 
 DEFAULTED = """
@@ -562,7 +577,7 @@ def test_a_key_declared_through_a_type_alias_is_typed_without_none(
     ArticleRead = read_class(project, capsys, KEY_ALIAS)
 
     assert ArticleRead.model_fields["id"].annotation is int
-    assert "    id: int\n" in (project / "articles_dtos.py").read_text()
+    assert printed("id", "int") in (project / "articles_dtos.py").read_text()
     with pytest.raises(ValidationError):
         ArticleRead.model_validate(SimpleNamespace(id=None))
 
@@ -614,7 +629,7 @@ def test_a_key_through_a_generic_alias_reads_without_none(
     (key,) = models.Article.dtos()["ArticleRead"].columns
 
     assert key.field_type == eval(field_type, vars(models))
-    assert f"    id: {written}\n" in (project / "articles_dtos.py").read_text()
+    assert printed("id", written) in (project / "articles_dtos.py").read_text()
     assert '"null"' not in json.dumps(ArticleRead.model_json_schema())
     with pytest.raises(ValidationError):
         ArticleRead.model_validate(SimpleNamespace(id=None))
@@ -646,8 +661,8 @@ def test_an_alias_given_itself_reads_without_the_constraint_its_argument_holds(
 
     (views,) = models.Article.dtos()["ArticleRead"].columns
 
-    assert views.field_type is int
-    assert "    views: int\n" in (project / "articles_dtos.py").read_text()
+    assert views.runtime_type is int
+    assert printed("views", "Id[Id[int]]") in (project / "articles_dtos.py").read_text()
     assert ArticleRead.model_validate(SimpleNamespace(views=0)).views == 0
 
 
@@ -669,6 +684,23 @@ class Article(Model):
         Annotated[int, PlainSerializer(hex)],
     ] = (Decimal(0), 0)
 """
+
+
+def test_two_serializers_in_one_type_each_send_their_value_as_the_model_does(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    ArticleRead = read_class(project, capsys, TWO_SERIALIZERS)
+    Article = sys.modules["articles"].Article
+    article = Article(id=1, prices=(Decimal("2.50"), 255))
+
+    read = ArticleRead.model_validate(article)
+
+    assert read.model_dump()["prices"] == ("2.50", "0xff")
+    assert read.model_dump()["prices"] == article.model_dump()["prices"]
+    assert (
+        printed("prices", "tuple[Decimal, int]")
+        in (project / "articles_dtos.py").read_text()
+    )
 
 
 RECURSIVE = """
@@ -704,41 +736,32 @@ class Article(Model):
 @pytest.mark.parametrize(
     ("body", "said"),
     [
-        (TWO_SERIALIZERS, ["Article.prices", "two different serializers", "`type "]),
         (RECURSIVE, ["Article.outline", "Tree", "`type "]),
-        (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint it holds"]),
+        (DEFAULTED, ["Article.labels", "Labels", "spell", "constraint or validator"]),
         (DEFAULTED_KEY, ["Article.id", "Maybe", "spell", "take None out of"]),
         (
-            RECURSIVE.replace(
-                "StringConstraints(max_length=8)", "AfterValidator(str.strip)"
-            )
-            .replace("import StringConstraints", "import AfterValidator")
+            RECURSIVE.replace("StringConstraints(max_length=8)", "PlainSerializer(str)")
+            .replace("import StringConstraints", "import PlainSerializer")
             .replace("Read(", "Write(")
             .replace("import Field, Model, Read", "import Field, Model, Write"),
-            [
-                "Article.outline",
-                "Tree",
-                "a write or update DTO",
-                "validator or serializer",
-            ],
+            ["Article.outline", "Tree", "a write or update DTO", "a serializer"],
         ),
         (
             DEFAULTED.replace(
-                "StringConstraints(max_length=120)", "AfterValidator(str.strip)"
+                "StringConstraints(max_length=120)", "PlainSerializer(str)"
             )
-            .replace("import StringConstraints", "import AfterValidator")
+            .replace("import StringConstraints", "import PlainSerializer")
             .replace("Read(", "Write(")
             .replace("import Field, Model, Read", "import Field, Model, Write"),
             ["Article.labels", "Labels", "a write or update DTO", "spell"],
         ),
     ],
     ids=[
-        "two-different-serializers",
         "recursive-alias-with-a-constraint",
         "defaulted-parameter-with-a-constraint",
         "defaulted-parameter-on-the-key",
-        "write-recursive-alias-with-a-validator",
-        "write-defaulted-parameter-with-a-validator",
+        "write-recursive-alias-with-a-serializer",
+        "write-defaulted-parameter-with-a-serializer",
     ],
 )
 def test_a_type_sync_cannot_write_as_a_read_type_is_refused_naming_the_fix(

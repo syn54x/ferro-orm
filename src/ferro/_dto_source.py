@@ -11,17 +11,19 @@ class ArticleWrite(BaseModel):
 ```
 
 The file holds what a type checker reads: each class's name, its fields in
-the lambda's order, their types, and which are required. Each field's type
-checks and constraints are read from the model at import, through
-`ferro.dto.column` (`ferro.dto.update_column` in an update class) and
-`ferro.dto.config`; no validator function is carried, since the model runs
-every validator once, on the whole row. A read class checks types only:
-`config(Article, kind="read")` leaves out every setting that constrains or
-changes a value, and each field is required, typed as `ferro.dto` decides
-(no constraint at any depth, the key without `None`), with a serializer on
-the column kept through `ferro.dto.serializers`.
-Its text depends only on the declarations, so a second sync writes the same
-bytes.
+the lambda's order, their types, and which are required. A field's type is
+printed as the model spells it, `type` alias names kept, and changed only at
+the top: a read key without `None`, an update field with `| None`, a nested
+relation as its read DTO. The type the field checks is never printed: it is
+taken from the model at import, by reference, through `ferro.dto.column`
+(`update_column` in an update class, `read_column` in a read class) and
+`ferro.dto.config`. A write or update field checks the column's own type, a
+validator written in it included; a validator on the model class runs on the
+model alone. A read class checks types only: `config(Article, kind="read")`
+leaves out every setting that constrains or changes a value, and each field
+is required, with every constraint and validator left behind and its
+serializers kept. Its text depends only on the declarations, so a second
+sync writes the same bytes.
 """
 
 from __future__ import annotations
@@ -45,9 +47,9 @@ from typing import TYPE_CHECKING, Any
 from .dto import (
     DTOS_SUFFIX,
     Dto,
-    DtoColumn,
     DtoNested,
     DtoRefusal,
+    _spelled,
     module_dtos,
 )
 
@@ -331,7 +333,17 @@ def source_digest(dtos: list[Dto]) -> str:
 
 
 def _digest(body: str) -> str:
-    return hashlib.sha256(body.encode()).hexdigest()[:16]
+    return hashlib.sha256((_FORMAT + body).encode()).hexdigest()[:16]
+
+
+_FORMAT = "ferro dto file format 2\n"
+"""What the digest is taken over ahead of the file's text: the rules its lines are read by.
+
+Format 2 takes each field's checked type from the model by reference, a
+validator written in the column's type included. A file written under an
+earlier format states its fields under other rules, so it reads as stale
+once, even where its text is the same, and sync writes it again.
+"""
 
 
 def _source(module_name: str, dtos: list[Dto]) -> tuple[str, str, str]:
@@ -384,27 +396,13 @@ def _render_class(dto: Dto, imports: _Imports) -> str:
         *_serializers_note(dto),
         "",
     ]
+    helper = {"read": "read_column", "write": "column", "update": "update_column"}
+    marker = imports.need("ferro.dto", helper[dto.kind])
     for column in dto.columns:
         where = f"{dto.model.__name__}.{column.name}"
-        if dto.kind == "read":
-            lines.append(f"    {column.name}: {_read_field(dto, column, imports)}")
-            continue
-        if column.input_type is not None:
-            annotation = imports.type(
-                column.field_type,
-                where,
-                shown=column.input_type,
-                what="the field's declared input type",
-            )
-        else:
-            annotation = imports.type(column.field_type, where, shown=column.annotation)
-        column_ = imports.need(
-            "ferro.dto", "update_column" if dto.kind == "update" else "column"
-        )
-        reference = f'{column_}({model}, "{column.name}")'
-        if dto.kind == "update":
-            lines.append(f"    {column.name}: {annotation} = {reference}")
-        elif column.field.is_required():
+        annotation = imports.type(column.field_type, where, shown=column.annotation)
+        reference = f'{marker}({model}, "{column.name}")'
+        if dto.kind == "read" or (dto.kind == "write" and column.field.is_required()):
             annotated = imports.need("typing", "Annotated")
             lines.append(f"    {column.name}: {annotated}[{annotation}, {reference}]")
         else:
@@ -447,23 +445,6 @@ def _nested_field(dto: Dto, nested: DtoNested, imports: _Imports) -> str:
     return f'{annotated}["{spelled}{optional}", {reference}]'
 
 
-def _read_field(dto: Dto, column: DtoColumn, imports: _Imports) -> str:
-    """A read field's source, as `ferro.dto` decides its type and serializers."""
-    annotation = column.field_type
-    serializers = None
-    if column.serializers:
-        helper = imports.need("ferro.dto", "serializers")
-        serializers = f'{helper}({imports.name(dto.model)}, "{column.name}")'
-    where = f"{dto.model.__name__}.{column.name}"
-    written = imports.type(annotation, where, serializers=serializers)
-    if column.field_serializer is None:
-        return written
-    annotated = imports.need("typing", "Annotated")
-    helper = imports.need("ferro.dto", "serializer_of")
-    model = imports.name(dto.model)
-    return f'{annotated}[{written}, {helper}({model}, "{column.name}")]'
-
-
 def dtos_path(module_name: str) -> Path:
     """Where `<module_name>_dtos` imports from: beside the module, or beside its package."""
     source = Path(sys.modules[module_name].__file__ or "")
@@ -492,8 +473,6 @@ class _Imports:
         self._from: dict[str, set[str]] = {}
         self._modules: dict[str, str] = {}
         """Each module read through its name, and how the file spells it."""
-        self._serializers: str | None = None
-        """While a read type is written, the source of its serializers."""
         self._late: dict[tuple[str, str], object] = {}
         """Each class of another generated module, imported at the file's end."""
 
@@ -554,29 +533,26 @@ class _Imports:
         self,
         annotation: Any,
         where: str,
-        serializers: str | None = None,
         shown: Any = None,
         what: str = "the field's type",
     ) -> str:
         """The source of a field's type, or a refusal that names the field and the fix.
 
-        With `serializers`, the source of a read type's serializers, each
-        `Annotated` form in `annotation` is written with it as its metadata.
+        The type is printed for a reader and a type checker, and the field
+        checks the type its marker takes from the model, so the metadata of
+        each `Annotated` form in it is left unprinted.
         A refusal quotes `shown`, the type as the model declares it, when
         given, and `annotation` otherwise, naming it as `what`.
         """
-        self._serializers = serializers
         try:
             return self._type(annotation)
         except _Unwritable as unwritable:
             raise DtoRefusal(
                 f"{where}: ferro dto sync cannot write {what} "
-                f"{_shown(annotation if shown is None else shown)} as source, "
+                f"{_spelled(annotation if shown is None else shown)} as source, "
                 f"since {unwritable.reason}; "
                 f"{unwritable.fix}"
             ) from None
-        finally:
-            self._serializers = None
 
     def _type(self, annotation: Any) -> str:
         if annotation is None or annotation is type(None):
@@ -591,17 +567,8 @@ class _Imports:
             return self.name(annotation)
         origin = typing.get_origin(annotation)
         args = typing.get_args(annotation)
-        if origin is typing.Annotated and self._serializers is not None:
-            annotated = self.need("typing", "Annotated")
-            inner = self._type(annotation.__origin__)
-            return f"{annotated}[{inner}, {self._serializers}]"
         if origin is typing.Annotated:
-            raise _Unwritable(
-                "its Annotated metadata sits inside the type",
-                "name that type with a `type` statement at module level, as "
-                "`type PositiveInt = Annotated[int, Gt(0)]`, and annotate the "
-                "field with the name",
-            )
+            return self._type(annotation.__origin__)
         if origin in (typing.Union, types.UnionType):
             return " | ".join(self._type(arg) for arg in args)
         if origin is typing.Literal:
@@ -668,13 +635,6 @@ def _public_module(module: str, name: str, owner: object) -> str:
 def _import_order(line: str) -> tuple[str, str]:
     module = line.split()[1]
     return (module, line)
-
-
-def _shown(annotation: Any) -> str:
-    """A type as a person wrote it: `list[...]` in full, a class by its name."""
-    if typing.get_origin(annotation) is None and isinstance(annotation, type):
-        return annotation.__name__
-    return repr(annotation).replace("typing.", "")
 
 
 class _Unwritable(Exception):

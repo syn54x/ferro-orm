@@ -80,7 +80,9 @@ This is `blog/models_dtos.py` as sync writes it:
 --8<-- "docs/examples/dtos.py:generated"
 ```
 
-The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which a write DTO requires. A read field is always present, and holds `None` only where the model's column is nullable. Every rule a field has is read from the model when the file is imported, through `column(Article, "title")`, `update_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title` and changing it needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
+The file holds what a type checker reads: each class's name, its fields in the lambda's order, their types, and which a write DTO requires. Each type is printed as the model spells it, a `type` alias by its name, which the file imports from the models module. Only the top of a type changes: a read DTO's key drops `None`, an update field gains `| None`, and a nested relation names its read DTO. A read field is always present, and holds `None` only where the model's column is nullable.
+
+The type a field checks is never printed. It is taken from the model when the file is imported, through `column(Article, "title")`, `update_column(...)`, `read_column(...)` and `config(...)`, so `max_length=120` on `Article.title` applies to `ArticleWrite.title`, and changing it, or the body of a `type` alias a column names, needs no new file. `# fmt: off` and `# ruff: noqa` keep a formatter from changing it. Commit the file, so a reviewer sees a field added to a read DTO as one line in the diff.
 
 `ferro dto check` writes nothing and exits 3 when sync would change a file, so CI catches a file someone forgot to regenerate. With every file current it prints:
 
@@ -130,9 +132,14 @@ It prints:
 ('id',) Extra inputs are not permitted
 ```
 
-A write or update DTO checks the shape of a request: each field's type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type), a null for a column that is not nullable, and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so a setting the model applies to input applies to the body too. It runs none of the model's validators: no `@field_validator`, no `@model_validator`, and no `AfterValidator` or other validator function in a column's `Annotated` type or inside a `type` alias it names. It carries no serializer either, since a serializer says how a value is sent out, so `body.model_dump()` holds the values the client sent. The model runs each of them once, on the whole row, when `Article(...)`, `create()` or `patch()` builds it, so a validator that hashes a password applies once and one that compares two columns sees both.
+A write or update DTO checks what the column's type checks: the type, the constraints its column declares (`max_length=120`, a bound in its `Annotated` type) and every validator written in the type, plus a null for a column that is not nullable and a field it does not list. It copies the model's own Pydantic settings, such as `str_strip_whitespace`, so a setting the model applies to input applies to the body too. It carries no serializer, so `body.model_dump()` holds the values the field validated.
 
-A DTO takes a column in its declared type; if a validator accepts more, say so with `json_schema_input_type`. The validator may be a `BeforeValidator`, `WrapValidator` or `PlainValidator` anywhere in the column's type (on the field, under `| None`, inside a `type` alias or on a container's item) or a `@field_validator` with `mode="before"`, `"wrap"` or `"plain"`; the validator that runs first decides, as in pydantic's own JSON schema. `Article.tags` takes a comma-separated string and stores a list:
+A model holds two kinds of validator, and they run in different places:
+
+- A validator written in a type, such as a `BeforeValidator` in the column's `Annotated` metadata, inside a `type` alias, under `| None` or on a container's item, is part of the type. It runs wherever the type is used: on the DTO, and again on the model that builds the row.
+- A validator on the model class, a `@field_validator` or a `@model_validator`, is a rule of the row. It runs on the model alone, once, when `Article(...)`, `create()` or `patch()` builds the row, so a validator that hashes a password applies once and one that compares two columns sees both.
+
+`Article.tags` holds a validator in its type that takes a comma-separated string and stores a list:
 
 === "Assignment"
 
@@ -148,10 +155,40 @@ A DTO takes a column in its declared type; if a validator accepts more, say so w
     --8<-- "docs/examples/dtos_annotated.py:tags"
     ```
 
-Without `json_schema_input_type` the DTO field would be typed `list[str]`, and a body sending `"engines,history"` would be refused before the model saw it. With it, `ArticleWrite.tags` is typed `str | list[str]` and carries none of the constraints of the node the input type replaces, such as `max_length=5` here, since they were written for the list the validator returns; the model checks them on that list when it builds the row:
+`ArticleWrite.tags` runs `split_tags`, so a body that sends `"engines,history"` reaches the model as a list, and the class's JSON schema shows the string input that `json_schema_input_type` declares:
 
 ```python
 --8<-- "docs/examples/dtos.py:input-type"
+```
+
+A validator in the type runs twice on the way to a row: once on the DTO and once on the model. A validator that gives the same result when it runs on its own output, such as `split_tags` or `str.strip`, stores the same value either way. One that does not, such as appending `"!"`, stores it twice through a DTO:
+
+```python
+--8<-- "docs/examples/dtos.py:twice"
+```
+
+It prints:
+
+<!-- prints: dtos.py:twice -->
+```text
+hi!!
+hi!!
+hi!
+```
+
+The model alone stores `hi!`, and so does `patch()` with a mapping; through a DTO the model validates what the DTO already validated. Write a validator in a type so it can run on its own output, and put one that cannot on the model class.
+
+A DTO runs no validator of the model class, so it cannot take an input that only such a validator accepts. A `@field_validator` that declares `json_schema_input_type` over a column a write or update DTO lists is refused, naming the fix, which is to move the validator into the column's type:
+
+```python
+--8<-- "docs/examples/dtos.py:decorator-refused"
+```
+
+It prints:
+
+<!-- prints: dtos.py:decorator-refused -->
+```text
+TypeError: Draft.tags: Draft.split declares the input it takes (json_schema_input_type), and a write or update DTO runs no validator of the model class, so it would refuse that input; move the validator into the column's type, as `tags: Annotated[<type>, BeforeValidator(<function>, json_schema_input_type=<input type>)]`
 ```
 
 ### Read DTOs
@@ -169,7 +206,7 @@ It prints:
 {"id":1,"title":"Notes on the Engine","summary":null,"author":{"id":1,"name":"Ada Lovelace"}}
 ```
 
-The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. A `@field_serializer` that takes `self` may read a column the DTO does not list, so such a column is refused in a read DTO: write the serializer as a `@staticmethod` that takes the value, or put a `PlainSerializer` in the column's `Annotated` type. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
+The fields come out in the order the lambda listed them, and `email` is not among them. A read DTO checks types only: a row saved before you tightened `max_length` still reads, while a value of the wrong type is refused. Every constraint and validator in the column's type is left behind, wherever it sits; one inside a `type` alias that refers to itself, or inside an alias whose parameter is left to its default, cannot be left behind, so sync refuses the column and names the fix: spell the type out on the field. Its key is typed `int`, without `None`, because a saved row always has one. A serializer on a column is kept, whether it sits in the column's `Annotated` metadata or is a `@field_serializer` on the model, so the DTO sends a value the way the model does. Metadata that both validates and serializes, such as the encoder inside `Base64Bytes`, keeps how it sends a value and leaves behind how it reads one, since the stored value is already decoded. A read field keeps the column's output settings too: a column declared `Field(exclude=True)` is read but not sent, and one with a `serialization_alias` is sent under it when you dump by alias. A write or update field leaves those settings behind, so `body.model_dump()` holds everything the client sent. A `@field_serializer` that takes `self` may read a column the DTO does not list, so such a column is refused in a read DTO: write the serializer as a `@staticmethod` that takes the value, or put a `PlainSerializer` in the column's `Annotated` type. Building `ArticleRead` from an article whose `author` nothing loaded raises `InstanceNotLoaded`, so a response never carries a relation holding only its key.
 
 ### Update DTOs
 
@@ -198,7 +235,7 @@ title
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once in the patch and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A validator written in a column's type has already run on the update DTO, as [the write DTO section](#write-dtos) shows. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
 
 A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 

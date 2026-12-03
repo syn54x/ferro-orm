@@ -148,7 +148,7 @@ def test_the_written_class_lists_the_lambdas_fields_with_the_models_defaults(
     assert ArticleWrite(title="b", token="t").tags is not write.tags
 
 
-def test_the_written_class_checks_constraints_and_runs_no_validator(
+def test_the_written_class_checks_the_type_and_runs_no_validator_of_the_model_class(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     ArticleWrite = article_write(project, capsys)
@@ -158,13 +158,15 @@ def test_the_written_class_checks_constraints_and_runs_no_validator(
         ArticleWrite(**{**body, "title": "x" * 121})
     assert refused.value.errors()[0]["loc"] == ("title",)
     assert "at most 120 characters" in str(refused.value)
-    assert ArticleWrite(**body, slug="On-Sorting").slug == "On-Sorting"
+    # The validator written in the slug's type is part of the type; the
+    # model's @field_validator and @model_validator run on the model alone.
+    assert ArticleWrite(**body, slug="On-Sorting").slug == "on-sorting"
     assert ArticleWrite(**body, slug="admin").slug == "admin"
     assert ArticleWrite(**{**body, "title": "SHOUTED"}).title == "SHOUTED"
     assert ArticleWrite(title="same", token="t", slug="same").slug == "same"
 
 
-def test_the_model_runs_every_validator_once_on_the_written_body(
+def test_the_model_runs_its_class_validators_and_the_types_on_the_written_body(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     ArticleWrite = article_write(project, capsys)
@@ -671,17 +673,20 @@ def test_each_kind_of_type_is_written_as_source_that_imports(
         ArticleWrite(scores=[0])
 
 
-def test_a_type_with_annotated_metadata_inside_is_refused_naming_the_fix(
+def test_annotated_metadata_inside_a_type_is_left_unprinted_and_still_checks(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     write_articles(project, TYPES.format(listed="article.ranks,"))
 
     code, _, err = sync(capsys)
 
-    assert code == 1
-    assert "Article.ranks" in err and "list[Annotated[int, Gt(gt=0)]]" in err
-    assert "`type PositiveInt = " in err
-    assert not (project / "articles_dtos.py").exists()
+    assert code == 0, err
+    text = (project / "articles_dtos.py").read_text()
+    assert '    ranks: list[int] = column(Article, "ranks")\n' in text
+    ArticleWrite = importlib.import_module("articles_dtos").ArticleWrite
+    assert ArticleWrite(ranks=[1]).ranks == [1]
+    with pytest.raises(ValidationError, match="greater than 0"):
+        ArticleWrite(ranks=[0])
 
 
 SHADOWS = """

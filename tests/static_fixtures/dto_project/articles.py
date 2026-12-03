@@ -7,9 +7,22 @@ renders for this module, byte for byte, and test_static_contracts.py runs
 
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+)
 
-from ferro import Field, Model, Update, Write
+from ferro import Field, Model, Read, Update, Write
+
+type Title = Annotated[str, StringConstraints(max_length=120)]
+"""A `type` alias the generated file imports by name."""
+
+type Pair[T] = tuple[T, T]
+"""A generic one, printed with its argument."""
 
 
 class Titled(BaseModel):
@@ -26,7 +39,12 @@ class Article(Titled, Model):
         "ArticleWrite": Write(
             lambda article: (article.title, article.token, article.tags, article.slug)
         ),
-        "ArticleUpdate": Update(lambda article: (article.title, article.summary)),
+        "ArticleUpdate": Update(
+            lambda article: (article.title, article.summary, article.labels)
+        ),
+        "ArticleRead": Read(
+            lambda article: (article.id, article.heading, article.labels)
+        ),
     }
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -37,3 +55,5 @@ class Article(Titled, Model):
     token: SecretStr
     summary: str | None = None
     featured: bool = False
+    heading: Title = "h"
+    labels: Pair[Title] = ("a", "b")

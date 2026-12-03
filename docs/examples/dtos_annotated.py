@@ -78,11 +78,11 @@ import subprocess
 import sys
 from typing import Annotated
 
-from pydantic import BaseModel, ValidationError
+from pydantic import AfterValidator, BaseModel, ValidationError, field_validator
 
 from _migrations_project import project
 from ferro import connect, engines
-from ferro.dto import column, config, nested, update_column
+from ferro.dto import column, config, nested, read_column, update_column
 
 
 # The classes `ferro dto sync` writes into blog/models_dtos.py, as it writes
@@ -91,17 +91,17 @@ class AuthorRead(BaseModel):
     model_config = config(Author, kind="read")
     __ferro_dto__ = (Author, "AuthorRead")
 
-    id: int
-    name: str
+    id: Annotated[int, read_column(Author, "id")]
+    name: Annotated[str, read_column(Author, "name")]
 
 
 class ArticleRead(BaseModel):
     model_config = config(Article, kind="read")
     __ferro_dto__ = (Article, "ArticleRead")
 
-    id: int
-    title: str
-    summary: str | None
+    id: Annotated[int, read_column(Article, "id")]
+    title: Annotated[str, read_column(Article, "title")]
+    summary: Annotated[str | None, read_column(Article, "summary")]
     author: Annotated["AuthorRead", nested(Article, "author")]
 
 
@@ -112,7 +112,7 @@ class ArticleWrite(BaseModel):
     author_id: Annotated[int, column(Article, "author_id")]
     title: Annotated[str, column(Article, "title")]
     summary: str | None = column(Article, "summary")
-    tags: str | list[str] = column(Article, "tags")
+    tags: list[str] = column(Article, "tags")
 
 
 class ArticleUpdate(BaseModel):
@@ -134,10 +134,10 @@ from ferro.dto import require_current
 
 # Refuses this file, before it imports a model or builds a class, once sync
 # would write any other line of it differently.
-require_current("blog.models", "0b09b1e29f2800d8")
+require_current("blog.models", "6e518c99c208c6b5")
 
 from blog.models import Article, Author
-from ferro.dto import column, config, nested, update_column
+from ferro.dto import column, config, nested, read_column, update_column
 from pydantic import BaseModel
 from typing import Annotated
 
@@ -146,17 +146,17 @@ class AuthorRead(BaseModel):
     model_config = config(Author, kind="read")
     __ferro_dto__ = (Author, "AuthorRead")
 
-    id: int
-    name: str
+    id: Annotated[int, read_column(Author, "id")]
+    name: Annotated[str, read_column(Author, "name")]
 
 
 class ArticleRead(BaseModel):
     model_config = config(Article, kind="read")
     __ferro_dto__ = (Article, "ArticleRead")
 
-    id: int
-    title: str
-    summary: str | None
+    id: Annotated[int, read_column(Article, "id")]
+    title: Annotated[str, read_column(Article, "title")]
+    summary: Annotated[str | None, read_column(Article, "summary")]
     author: Annotated["AuthorRead", nested(Article, "author")]
 
 
@@ -167,7 +167,7 @@ class ArticleWrite(BaseModel):
     author_id: Annotated[int, column(Article, "author_id")]
     title: Annotated[str, column(Article, "title")]
     summary: str | None = column(Article, "summary")
-    tags: str | list[str] = column(Article, "tags")
+    tags: list[str] = column(Article, "tags")
 
 
 class ArticleUpdate(BaseModel):
@@ -200,9 +200,55 @@ async def demo() -> None:
             '{"author_id": 1, "title": "On tags", "tags": "engines,history"}'
         )
         tagged = Article(**body.model_dump())
-        assert body.tags == "engines,history"
+        assert body.tags == ["engines", "history"]
         assert tagged.tags == ["engines", "history"]
+        schema = ArticleWrite.model_json_schema()["properties"]["tags"]
+        assert {"type": "string"} in schema["anyOf"]
         # --8<-- [end:input-type]
+
+        # --8<-- [start:twice]
+        def exclaim(text: str) -> str:
+            return text + "!"
+
+        class Note(Model):
+            id: Annotated[int | None, Field(primary_key=True)] = None
+            text: Annotated[str, AfterValidator(exclaim)] = ""
+
+        class NoteWrite(BaseModel):
+            model_config = config(Note, extra="forbid")
+
+            text: str = column(Note, "text")
+
+        class NoteUpdate(BaseModel):
+            model_config = config(Note, extra="forbid")
+
+            text: str | None = update_column(Note, "text")
+
+        print(Note(**NoteWrite(text="hi").model_dump()).text)
+        note = Note(id=1)
+        note.patch(NoteUpdate(text="hi"))
+        print(note.text)
+        note.patch({"text": "hi"})
+        print(note.text)
+        # --8<-- [end:twice]
+
+        # --8<-- [start:decorator-refused]
+        class Draft(Model):
+            __ferro_dtos__ = {"DraftWrite": Write(lambda draft: (draft.tags,))}
+
+            id: Annotated[int | None, Field(primary_key=True)] = None
+            tags: list[str] = Field(default_factory=list)
+
+            @field_validator("tags", mode="before", json_schema_input_type=str)
+            @classmethod
+            def split(cls, tags: str | list[str]) -> list[str]:
+                return split_tags(tags)
+
+        try:
+            Draft.dtos()
+        except TypeError as error:
+            print(f"TypeError: {error}")
+        # --8<-- [end:decorator-refused]
 
         # --8<-- [start:write-refused]
         try:
