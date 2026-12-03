@@ -575,6 +575,37 @@ def test_a_generated_write_dto_passes_the_type_checker():
     assert "Found 2 diagnostics" in result.stdout, result.stdout
 
 
+def test_a_generated_file_that_prints_type_alias_names_passes_pyright():
+    """The generated read and update classes print `Title` and `Pair[Title]`
+    as the models module spells them and import both names; pyright, pinned as
+    the strict-mode test pins it, reads each field as the type the alias
+    names, with no error."""
+    generated = (DTO_PROJECT / "articles_dtos.py").read_text(encoding="utf-8")
+    assert "from articles import Article, Pair, Title\n" in generated
+    assert (
+        '    labels: Annotated[Pair[Title], read_column(Article, "labels")]'
+        in generated
+    )
+    fixture = DTO_PROJECT / "good_dtos.py"
+    assert "assert_type(read.labels, tuple[str, str])" in fixture.read_text()
+
+    result = subprocess.run(
+        [
+            "uvx",
+            "pyright@1.1.414",
+            "--pythonpath",
+            sys.executable,
+            "--outputjson",
+            str(fixture),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).parent.parent,
+    )
+
+    assert '"errorCount": 0' in result.stdout, result.stdout + result.stderr
+
+
 def test_a_generated_write_dto_refuses_a_missing_field_and_an_unknown_keyword():
     """Leaving out a required field is a `missing-argument` and passing a
     field the DTO does not list an `unknown-argument` (#1038)."""
