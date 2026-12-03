@@ -5,12 +5,14 @@ lambda. `resolve` turns that declaration into `Dto` values and raises every
 refusal; `Model.dtos()` and the DTO generator both call it, so they cannot
 disagree. It runs when the declaration is read, never at class definition.
 
-A class `ferro dto sync` writes points at the model through `column` (or
-`update_column`) and `config`, so each field's type, constraints and
-default and the model's settings are read from the model when the
-generated file is imported. A DTO checks the shape of a request and
-carries no validator; the model runs every validator once, on the whole
-row.
+A class `ferro dto sync` writes prints each field's type as the model
+spells it and points at the model through `column` (`update_column`,
+`read_column`) and `config`, so the type each field checks, its default
+and the model's settings are taken from the model, by reference, when the
+generated file is imported. A write or update field checks the column's
+own type, a validator written in it included; a validator on the model
+class runs on the model alone. A read field checks the type with every
+constraint and validator left behind.
 """
 
 from __future__ import annotations
@@ -883,13 +885,16 @@ def column(model: type[Model], name: str) -> Any:
 def fingerprint(dtos: Iterable[Dto]) -> str:
     """Return a digest of the source `ferro dto sync` writes for `dtos`.
 
-    The digest is taken over the generated file's text apart from the
-    `require_current` call that holds it and the comment above that call. So it changes exactly when a line of the
-    file would: a DTO's name, kind, model, order or columns, a field's type,
-    whether it is required, a nested target and whether it may be `None`,
-    or the field serializer a read field says it sends through. A constraint or a default
-    value is read from the model at import, so changing one changes no line
-    and needs no new file.
+    The digest is taken over a line naming the file's format and the
+    generated file's text, apart from the `require_current` call that holds
+    it and the comment above that call. So it changes exactly when a line
+    of the file would: a DTO's name, kind, model, order or columns, a
+    field's printed type, whether it is required, a nested target and
+    whether it may be `None`, or the field serializer a read field says it
+    sends through. A constraint, a validator, a default value or the body of
+    a `type` alias is taken from the model at import, so changing one
+    changes no line and needs no new file. A file written under an earlier
+    format reads as stale once.
 
     Args:
         dtos: The DTOs of one models module, in the order the file lists
@@ -1036,11 +1041,13 @@ def update_column(model: type[Model], name: str) -> Any:
 
     Returns:
         What [`column`][ferro.dto.column] returns for the field, with no
-            default value, and refusing a null where the column is not
-            nullable.
+            default value, taking a null where the column is nullable and
+            refusing one, before any validator in the type runs, where it
+            is not.
 
     Raises:
         KeyError: `model` has no field called `name`.
+        DtoRefusal: As [`column`][ferro.dto.column] raises it.
 
     Examples:
         ```python {test=run prelude=reference}
