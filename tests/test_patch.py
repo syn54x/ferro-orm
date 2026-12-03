@@ -696,3 +696,155 @@ def test_a_core_schema_patch_cannot_read_is_refused_naming_the_node_it_found():
     assert "patch() cannot read Wrapped's pydantic schema" in str(refused.value)
     assert "found 'chain'" in str(refused.value)
     assert wrapped.title == "old"
+
+
+def _user() -> type[Model]:
+    class User(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        full_name: str = ""
+        nickname: str = ""
+
+    return User
+
+
+def test_a_body_that_dumps_by_alias_is_read_by_field_name():
+    from pydantic.alias_generators import to_camel
+
+    from ferro.dto import config, update_column
+
+    User = _user()
+
+    class Camel(BaseModel):
+        model_config = ConfigDict(
+            alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True
+        )
+
+        full_name: str | None = None
+
+    class UserUpdate(BaseModel):
+        model_config = config(
+            User,
+            extra="forbid",
+            alias_generator=to_camel,
+            serialize_by_alias=True,
+            validate_by_name=True,
+        )
+
+        full_name: str | None = update_column(User, "full_name")
+
+    for body in (Camel(full_name="Ada"), UserUpdate(fullName="Ada")):
+        user = User(id=1)
+        assert user.patch(body) == {"full_name"}
+        assert user.full_name == "Ada"
+
+
+@pytest.mark.parametrize("setting", ["exclude", "exclude_if"])
+def test_a_set_field_the_body_leaves_out_of_its_dump_is_refused_naming_the_fix(
+    setting,
+):
+    User = _user()
+    option = {"exclude": True} if setting == "exclude" else {"exclude_if": bool}
+
+    class Changes(BaseModel):
+        full_name: str | None = Field(default=None, **option)
+        nickname: str | None = None
+
+    user = User(id=1)
+    before = _state(user)
+
+    with pytest.raises(TypeError) as refused:
+        user.patch(Changes(full_name="Ada", nickname="A"))
+
+    assert str(refused.value) == (
+        "patch() cannot read Changes.full_name: it was set on the body, and the "
+        "body leaves it out of its dump. Stop excluding full_name on Changes, or "
+        "pass the values as a mapping, as patch({'full_name': ...})."
+    )
+    assert _state(user) == before
+
+
+def test_a_body_with_a_model_serializer_is_refused_naming_the_mapping():
+    from pydantic import model_serializer
+
+    User = _user()
+
+    class Shaped(BaseModel):
+        full_name: str | None = None
+
+        @model_serializer
+        def as_one(self):
+            return {"name": self.full_name}
+
+    user = User(id=1)
+
+    with pytest.raises(TypeError) as refused:
+        user.patch(Shaped(full_name="Ada"))
+
+    assert str(refused.value) == (
+        "patch() cannot read Shaped: a @model_serializer shapes its dump as a "
+        "whole, so patch cannot read its fields one by one. Pass the values as a "
+        "mapping, as patch({'full_name': ...})."
+    )
+    assert user.full_name == ""
+
+
+def test_a_generated_update_dto_is_read_by_field_name():
+    from ferro.dto import config, update_column
+
+    User = _user()
+
+    class UserUpdate(BaseModel):
+        model_config = config(User, extra="forbid")
+
+        full_name: str | None = update_column(User, "full_name")
+        nickname: str | None = update_column(User, "nickname")
+
+    user = User(id=1)
+
+    assert user.patch(UserUpdate(full_name="Ada", nickname="A")) == {
+        "full_name",
+        "nickname",
+    }
+    assert (user.full_name, user.nickname) == ("Ada", "A")
+
+
+def test_an_after_model_validator_sees_the_stored_extras_in_a_patch():
+    seen = []
+
+    class Loose(Model):
+        model_config = ConfigDict(extra="allow")
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+
+        @model_validator(mode="after")
+        def _extras(self):
+            seen.append(dict(self.model_extra))
+            return self
+
+    loose = Loose(id=1, title="t", colour="red")
+    seen.clear()
+
+    assert loose.patch({"title": "u"}) == {"title"}
+    assert seen == [{"colour": "red"}]
+    assert loose.model_extra == {"colour": "red"}
+
+
+def test_a_patched_model_class_is_collected_once_nothing_holds_it():
+    import gc
+    import weakref
+
+    def declare_and_patch():
+        class Brief(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            title: str = ""
+
+        Brief(id=1).patch({"title": "t"})
+        return weakref.ref(Brief)
+
+    held = declare_and_patch()
+    clear_registry()
+    REGISTRY.reset_for_test()
+    gc.collect()
+
+    assert held() is None

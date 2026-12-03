@@ -130,6 +130,38 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
     raise TypeError(refusal)
 
 
+def _sent_values(body: BaseModel) -> dict[str, Any]:
+    """The fields set on `body`, by field name, as its round-trip dump gives them.
+
+    A body turns back into input as `Model(**body.model_dump())` does, read
+    by field name whatever its alias settings. A set field the dump does
+    not return under its own name is refused, never dropped.
+
+    Raises:
+        TypeError: The body has a `@model_serializer`, or leaves a set field
+            out of its dump; the message names the fix.
+    """
+    named = type(body).__name__
+    set_names = sorted(body.model_fields_set)
+    mapping = "{" + ", ".join(f"{name!r}: ..." for name in set_names) + "}"
+    if type(body).__pydantic_decorators__.model_serializers:
+        raise TypeError(
+            f"patch() cannot read {named}: a @model_serializer shapes its dump as "
+            "a whole, so patch cannot read its fields one by one. Pass the values "
+            f"as a mapping, as patch({mapping})."
+        )
+    values = body.model_dump(include=set(set_names), round_trip=True, by_alias=False)
+    for name in set_names:
+        if name not in values:
+            raise TypeError(
+                f"patch() cannot read {named}.{name}: it was set on the body, and "
+                f"the body leaves it out of its dump. Stop excluding {name} on "
+                f"{named}, or pass the values as a mapping, as "
+                f"patch({{{name!r}: ...}})."
+            )
+    return values
+
+
 def _refuse_patch_name(model_cls: type, name: str) -> None:
     """Refuse a name `patch()` may not write, naming its fix."""
     where = f"patch() cannot write {model_cls.__name__}.{name}"
@@ -841,17 +873,11 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         that column alone, and a column holding a retired enum label keeps
         it. A `@field_validator` on an unsent column does not run, as with
         Pydantic's own validated assignment: write a rule over two columns
-        as a `@model_validator`. The [DTOs guide](../guide/dtos.md#patching-a-row)
-        shows each rule.
-
-        A `mode="wrap"` model validator gets the row as a dict, as the
-        constructor gives it, where Pydantic's own assignment passes the old
-        instance. A `mode="before"` one gets stored values for unsent columns
-        and the sent values as they came, and its edits to unsent columns are
-        dropped. A model validator sees a generated column the patch makes
-        stale as `None`, as the instance holds it until the save. A value a
-        validator derived, such as one column computed from another, is not
-        recomputed for a column the patch does not send.
+        as a `@model_validator`. A value a validator derived, such as one
+        column computed from another, is not recomputed for a column the
+        patch does not send. The [DTOs guide](../guide/dtos.md#patching-a-row)
+        shows each rule, and what a `mode="wrap"` or `mode="before"` model
+        validator gets in a patch.
 
         On success the sent fields are set and the instance stays saved; on
         any refusal it is left as it was. Write the change with
@@ -862,8 +888,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         Args:
             sent: Column names mapped to their new values, or a Pydantic
                 object, such as an update DTO, whose fields that were set are
-                sent as its round-trip dump, as `Model(**body.model_dump())`
-                reads a body.
+                sent as its round-trip dump, by field name, as
+                `Model(**body.model_dump())` reads a body.
 
         Returns:
             The names sent, fit to pass as `save(only=...)`.
@@ -873,8 +899,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 `.load()` first.
             TypeError: A sent name is a relation, the primary key, a
                 generated column, a frozen field, a column of a frozen model
-                or no column of the model; the message names the field and
-                the fix.
+                or no column of the model, or a Pydantic object leaves a set
+                field out of its dump or has a `@model_serializer`; the
+                message names the field and the fix.
             ValidationError: A sent field, or a model validator over the row
                 it makes, refuses the patch; every sent field refused is named
                 with its own error.
@@ -894,13 +921,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """
         _unloaded.require_loaded(self)
         model_cls = type(self)
-        if isinstance(sent, BaseModel):
-            # A body turns back into input as `Model(**body.model_dump())` does.
-            values = sent.model_dump(
-                include=set(sent.model_fields_set), round_trip=True
-            )
-        else:
-            values = dict(sent)
+        values = _sent_values(sent) if isinstance(sent, BaseModel) else dict(sent)
         for name in sorted(values):
             _refuse_patch_name(model_cls, name)
         if not values:
@@ -915,7 +936,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         for name, inputs in model_cls.__ferro_generated__.items():
             if name in stored and not inputs.isdisjoint(values):
                 stored[name] = None
-        validated = validate_patch(model_cls, stored, values)
+        validated = validate_patch(
+            model_cls, stored, values, extra=self.__pydantic_extra__
+        )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
         for name, value in validated.items():

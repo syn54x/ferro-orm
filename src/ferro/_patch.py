@@ -21,7 +21,6 @@ locked version.
 
 from __future__ import annotations
 
-import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, get_args
 
@@ -37,17 +36,23 @@ _PATCH = "ferro_patch"
 _WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
 """The core schema nodes a model's validators and its `model` node wrap its fields in."""
 
-_VALIDATORS: weakref.WeakKeyDictionary[type, tuple[Any, SchemaValidator]] = (
-    weakref.WeakKeyDictionary()
-)
-"""Each model's patch validator, beside the core schema it was built from."""
+_OWN = "__ferro_patch_validator__"
+"""The class attribute a model keeps its patch validator in, beside the core schema it was built from.
+
+The validator holds the class (its schema names it), so the class owns it:
+a cache keyed by the class would keep every patched class alive.
+"""
 
 _STANDARD_ERRORS = frozenset(get_args(ErrorType))
 """Pydantic's own error types, which a merged refusal names as they are."""
 
 
 def validate_patch(
-    model_cls: type[Model], stored: Mapping[str, Any], sent: Mapping[str, Any]
+    model_cls: type[Model],
+    stored: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    *,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the validated value of each sent field, as the model would store it.
 
@@ -59,6 +64,9 @@ def validate_patch(
         model_cls: The model the row belongs to.
         stored: The instance's current value of each column.
         sent: The new value of each sent column, by field name.
+        extra: The instance's extra fields, on a model that allows them, so
+            a model validator sees what the instance holds. Defaults to
+            none.
 
     Returns:
         Each sent field's validated value, by field name.
@@ -73,7 +81,13 @@ def validate_patch(
     _validator(model_cls).validate_python(
         {**stored, **sent},
         self_instance=validated,
-        context={_PATCH: (dict(stored), frozenset(sent))},
+        context={
+            _PATCH: (
+                dict(stored),
+                frozenset(sent),
+                None if extra is None else dict(extra),
+            )
+        },
     )
     return {name: validated.__dict__[name] for name in sent}
 
@@ -81,10 +95,11 @@ def validate_patch(
 def _validator(model_cls: type[Model]) -> SchemaValidator:
     """The model's patch validator, built again when the model's schema is."""
     schema = model_cls.__pydantic_core_schema__
-    cached = _VALIDATORS.get(model_cls)
+    # The class's own attribute: a subclass builds its own.
+    cached = model_cls.__dict__.get(_OWN)
     if cached is None or cached[0] is not schema:
         cached = (schema, _build(model_cls, schema))
-        _VALIDATORS[model_cls] = cached
+        setattr(model_cls, _OWN, cached)
     return cached[1]
 
 
@@ -115,9 +130,10 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
         config,
     )
     order = list(node["fields"])
+    title = model_cls.__name__
 
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
-        stored, sent = info.context[_PATCH]
+        stored, sent, extra = info.context[_PATCH]
         if not isinstance(data, dict) or not sent <= data.keys():
             raise ValueError(
                 "a before model validator must return the row as a dict holding "
@@ -135,8 +151,8 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
             except ValidationError as refused:
                 refusals.append(refused)
         if refusals:
-            raise _merged(model_cls, refusals)
-        return row, None, set(sent)
+            raise _merged(title, refusals)
+        return row, extra, set(sent)
 
     inner: Any = core_schema.with_info_plain_validator_function(assign_sent)
     for wrapper in reversed(path):
@@ -145,7 +161,7 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
     return SchemaValidator(inner, config)
 
 
-def _merged(model_cls: type[Model], refusals: list[ValidationError]) -> ValidationError:
+def _merged(title: str, refusals: list[ValidationError]) -> ValidationError:
     """One refusal naming every refused sent field, each error with its type, message and context."""
     if len(refusals) == 1:
         return refusals[0]
@@ -163,4 +179,4 @@ def _merged(model_cls: type[Model], refusals: list[ValidationError]) -> Validati
             if context is not None:
                 line["ctx"] = context
             line_errors.append(line)
-    return ValidationError.from_exception_data(model_cls.__name__, line_errors)
+    return ValidationError.from_exception_data(title, line_errors)
