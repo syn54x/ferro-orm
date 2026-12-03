@@ -59,11 +59,18 @@ naming the fix.
   and one whose class defines no `__eq__` is refused, naming an `__eq__` or a
   subclass of the type that defines one. A type that copies as itself and
   comes back a different object is refused naming the validator fixes.
+- **The boundary:** a value whose `__deepcopy__` returns itself is taken at
+  its word as unchangeable, so a mutable class that claims so and a
+  validator that changes it in place reach the row changed. No other cell
+  is silent, for a value whose type tells the truth about equality and
+  copying.
 - The comparison walks lists, tuples, dicts and models item by item; a
-  leaf's `==` must answer `True` or `False`. A value not equal to itself is
-  the same value as one of its type that is not equal to itself either, so a
-  float or Decimal NaN passes at any depth. A Decimal signalling NaN raises
-  on `==`; `compare_total` decides it.
+  leaf's `==` must answer `True` or `False`. A float or Decimal NaN is the
+  same value as a NaN of its type, at any depth; no other type gets that
+  rule, so a mutable value whose `==` never answers True is refused as
+  changed. A Decimal signalling NaN raises on `==`; `compare_total` decides
+  it.
+- A value that contains itself is refused, naming a value without the loop.
 - An iterator (`Iterable[int]` holds a `ValidatorIterator`) anywhere in the
   value (a list item, a union member, a nested model's field) is refused
   before the check, since checking it would consume it: declare the column

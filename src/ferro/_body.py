@@ -85,6 +85,19 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
             does not validate back to itself; the message names the field,
             its type and the fix, and never the value.
     """
+    try:
+        return _held_values(body, by, model)
+    except RecursionError:
+        # A value that contains itself has no end for the walk or the check.
+        raise TypeError(
+            f"{by} cannot read {type(body).__name__}: a value it holds contains "
+            f"itself, so {by} cannot check that it reads back unchanged. Hold "
+            "a value that does not contain itself, such as a copy without the "
+            "loop."
+        ) from None
+
+
+def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
     cls = type(body)
     fields = cls.model_fields
     named = cls.__name__
@@ -201,7 +214,8 @@ def _refuse_changed(
     The check validates a copy of each value, never the value the body
     holds, so a validator that changes its input in place cannot change the
     caller's body or hide its change; each result is compared with the held
-    value as it is.
+    value as it is. A value whose `__deepcopy__` returns itself is taken at
+    its word as unchangeable, so it is checked as held, uncopied.
     """
     cls = type(body)
     fields = cls.model_fields
@@ -289,11 +303,10 @@ def _difference(held: Any, got: Any) -> tuple[str, str] | None:
     """How `got` differs from `held`: None for the same value, else why, with the class that decides it.
 
     A model, a list, a tuple and a dict are compared item by item; a leaf
-    with its own `==`, which must answer True or False. A value not equal to
-    itself (a float or Decimal NaN) is the same value as one of its type that
-    is not equal to itself either, at any depth. A class that defines no
-    `__eq__` is compared by identity only when `copy.deepcopy` hands back the
-    value itself, as for a `ZoneInfo`: the type says it cannot change.
+    with its own `==`, which must answer True or False. A float or Decimal
+    NaN is the same value as a NaN of its type, at any depth. A value whose
+    class defines no `__eq__` is compared by identity only when
+    `copy.deepcopy` hands back the value itself, as for a `ZoneInfo`.
     """
     if type(held) is type(got):
         if isinstance(held, (list, tuple)):
@@ -331,11 +344,8 @@ def _difference(held: Any, got: Any) -> tuple[str, str] | None:
         return ("bad_eq", shown)
     if not isinstance(same, bool):
         return ("bad_eq", shown)
-    if not same and type(held) is type(got):
-        try:
-            same = (held != held) is True and (got != got) is True
-        except Exception:
-            same = False
+    if not same and type(held) is type(got) and isinstance(held, (float, Decimal)):
+        same = held != held and got != got  # a NaN is its own value
     return None if same else ("changed", shown)
 
 

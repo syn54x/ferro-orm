@@ -605,3 +605,82 @@ def test_a_value_with_no_eq_its_type_copies_anew_names_a_subclass_it_can_declare
         "Give ZoneInfo an __eq__ that compares its values, or declare the column "
         "with a subclass of ZoneInfo that defines one."
     )
+
+
+@dataclasses.dataclass(eq=False)
+class Stubborn:
+    """Mutable, and its == never answers True, not even for itself."""
+
+    n: int
+
+    def __eq__(self, other: object) -> bool:
+        return False
+
+
+def bump_stubborn(stubborn: Stubborn) -> Stubborn:
+    stubborn.n += 1
+    return stubborn
+
+
+def test_a_mutable_value_never_equal_to_itself_is_not_taken_for_a_nan():
+    # Only a float or a Decimal can be a NaN; this value is neither, so a
+    # validator that bumps it in place is refused as changed.
+    Row = note(Annotated[Stubborn, AfterValidator(bump_stubborn)] | None)
+    RowWrite, RowUpdate = dtos(Row, "title")
+    created = RowWrite.model_validate({"title": {"n": 0}})
+    changed = RowUpdate.model_validate({"title": {"n": 0}})
+
+    with pytest.raises(TypeError, match="comes back changed"):
+        Row.from_dto(created)
+    with pytest.raises(TypeError, match="comes back changed"):
+        Row(id=1, title=None).patch(changed)
+    assert (created.title.n, changed.title.n) == (1, 1)
+
+
+class Sworn(BaseModel):
+    """Mutable, yet its __deepcopy__ swears it cannot change."""
+
+    n: int
+
+    def __deepcopy__(self, memo: Any) -> "Sworn":
+        return self
+
+
+def bump_sworn(sworn: Sworn) -> Sworn:
+    sworn.n += 1
+    return sworn
+
+
+def test_the_stated_boundary_a_type_whose_copy_is_itself_is_trusted_not_to_change():
+    # The check validates a copy. A type whose __deepcopy__ returns the value
+    # itself has declared it cannot change, and the check takes it at its
+    # word: a validator that then changes it in place changes the body and
+    # reaches the row. This is the documented boundary, not a hole.
+    Row = note(Annotated[Sworn, AfterValidator(bump_sworn)] | None)
+    RowWrite, _ = dtos(Row, "title")
+    body = RowWrite.model_validate({"title": {"n": 0}})
+    assert body.title.n == 1
+
+    row = Row.from_dto(body)
+
+    assert row.title.n == 3
+    assert body.title.n == 3
+
+
+def test_a_value_that_contains_itself_is_refused_naming_the_fix():
+    Row = note(Any)
+    RowWrite, RowUpdate = dtos(Row, "title")
+    loop: list[Any] = [1]
+    loop.append(loop)
+
+    for call in (
+        lambda: Row.from_dto(RowWrite(title=loop)),
+        lambda: Row(id=1, title=None).patch(RowUpdate(title=loop)),
+    ):
+        with pytest.raises(TypeError) as refused:
+            call()
+        assert "a value it holds contains itself" in str(refused.value)
+        assert str(refused.value).endswith(
+            "Hold a value that does not contain itself, such as a copy without "
+            "the loop."
+        )
