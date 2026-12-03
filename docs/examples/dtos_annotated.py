@@ -78,7 +78,14 @@ import subprocess
 import sys
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ValidationError, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from _migrations_project import project
 from ferro import connect, engines
@@ -191,7 +198,8 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "Notes on the Engine"}'
         )
-        article = await Article.create(**body.model_dump())
+        article = Article.from_dto(body)
+        await article.save()
         assert (article.id, article.summary) == (1, None)
         # --8<-- [end:write]
 
@@ -199,7 +207,7 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "On tags", "tags": "engines,history"}'
         )
-        tagged = Article(**body.model_dump())
+        tagged = Article.from_dto(body)
         assert body.tags == ["engines", "history"]
         assert tagged.tags == ["engines", "history"]
         schema = ArticleWrite.model_json_schema()["properties"]["tags"]
@@ -211,20 +219,27 @@ async def demo() -> None:
             return text + "!"
 
         class Note(Model):
+            __ferro_dtos__ = {
+                "NoteWrite": Write(lambda note: (note.text,)),
+                "NoteUpdate": Update(lambda note: (note.text,)),
+            }
+
             id: Annotated[int | None, Field(primary_key=True)] = None
             text: Annotated[str, AfterValidator(exclaim)] = ""
 
         class NoteWrite(BaseModel):
             model_config = config(Note, extra="forbid")
+            __ferro_dto__ = (Note, "NoteWrite")
 
             text: str = column(Note, "text")
 
         class NoteUpdate(BaseModel):
             model_config = config(Note, extra="forbid")
+            __ferro_dto__ = (Note, "NoteUpdate")
 
             text: str | None = update_column(Note, "text")
 
-        print(Note(**NoteWrite(text="hi").model_dump()).text)
+        print(Note.from_dto(NoteWrite(text="hi")).text)
         note = Note(id=1)
         note.patch(NoteUpdate(text="hi"))
         print(note.text)
@@ -291,6 +306,42 @@ async def demo() -> None:
         )
         assert article.patch({}) == frozenset()  # nothing sent, nothing to save
         # --8<-- [end:patch]
+
+        # --8<-- [start:cross-field]
+        class TripByField(Model):
+            id: Annotated[int | None, Field(primary_key=True)] = None
+            starts: int = 0
+            ends: int = 0
+
+            @field_validator("ends")
+            @classmethod
+            def ends_after_starts(cls, ends: int, info: ValidationInfo) -> int:
+                if ends <= info.data["starts"]:
+                    raise ValueError("ends must be after starts")
+                return ends
+
+        class TripByModel(Model):
+            id: Annotated[int | None, Field(primary_key=True)] = None
+            starts: int = 0
+            ends: int = 0
+
+            @model_validator(mode="after")
+            def ends_after_starts(self) -> "TripByModel":
+                if self.ends <= self.starts:
+                    raise ValueError("ends must be after starts")
+                return self
+
+        trip = TripByField(id=1, starts=3, ends=10)
+        trip.patch({"starts": 50})
+        print(f"by a field validator: starts={trip.starts}, ends={trip.ends}")
+        try:
+            TripByModel(id=1, starts=3, ends=10).patch({"starts": 50})
+        except ValidationError as error:
+            print(
+                "by a model validator:",
+                error.errors()[0]["msg"].removeprefix("Value error, "),
+            )
+        # --8<-- [end:cross-field]
 
         # --8<-- [start:patch-refused]
         try:

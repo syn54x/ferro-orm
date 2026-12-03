@@ -113,13 +113,13 @@ The examples below import the generated classes from `blog.models_dtos`.
 
 ### Write DTOs
 
-A write DTO takes a body a client sends to make a row. Each field is required or defaulted as the model declares it, and a field the DTO does not list is refused. The body below leaves `summary` out, which defaults to `None`:
+A write DTO takes a body a client sends to make a row. Each field is required or defaulted as the model declares it, and a field the DTO does not list is refused. [`Model.from_dto`][ferro.Model.from_dto] builds the unsaved row from the body, and `save()` writes it. The body below leaves `summary` out, which defaults to `None`:
 
 ```python
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-`body.model_dump()` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+`from_dto` reads only the fields the client set, so the row gets nothing the client was not allowed to send. It reads each value as the column's own type reads it back (a `Json[...]` column, a `Base64Bytes` one, a nested model whose fields have aliases), whatever alias settings the DTO's own config adds, which no single `model_dump(...)` call does for every body. It takes this model's own write DTOs: another model's, a read or an update DTO is refused, naming what to pass. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"
@@ -137,7 +137,7 @@ A write or update DTO checks what the column's type checks: the type, the constr
 A model holds two kinds of validator, and they run in different places:
 
 - A validator written in a type, such as a `BeforeValidator` in the column's `Annotated` metadata, inside a `type` alias, under `| None` or on a container's item, is part of the type. It runs wherever the type is used: on the DTO, and again on the model that builds the row.
-- A validator on the model class, a `@field_validator` or a `@model_validator`, is a rule of the row. It runs on the model alone, once, when `Article(...)`, `create()` or `patch()` builds the row, so a validator that hashes a password applies once and one that compares two columns sees both.
+- A validator on the model class, a `@field_validator` or a `@model_validator`, is a rule of the row. It runs on the model alone, once, when `Article(...)` or `create()` builds the row, or when `patch()` validates it, so a validator that hashes a password applies once. A `@model_validator` sees every column; in a patch a `@field_validator` runs only on a column the patch sends, as [Patching a row](#patching-a-row) explains.
 
 `Article.tags` holds a validator in its type that takes a comma-separated string and stores a list:
 
@@ -229,13 +229,37 @@ title
 
 ## Patching a row
 
-[`Model.patch`][ferro.Model.patch] applies an update to an instance. It merges the sent fields into the instance's current values, validates the whole row through the model, then sets them, and returns the names it sent:
+[`Model.patch`][ferro.Model.patch] applies an update to an instance. It validates each sent field, runs the model's rules on the row the sent fields make, then sets them, and returns the names it sent:
 
 ```python
 --8<-- "docs/examples/dtos.py:patch"
 ```
 
-Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. Every field validator and model validator runs once in the patch and sees every column, so a validator on `ends` that compares it with `starts` refuses a patch that sends only `starts`. A validator written in a column's type has already run on the update DTO, as [the write DTO section](#write-dtos) shows. A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, is refused by any patch until the same patch repairs it; the error names the column. When validation fails, the instance is left as it was.
+Pass the returned names to `save(only=...)` and the `UPDATE` writes only those columns. An empty patch returns an empty set, and there is nothing to save. When validation fails, the instance is left as it was. A patch validates by three rules:
+
+- **Each sent field once.** Its type, its constraints, the validators written in its type and its `@field_validator`s run as they do when you assign the field, with `info.data` holding the rest of the row. A validator written in a column's type has already run once on the update DTO, as [the write DTO section](#write-dtos) shows, so one that is not idempotent runs twice.
+- **The model's rules once.** Every `@model_validator` runs on the row the sent fields make with the stored ones.
+- **No unsent column.** A row saved before you tightened a rule, such as a `title` longer than a new `max_length`, stays patchable: a patch that leaves `title` alone does not check it, and one that sends `title` holds it to the new rule.
+
+A rule over two columns therefore belongs in a `@model_validator`. As a `@field_validator` on `ends` that reads `starts` from `info.data`, it runs only when a patch sends `ends`, so `trip.patch({"starts": 50})` on a trip with `starts=3, ends=10` passes; Pydantic's own validated assignment has the same gap. As a model validator, the same patch is refused:
+
+```python
+--8<-- "docs/examples/dtos.py:cross-field"
+```
+
+It prints:
+
+<!-- prints: dtos.py:cross-field -->
+```text
+by a field validator: starts=50, ends=10
+by a model validator: ends must be after starts
+```
+
+A model validator in a patch sees the row the sent fields make, with three details that differ from the constructor or from Pydantic's own validated assignment:
+
+- A `mode="wrap"` model validator gets the row as a dict, as the constructor gives it, where Pydantic's own assignment passes the old instance.
+- A `mode="before"` model validator gets the stored values of the unsent columns and the sent values as they came. An edit it makes to an unsent column is dropped, since the patch writes only the sent fields.
+- A generated column the patch makes stale, because the patch sends one of its inputs, reads as `None`, as the instance holds it until the save reads it back. A `@field_validator` reading a later sent field from `info.data` sees that field's stored value, as assignment gives it.
 
 A value a validator derives from another column, such as `ends` set to `starts + 10` in a `@model_validator`, is not recomputed when `patch`, an assignment or a query's `update()` changes `starts` alone: only the sent columns are written. Declare a value the database should keep in step as a generated column, `Field(generated=...)`, which the database computes from its inputs on every write.
 
