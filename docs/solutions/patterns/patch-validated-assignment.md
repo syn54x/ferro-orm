@@ -41,20 +41,9 @@ keeps its validator in its own `__ferro_patch_validator__`: the validator
 holds the class (its schema names it), so a cache keyed by the class would
 keep every patched class alive.
 
-A Pydantic object's sent fields answer two questions, answered apart. Which
-column a value goes to is the body's own field name: `patch` maps each
-top-level key of the dump back to it, whatever the body's alias settings.
-How a nested value is spelled is the spelling its own type reads back: the
-body is dumped `round_trip=True, by_alias=True`, which round-trips a nested
-model with no alias, an `alias_generator`, a plain `Field(alias=...)`,
-`validate_by_name` and a validation alias whose choices include its
-serialization alias, bare, in a list or in a dict, on Pydantic 2.12.0 and
-2.12.5 (`by_alias=False` fails on three of those). A nested model whose
-serialization alias its validation does not accept round-trips under no
-dump, so `patch` refuses it before validation, naming the mapping to pass.
-A set field its dump leaves out (`exclude`, `exclude_if` on the body) and a
-body with a `@model_serializer` are refused the same way; none is ever
-dropped in silence. Several refused fields are merged into
+A Pydantic object's sent fields are read by `ferro._body.held_values`, the
+values the body holds, never a dump; see
+`docs/solutions/patterns/body-read-by-held-values.md`. Several refused fields are merged into
 one `ValidationError`; a custom error keeps its type, message and context.
 
 ## What it costs

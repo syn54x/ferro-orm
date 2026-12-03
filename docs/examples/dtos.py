@@ -216,10 +216,7 @@ async def demo() -> None:
             return text + "!"
 
         class Note(Model):
-            __ferro_dtos__ = {
-                "NoteWrite": Write(lambda note: (note.text,)),
-                "NoteUpdate": Update(lambda note: (note.text,)),
-            }
+            __ferro_dtos__ = {"NoteWrite": Write(lambda note: (note.text,))}
 
             id: int | None = Field(default=None, primary_key=True)
             text: Annotated[str, AfterValidator(exclaim)] = ""
@@ -230,18 +227,48 @@ async def demo() -> None:
 
             text: str = column(Note, "text")
 
-        class NoteUpdate(BaseModel):
-            model_config = config(Note, extra="forbid")
-            __ferro_dto__ = (Note, "NoteUpdate")
+        try:
+            Note.from_dto(NoteWrite(text="hi"))
+        except TypeError as error:
+            print(f"TypeError: {error}")
 
-            text: str | None = update_column(Note, "text")
+        # Fix one: the validator returns its own output unchanged.
+        def exclaim_once(text: str) -> str:
+            return text if text.endswith("!") else text + "!"
 
-        print(Note.from_dto(NoteWrite(text="hi")).text)
-        note = Note(id=1)
-        note.patch(NoteUpdate(text="hi"))
-        print(note.text)
-        note.patch({"text": "hi"})
-        print(note.text)
+        class Memo(Model):
+            __ferro_dtos__ = {"MemoWrite": Write(lambda memo: (memo.text,))}
+
+            id: int | None = Field(default=None, primary_key=True)
+            text: Annotated[str, AfterValidator(exclaim_once)] = ""
+
+        class MemoWrite(BaseModel):
+            model_config = config(Memo, extra="forbid")
+            __ferro_dto__ = (Memo, "MemoWrite")
+
+            text: str = column(Memo, "text")
+
+        print(Memo.from_dto(MemoWrite(text="hi")).text)
+
+        # Fix two: the rule moves to the model, which no DTO runs.
+        class Card(Model):
+            __ferro_dtos__ = {"CardWrite": Write(lambda card: (card.text,))}
+
+            id: int | None = Field(default=None, primary_key=True)
+            text: str = ""
+
+            @field_validator("text")
+            @classmethod
+            def exclaimed(cls, text: str) -> str:
+                return exclaim(text)
+
+        class CardWrite(BaseModel):
+            model_config = config(Card, extra="forbid")
+            __ferro_dto__ = (Card, "CardWrite")
+
+            text: str = column(Card, "text")
+
+        print(Card.from_dto(CardWrite(text="hi")).text)
         # --8<-- [end:twice]
 
         # --8<-- [start:decorator-refused]
