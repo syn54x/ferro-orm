@@ -26,7 +26,7 @@ import sys
 import types
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
@@ -1459,11 +1459,14 @@ def _refuse_info_validator(model: type[Model], name: str, annotation: Any) -> No
     `info.data` is not the row, and a rule over another column fails on a
     request with a `KeyError` naming no fix. The validator's signature is
     read, not its body, so one that reads only `info.context` is refused
-    too.
+    too. A NamedTuple's fields are walked, since their validators are handed
+    the row's `info.data` on the model; a TypedDict's, a dataclass's or a
+    nested model's are not, since theirs see that class's own fields on the
+    model and the DTO alike.
 
     Raises:
-        DtoRefusal: Such a validator sits anywhere in the column's type; the
-            message names the column, the validator and the fix.
+        DtoRefusal: Such a validator sits where the model hands it the row's
+            columns; the message names the column, the validator and the fix.
     """
     where = f"{model.__name__}.{name}"
     found: list[Any] = []
@@ -1476,16 +1479,11 @@ def _refuse_info_validator(model: type[Model], name: str, annotation: Any) -> No
         return item
 
     def fields_of(cls: Any) -> None:
-        # A NamedTuple, TypedDict or dataclass validates each field by its
-        # own type, so a validator there is in the column's type too.
+        # A NamedTuple's field validator is handed the row's info.data on the
+        # model and nothing on the DTO. A TypedDict's, dataclass's or nested
+        # model's sees its own fields on both, so it is not walked.
         if cls in met or not (
-            typing.is_typeddict(cls)
-            or (
-                isinstance(cls, type)
-                and issubclass(cls, tuple)
-                and hasattr(cls, "_fields")
-            )
-            or is_dataclass(cls)
+            isinstance(cls, type) and issubclass(cls, tuple) and hasattr(cls, "_fields")
         ):
             return
         met.append(cls)

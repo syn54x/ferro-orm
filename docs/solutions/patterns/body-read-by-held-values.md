@@ -38,8 +38,10 @@ naming the fix.
 - A nested model or dataclass instance of a class the model's column does
   not take, at any depth, is refused naming the column's own class or a
   mapping: Pydantic takes an instance only of the class a field declares,
-  and converting it would bring the dump back. Which columns name such a
-  class is decided once per model.
+  and converting it would bring the dump back. The value is checked
+  against every model and dataclass class the column's type names, decided
+  once per model; a column that could take any instance (`Any`, a model
+  built from attributes) is left to Pydantic.
 - `ENCODED = (Json, EncodedBytes, EncodedStr)` is the closed list. A type
   holding none of them is handed over as held, a nested model as the
   instance it is. Otherwise `_input` walks the type beside the value and
@@ -78,6 +80,17 @@ naming the fix.
   changed. A Decimal signalling NaN raises on `==`; `compare_total` decides
   it.
 - A value that contains itself is refused, naming a value without the loop.
+- **One answer to "which types sit inside this type".** `_components` gives
+  a type's direct parts: `Annotated`'s base, a generic's arguments, an
+  alias's value, the fields of a dataclass, TypedDict, NamedTuple or model,
+  and `Any` for a container with no arguments. `_types_within` walks them,
+  remembering only classes and aliases, as the objects themselves. The
+  encoded-type check, the iterator scan and the classes a column takes all
+  read it, each decided once per class. Gotcha: a memo of visited types kept
+  by `id()` skips a later type that reuses a freed address (a class's field
+  hints are fresh objects), so the answer, and the cache holding it, can be
+  wrong. `tests/test_type_shapes.py` runs one list of shapes over every
+  walk of a column's type.
 - An iterator (`Iterable[int]` holds a `ValidatorIterator`) anywhere in the
   value (a list item, a union member, a nested model's field) is refused
   before the check, since checking it would consume it: declare the column
@@ -121,9 +134,9 @@ pays for the extra validation alone, and a nested model pays for its copy:
 | Body | `from_dto` | `patch` |
 | --- | --- | --- |
 | three plain columns, dump reader | 3.2 µs | 4.9 µs |
-| three plain columns, this reader | 5.2 µs | 8.4 µs |
+| three plain columns, this reader | 4.6 µs | 6.1 µs |
 | a nested model and a list, dump reader | 7.5 µs | 9.7 µs |
-| a nested model and a list, this reader | 15.5 µs | 18.0 µs |
+| a nested model and a list, this reader | 9.5 µs | 11.1 µs |
 
 A large body pays per item for the copy and the second validation. Measured
 the same way, best of three, `from_dto` only (the constructor alone takes
@@ -132,7 +145,7 @@ the same way, best of three, `from_dto` only (the constructor alone takes
 | Body | before the scan and `==` were narrowed | now |
 | --- | --- | --- |
 | a `list[str]` column of 1,000,000 items | 474 ms | 43 ms |
-| an `Any` column of 100,000 small dicts | 180 ms | 129 ms |
+| an `Any` column of 100,000 small dicts | 180 ms | 130 ms |
 
 ## When to apply
 

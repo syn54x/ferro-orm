@@ -27,7 +27,7 @@ import enum
 import types
 import typing
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -120,15 +120,16 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
             )
         checked = _checked_type(field)
         try:
-            values[name] = _input(checked, held, False) if _encodes(checked) else held
+            values[name] = (
+                _input(checked, held, False) if name in _encoding(cls) else held
+            )
         except _Unreadable as unreadable:
             raise TypeError(
                 f"{by} cannot read {named}.{name}: {unreadable.reason}. "
                 f"{unreadable.fix}"
             ) from None
-        if name in _nesting(model) and (
-            foreign := _foreign_class(model.model_fields[name].annotation, values[name])
-        ):
+        taken = _nesting(model).get(name)
+        if taken and (foreign := _foreign_class(taken, values[name])):
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds a {foreign}, a class "
                 f"{model.__name__}.{name}'s type does not take, and the reader "
@@ -181,90 +182,62 @@ def _unlisted(
     )
 
 
-_NESTING: weakref.WeakKeyDictionary[type, frozenset[str]] = weakref.WeakKeyDictionary()
-"""Per model, the columns whose type names a model or dataclass class, decided once."""
+_NESTING: weakref.WeakKeyDictionary[type, dict[str, tuple[type, ...]]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Per model, each column whose type names a model or dataclass class, with the classes it takes, decided once."""
 
 
-def _nesting(model: type[BaseModel]) -> frozenset[str]:
-    """The columns of `model` whose type names a model or dataclass class, so whose value `_foreign_class` walks."""
+def _nesting(model: type[BaseModel]) -> dict[str, tuple[type, ...]]:
+    """The columns of `model` whose value `_foreign_class` walks, each with the model and dataclass classes its type takes.
+
+    A column whose type names no such class, or could take any instance (an
+    `Any`, a model built from attributes, a type the walk cannot read), is
+    left out: Pydantic itself decides there.
+    """
     found = _NESTING.get(model)
     if found is None:
-        found = frozenset(
-            name
-            for name, field in model.model_fields.items()
-            if _names_a_class(field.annotation, set())
-        )
+        found = {}
+        for name, field in model.model_fields.items():
+            taken = _classes_taken(field.annotation)
+            if taken:
+                found[name] = taken
         _NESTING[model] = found
     return found
 
 
-def _names_a_class(annotation: Any, seen: set[int]) -> bool:
-    """Whether a model or dataclass class appears anywhere in this type, or the walk cannot read it."""
-    if id(annotation) in seen:
-        return False
-    seen.add(id(annotation))
-    try:
-        annotation = _unaliased(annotation)
-        if isinstance(annotation, type) and (
-            issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
-        ):
-            return True
-        if typing.get_origin(annotation) is Annotated:
-            return _names_a_class(annotation.__origin__, seen)
-        return any(_names_a_class(arg, seen) for arg in typing.get_args(annotation))
-    except Exception:
-        return True
+def _classes_taken(annotation: Any) -> tuple[type, ...] | None:
+    """The model and dataclass classes anywhere in this type, or None when it could take an instance of any class."""
+    taken: list[type] = []
+    for part in _types_within(annotation, prune=_is_instance_class):
+        if part is _UNREADABLE or part in (Any, object):
+            return None
+        if _is_instance_class(part):
+            if issubclass(part, BaseModel) and part.model_config.get("from_attributes"):
+                return None
+            taken.append(part)
+    return tuple(taken)
 
 
-def _foreign_class(annotation: Any, value: Any) -> str | None:
-    """The class of a model or dataclass instance in `value` that `annotation` does not take where it sits, if any.
+def _foreign_class(taken: tuple[type, ...], value: Any) -> str | None:
+    """The class of a model or dataclass instance in `value` that is none of `taken`, if any.
 
     Pydantic takes an instance only of the class a field declares (or a
     subclass), so a body whose nested class is its own would be refused by
-    the model as the client's mistake.
+    the model as the client's mistake. An instance of a taken class is
+    handed over whole, so what it holds is its own class's to check.
     """
-    try:
-        annotation = _unaliased(annotation)
-    except _Unreadable:
-        return None
-    if annotation is Any:
-        return None
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
-    if origin is Annotated or origin in _WRAPPERS:
-        return _foreign_class(args[0], value)
-    if origin in _UNIONS:
-        # Only a member that could hold the value by its outer class counts;
-        # a model or dataclass instance is judged by every member.
-        nested = isinstance(value, BaseModel) or dataclasses.is_dataclass(value)
-        members = [arg for arg in args if nested or _admits(arg, value)]
-        found = [_foreign_class(arg, value) for arg in members]
-        return None if not found or None in found else found[0]
     if isinstance(value, BaseModel) or (
         dataclasses.is_dataclass(value) and not isinstance(value, type)
     ):
-        cls = origin or annotation
-        if isinstance(cls, type) and (
-            isinstance(value, cls)
-            or (issubclass(cls, BaseModel) and cls.model_config.get("from_attributes"))
-        ):
-            return None
-        return type(value).__name__
-    if not args:
+        return None if isinstance(value, taken) else type(value).__name__
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items: Any = value
+    elif isinstance(value, dict):
+        items = value.values()
+    else:
         return None
-    if origin in (list, set, frozenset) and isinstance(value, (list, set, frozenset)):
-        return next((f for item in value if (f := _foreign_class(args[0], item))), None)
-    if origin is tuple and isinstance(value, tuple):
-        each = args[:1] * len(value) if args[1:] == (Ellipsis,) else args
-        return next(
-            (f for t, item in zip(each, value) if (f := _foreign_class(t, item))), None
-        )
-    if origin is dict and isinstance(value, dict):
-        return next(
-            (f for item in value.values() if (f := _foreign_class(args[1], item))),
-            None,
-        )
-    return None
+    return next((f for item in items if (f := _foreign_class(taken, item))), None)
 
 
 _ITERATING: weakref.WeakKeyDictionary[type, frozenset[str]] = (
@@ -279,6 +252,23 @@ _ITERABLES = (
 )
 
 
+_ENCODING: weakref.WeakKeyDictionary[type, frozenset[str]] = weakref.WeakKeyDictionary()
+"""Per body class, the fields whose type holds an encoded type, decided once."""
+
+
+def _encoding(cls: type[BaseModel]) -> frozenset[str]:
+    """The fields of `cls` whose checked type holds one of `ENCODED`, so whose value is written back."""
+    found = _ENCODING.get(cls)
+    if found is None:
+        found = frozenset(
+            name
+            for name, field in cls.model_fields.items()
+            if _encodes(_checked_type(field))
+        )
+        _ENCODING[cls] = found
+    return found
+
+
 def _iterating(cls: type[BaseModel]) -> frozenset[str]:
     """The fields of `cls` whose checked type could hold an iterator, so whose value is scanned for one."""
     found = _ITERATING.get(cls)
@@ -286,43 +276,108 @@ def _iterating(cls: type[BaseModel]) -> frozenset[str]:
         found = frozenset(
             name
             for name, field in cls.model_fields.items()
-            if _may_iterate(_checked_type(field), set())
+            if _may_iterate(_checked_type(field))
         )
         _ITERATING[cls] = found
     return found
 
 
-def _may_iterate(annotation: Any, seen: set[int]) -> bool:
+def _may_iterate(annotation: Any) -> bool:
     """Whether a value of this type could hold an iterator: an `Iterable`, an `Any`, or a type the walk cannot read."""
-    if id(annotation) in seen:
-        return False
-    seen.add(id(annotation))
+    for part in _types_within(annotation, prune=lambda part: False):
+        if (
+            part is _UNREADABLE
+            or part in (Any, object)
+            or isinstance(part, typing.TypeVar)
+            or (typing.get_origin(part) or part) in _ITERABLES
+        ):
+            return True
+    return False
+
+
+_UNREADABLE = object()
+"""What `_components` gives for a type it cannot read, which every walk treats as the widest case."""
+
+
+def _is_instance_class(part: Any) -> bool:
+    """Whether `part` is a model or dataclass class, whose value is handed over as the instance it is."""
+    return isinstance(part, type) and (
+        issubclass(part, BaseModel) or dataclasses.is_dataclass(part)
+    )
+
+
+def _components(annotation: Any) -> tuple[Any, ...]:
+    """The types directly inside `annotation`: the one place that says which types sit inside which.
+
+    `Annotated`'s base, a generic's arguments (a union's members among
+    them), an alias's value, and the fields of a dataclass, TypedDict,
+    NamedTuple or model. A container with no arguments holds `Any`.
+    """
     try:
-        annotation = _unaliased(annotation)
-        if annotation in (Any, object) or isinstance(annotation, typing.TypeVar):
-            return True
+        from .dto import _alias
+
+        alias, args = _alias(annotation)
+        if alias is not None:
+            try:
+                return (_unaliased(annotation),)
+            except _Unreadable:
+                # Not spelled out: everything an argument could stand for.
+                defaults = [
+                    p.__default__ for p in alias.__type_params__ if p.has_default()
+                ]
+                return (alias.__value__, *args, *defaults)
         origin = typing.get_origin(annotation)
-        if (origin or annotation) in _ITERABLES:
-            return True
         if origin is Annotated:
-            return _may_iterate(annotation.__origin__, seen)
+            return (annotation.__origin__,)
         if origin is Literal:
-            return False
+            return ()
+        if origin is not None:
+            args = tuple(
+                arg for arg in typing.get_args(annotation) if arg is not Ellipsis
+            )
+            return args or (Any,)
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            return any(
-                _may_iterate(_checked_type(field), seen)
-                for field in annotation.model_fields.values()
+            return tuple(
+                _checked_type(field) for field in annotation.model_fields.values()
             )
         if (
             typing.is_typeddict(annotation)
             or _is_named_tuple(annotation)
             or dataclasses.is_dataclass(annotation)
         ):
-            return any(_may_iterate(hint, seen) for hint in _hints(annotation).values())
-        return any(_may_iterate(arg, seen) for arg in typing.get_args(annotation))
+            return tuple(_hints(annotation).values())
+        if (
+            isinstance(annotation, type)
+            and issubclass(annotation, collections.abc.Collection)
+            and not issubclass(annotation, (str, bytes, bytearray))
+        ):
+            return (Any,)
+        return ()
     except Exception:
-        # A type this walk cannot read is scanned, never skipped.
-        return True
+        return (_UNREADABLE,)
+
+
+def _types_within(annotation: Any, prune: Callable[[Any], bool]) -> Iterator[Any]:
+    """Each type inside `annotation`, itself first, depth first, through `_components`.
+
+    Below a type `prune` accepts, nothing is walked. Each class and alias is
+    walked once, remembered as the object itself, so a type that refers to
+    itself ends.
+    """
+    met: list[Any] = []
+    pending = [annotation]
+    while pending:
+        part = pending.pop()
+        named = isinstance(part, (type, typing.TypeAliasType)) or isinstance(
+            typing.get_origin(part), typing.TypeAliasType
+        )
+        if named:
+            if any(part is old or part == old for old in met):
+                continue
+            met.append(part)
+        yield part
+        if part is not _UNREADABLE and not prune(part):
+            pending.extend(reversed(_components(part)))
 
 
 def _holds_iterator(value: Any) -> bool:
@@ -612,45 +667,22 @@ def _is_named_tuple(cls: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, tuple) and hasattr(cls, "_fields")
 
 
-def _encodes(
-    annotation: Any, seen: tuple[Any, ...] = (), kinds: tuple[type, ...] = ENCODED
-) -> bool:
+def _encodes(annotation: Any, kinds: tuple[type, ...] = ENCODED) -> bool:
     """Whether a held value of this type has a value of one of `kinds` in it, outside any model.
 
     A nested model or dataclass is handed over as the instance it is, which
     its validation takes without reading its fields again, so the walk stops
     there.
     """
-    if annotation is Json:
-        return Json in kinds
-    origin = typing.get_origin(annotation)
-    alias = origin if isinstance(origin, typing.TypeAliasType) else annotation
-    if isinstance(alias, typing.TypeAliasType):
-        if any(annotation == met for met in seen):
-            return False
-        within = (*seen, annotation)
-        try:
-            return _encodes(_unaliased(annotation), within, kinds)
-        except _Unreadable:
-            # Not spelled out: look everywhere an encoded type could sit, and
-            # let the walk refuse it if one does.
-            defaults = [p.__default__ for p in alias.__type_params__ if p.has_default()]
-            parts = (alias.__value__, *typing.get_args(annotation), *defaults)
-            return any(_encodes(part, within, kinds) for part in parts)
-    if origin is Annotated:
-        return any(
-            isinstance(item, kinds) for item in annotation.__metadata__
-        ) or _encodes(annotation.__origin__, seen, kinds)
-    if origin is Literal:
-        return False
-    if typing.is_typeddict(annotation) or _is_named_tuple(annotation):
-        if annotation in seen:
-            return False
-        return any(
-            _encodes(hint, (*seen, annotation), kinds)
-            for hint in _hints(annotation).values()
-        )
-    return any(_encodes(arg, seen, kinds) for arg in typing.get_args(annotation))
+    for part in _types_within(annotation, prune=_is_instance_class):
+        if part is Json:
+            if Json in kinds:
+                return True
+        elif typing.get_origin(part) is Annotated and any(
+            isinstance(item, kinds) for item in part.__metadata__
+        ):
+            return True
+    return False
 
 
 def _admits(annotation: Any, value: Any) -> bool:

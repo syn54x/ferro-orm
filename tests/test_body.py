@@ -9,6 +9,7 @@ import copy
 import dataclasses
 import traceback
 from collections.abc import Iterable, Sequence
+from typing import NamedTuple, TypedDict
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Annotated, Any
@@ -844,3 +845,76 @@ def test_a_refusal_carries_no_cause_and_its_traceback_never_prints_the_value():
         assert refused.value.__cause__ is None
         printed = "".join(traceback.format_exception(refused.value))
         assert "hunter2" not in printed
+
+
+def holder(kind: str, name: str, field: Any) -> Any:
+    """A class of `kind` with one field `f` of type `field`."""
+    if kind == "dataclass":
+        return dataclasses.make_dataclass(name, [("f", field)])
+    if kind == "typed-dict":
+        return TypedDict(name, {"f": field})
+    return NamedTuple(name, [("f", field)])
+
+
+KINDS = ["dataclass", "typed-dict", "named-tuple"]
+
+
+@pytest.mark.parametrize("first", KINDS)
+@pytest.mark.parametrize("second", KINDS)
+def test_an_iterator_in_the_second_of_two_classes_is_found_each_time(first, second):
+    # Two classes walked one after the other: the first's field types must
+    # not make the walk take the second for one it has already seen.
+    Size = holder(first, "Size", list[int])
+    Feed = holder(second, "Feed", Iterable[int])
+    Row = note(tuple[Size, Feed] | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    for _ in range(2):
+        body = RowWrite.model_validate({"title": [{"f": [1]}, {"f": [1, 2]}]})
+        with pytest.raises(TypeError) as refused:
+            Row.from_dto(body)
+        assert "it holds an iterator, which can be read once" in str(refused.value)
+
+
+def test_an_iterator_in_a_bare_list_column_is_refused_naming_a_list():
+    Row = note(list | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title=[iter([1])]))
+
+    assert "it holds an iterator, which can be read once" in str(refused.value)
+
+
+class Box(TypedDict):
+    shade: Shade
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (Box, dict, {"shade": ShadeIn(color="red")}),
+        (
+            dict[str, Sequence[Shade]],
+            dict[str, list[ShadeIn]],
+            {"k": [ShadeIn(color="red")]},
+        ),
+        (Sequence[Shade], list[ShadeIn], [ShadeIn(color="red")]),
+    ],
+    ids=["typed-dict-field", "dict-of-sequence", "sequence"],
+)
+def test_a_foreign_nested_class_is_refused_inside_any_container(
+    column, body_type, held
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type | None, None))
+
+    for _ in range(2):
+        with pytest.raises(TypeError) as refused:
+            Lamp(id=1).patch(Hand(shade=held))
+        assert "it holds a ShadeIn, a class Lamp.shade's type does not take" in str(
+            refused.value
+        )
