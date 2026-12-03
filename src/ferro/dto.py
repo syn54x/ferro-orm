@@ -1015,9 +1015,9 @@ _FIELD_ATTRIBUTES = tuple(
 _OUTPUT_ATTRIBUTES = frozenset({"serialization_alias", "exclude", "exclude_if"})
 """The `Field()` arguments that shape only how a model sends a value out.
 
-A write or update field leaves them behind, so `body.model_dump()` holds
-what the client sent and rebuilds the row through `Model(**...)` or
-`patch()`. A read field keeps them, so it sends a row as the model does.
+A write or update field leaves them behind, so the body's dump holds what
+the client sent, which `Model.from_dto` and `patch()` read. A read field
+keeps them, so it sends a row as the model does.
 """
 
 
