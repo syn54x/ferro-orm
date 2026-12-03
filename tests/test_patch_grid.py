@@ -15,6 +15,7 @@ from typing import Annotated, Any
 import pytest
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     Base64Bytes,
     BaseModel,
     ConfigDict,
@@ -26,6 +27,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic import Field as PydanticField
+from pydantic.alias_generators import to_camel
 
 from ferro import Field, Model, clear_registry, reset_engine
 from ferro.registry import REGISTRY
@@ -314,3 +317,121 @@ def test_what_each_model_validator_mode_gets():
     assert seen["wrap out"] == ("Trip", 50, 60)
     assert seen["after"] == ("Trip", 50, 60, ["a"])
     assert (trip.starts, trip.name) == (50, "x")  # the model's config applies
+
+
+# -- a sent column holding a Pydantic model, by how that model spells its fields --
+
+
+class NoAlias(BaseModel):
+    max_width: int
+
+
+class Generated(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, serialize_by_alias=True)
+
+    max_width: int
+
+
+class Aliased(BaseModel):
+    max_width: int = PydanticField(alias="maxWidth")
+
+
+class ByName(BaseModel):
+    model_config = ConfigDict(validate_by_name=True)
+
+    max_width: int = PydanticField(alias="maxWidth")
+
+
+class Split(BaseModel):
+    max_width: int = PydanticField(
+        validation_alias="inWidth", serialization_alias="outWidth"
+    )
+
+
+class SplitWithChoices(BaseModel):
+    max_width: int = PydanticField(
+        validation_alias=AliasChoices("inWidth", "outWidth"),
+        serialization_alias="outWidth",
+    )
+
+
+class Blob(BaseModel):
+    data: Base64Bytes
+
+
+NESTED = {
+    "no-alias": NoAlias(max_width=3),
+    "alias-generator": Generated(maxWidth=3),
+    "plain-alias": Aliased(maxWidth=3),
+    "validate-by-name": ByName(maxWidth=3),
+    "split-aliases": Split(inWidth=3),
+    "split-with-choices": SplitWithChoices(inWidth=3),
+    "base64": Blob(data=b"aGk="),
+}
+"""A nested model per way it spells its fields, each built as a client would."""
+
+HOLDERS = {
+    "bare": (lambda cls: cls | None, lambda v: v),
+    "in-list": (lambda cls: list[cls] | None, lambda v: [v]),
+    "in-dict": (lambda cls: dict[str, cls] | None, lambda v: {"k": v}),
+}
+"""How the column holds the nested model, and how its value wraps one."""
+
+
+@pytest.mark.parametrize("holder", HOLDERS)
+@pytest.mark.parametrize("nested", NESTED)
+@pytest.mark.parametrize("kind", ["mapping", "body"])
+def test_a_sent_column_holding_a_model_stores_it_whatever_its_alias_spelling(
+    kind, nested, holder
+):
+    typed, wrap = HOLDERS[holder]
+    value = wrap(NESTED[nested])
+    annotation = typed(type(NESTED[nested]))
+
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: annotation = None  # ty: ignore[invalid-type-form]
+
+    Body = create_model("LampChanges", shade=(annotation, None))
+    lamp = Lamp(id=1)
+
+    if kind == "body" and nested == "split-aliases":
+        # No dump of it reads back: refused before validation, naming the mapping.
+        with pytest.raises(TypeError) as refused:
+            lamp.patch(Body(shade=value))
+        assert str(refused.value) == (
+            "patch() cannot read LampChanges.shade: it holds a Split, whose "
+            "max_width is sent as 'outWidth' and read as 'inWidth', so no dump "
+            "of it reads back. Pass the values as a mapping, as "
+            "patch({'shade': ...})."
+        )
+        assert lamp.shade is None
+        return
+    sent = Body(shade=value) if kind == "body" else {"shade": value}
+
+    assert lamp.patch(sent) == {"shade"}
+    assert lamp.shade == value
+
+
+def test_a_body_that_dumps_by_alias_still_sets_its_fields_by_name():
+    class Row(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        full_name: str = ""
+        tags: Json[list[str]] = "[]"
+        blob: Base64Bytes = b""
+
+    class Changes(BaseModel):
+        model_config = ConfigDict(
+            alias_generator=to_camel, serialize_by_alias=True, validate_by_name=True
+        )
+
+        full_name: str | None = None
+        tags: Json[list[str]] | None = None
+        blob: Base64Bytes | None = None
+
+    row = Row(id=1)
+
+    sent = row.patch(Changes(full_name="Ada", tags='["x"]', blob=b"aGk="))
+
+    assert sent == {"full_name", "tags", "blob"}
+    assert (row.full_name, row.tags, row.blob) == ("Ada", ["x"], b"hi")

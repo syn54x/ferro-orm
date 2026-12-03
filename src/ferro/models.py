@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .rowsecurity import RowSecurity
     from .session import Session
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict
 
 from ._bind_payload import (
     apply_save_exclude,
@@ -131,15 +131,17 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
 
 
 def _sent_values(body: BaseModel) -> dict[str, Any]:
-    """The fields set on `body`, by field name, as its round-trip dump gives them.
+    """The fields set on `body`, by field name, each as its own type reads it back.
 
-    A body turns back into input as `Model(**body.model_dump())` does, read
-    by field name whatever its alias settings. A set field the dump does
-    not return under its own name is refused, never dropped.
+    The body is dumped by alias, the spelling a nested model reads back, and
+    each top-level key is mapped back to the body's field name, so the body's
+    own alias settings never decide which column a value goes to. A set field
+    the dump leaves out is refused, never dropped.
 
     Raises:
-        TypeError: The body has a `@model_serializer`, or leaves a set field
-            out of its dump; the message names the fix.
+        TypeError: The body has a `@model_serializer`, leaves a set field out
+            of its dump, or holds a model no dump of which reads back; the
+            message names the fix.
     """
     named = type(body).__name__
     set_names = sorted(body.model_fields_set)
@@ -150,16 +152,83 @@ def _sent_values(body: BaseModel) -> dict[str, Any]:
             "a whole, so patch cannot read its fields one by one. Pass the values "
             f"as a mapping, as patch({mapping})."
         )
-    values = body.model_dump(include=set(set_names), round_trip=True, by_alias=False)
     for name in set_names:
-        if name not in values:
+        unread = _unreadable_field(getattr(body, name), set())
+        if unread is not None:
+            holder, field_name, sent_as, read_as = unread
+            raise TypeError(
+                f"patch() cannot read {named}.{name}: it holds a {holder}, whose "
+                f"{field_name} is sent as {sent_as!r} and read as {read_as}, so no "
+                "dump of it reads back. Pass the values as a mapping, as "
+                f"patch({{{name!r}: ...}})."
+            )
+    dumped = body.model_dump(include=set(set_names), round_trip=True, by_alias=True)
+    fields = type(body).model_fields
+    values = {}
+    for name in set_names:
+        field = fields.get(name)
+        key = (field.serialization_alias or name) if field is not None else name
+        if key not in dumped:
             raise TypeError(
                 f"patch() cannot read {named}.{name}: it was set on the body, and "
                 f"the body leaves it out of its dump. Stop excluding {name} on "
                 f"{named}, or pass the values as a mapping, as "
                 f"patch({{{name!r}: ...}})."
             )
+        values[name] = dumped[key]
     return values
+
+
+def _unreadable_field(value: Any, seen: set[int]) -> tuple[str, str, str, str] | None:
+    """The first model inside `value` whose dump by alias does not read back, if any.
+
+    Returns its class name, the field, the key it is sent as and the keys it
+    is read as. A field reads back when the key a dump by alias writes is
+    one its validation accepts: its validation alias (or one of its
+    choices), its alias, or its name when the model validates by name.
+    """
+    if id(value) in seen:
+        return None
+    seen.add(id(value))
+    if isinstance(value, BaseModel):
+        cls = type(value)
+        config = cls.model_config
+        by_name = bool(config.get("validate_by_name") or config.get("populate_by_name"))
+        by_alias = config.get("validate_by_alias", True)
+        for name, field in cls.model_fields.items():
+            sent_as = field.serialization_alias or name
+            read_as = _read_keys(name, field.validation_alias, by_name, by_alias)
+            if sent_as not in read_as:
+                shown = " or ".join(repr(key) for key in sorted(read_as)) or "nothing"
+                return cls.__name__, name, sent_as, shown
+        inner = list(value.__dict__.values())
+    elif isinstance(value, Mapping):
+        inner = list(value.values())
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        inner = list(value)
+    else:
+        return None
+    for item in inner:
+        found = _unreadable_field(item, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _read_keys(name: str, alias: Any, by_name: bool, by_alias: bool) -> set[str]:
+    """The top-level keys a model's validation reads a field from."""
+    if alias is None:
+        return {name}
+    keys = {name} if by_name else set()
+    if not by_alias:
+        return keys
+    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+    for choice in choices:
+        if isinstance(choice, str):
+            keys.add(choice)
+        elif isinstance(choice, AliasPath) and len(choice.path) == 1:
+            keys.add(str(choice.path[0]))
+    return keys
 
 
 def _refuse_patch_name(model_cls: type, name: str) -> None:
@@ -889,7 +958,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             sent: Column names mapped to their new values, or a Pydantic
                 object, such as an update DTO, whose fields that were set are
                 sent as its round-trip dump, by field name, as
-                `Model(**body.model_dump())` reads a body.
+                `Model(**body.model_dump(by_alias=True))` reads a body.
 
         Returns:
             The names sent, fit to pass as `save(only=...)`.
