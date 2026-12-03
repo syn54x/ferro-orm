@@ -34,7 +34,14 @@ SOURCE = """
 from typing import Annotated
 
 from annotated_types import Gt, MaxLen
-from pydantic import AfterValidator, BeforeValidator, PlainSerializer, field_validator
+from pydantic import (
+    AfterValidator,
+    Base64Encoder,
+    BeforeValidator,
+    EncodedStr,
+    PlainSerializer,
+    field_validator,
+)
 
 from ferro import Field, Model, Read, Update, Write
 
@@ -87,7 +94,11 @@ PAYLOADS = {
     "validator": "AfterValidator(no_x)",
     "input-validator": "BeforeValidator(from_int, json_schema_input_type=str | int)",
     "serializer": "PlainSerializer(bang)",
+    "encoder": "EncodedStr(encoder=Base64Encoder)",
 }
+
+GOOD = {"encoder": "YWI="}
+"""A body every payload's model accepts where `"ab"` is not one: base64, for the encoder."""
 
 # place -> (the column's annotation, how a str-level probe sits in the body)
 PLACES = {
@@ -123,6 +134,8 @@ REFUSED = {
     ("recursive-alias", "constraint", "Read"),
     ("recursive-alias", "validator", "Read"),
     ("recursive-alias", "input-validator", "Read"),
+    ("parameter-default", "encoder", "Read"),
+    ("recursive-alias", "encoder", "Read"),
     # A write or update type leaves a serializer behind the same way.
     ("parameter-default", "serializer", "Write"),
     ("parameter-default", "serializer", "Update"),
@@ -171,7 +184,7 @@ def accepts(build_it):
         return False, None
 
 
-def judge_inbound(Thing, Dto, kind, wrap, probes) -> str:
+def judge_inbound(Thing, Dto, kind, wrap, probes, good="ab") -> str:
     """Compare a write or update DTO with the model over each probe."""
     for probe in probes:
         body = wrap(probe)
@@ -186,14 +199,14 @@ def judge_inbound(Thing, Dto, kind, wrap, probes) -> str:
         if kind == "Write":
             built = Thing(**dto.model_dump())
         else:
-            built = Thing(x=wrap("ab"))
+            built = Thing(x=wrap(good))
             built.patch(dto)
         if built.x != row.x:
             return f"wrong: body {body!r}: model stores {row.x!r}, via DTO {built.x!r}"
     return "correct"
 
 
-def judge_read(Thing, Dto, wrap) -> str:
+def judge_read(Thing, Dto, wrap, good="ab") -> str:
     """Compare a read DTO with the model over stored values."""
     for probe in ("ab", "abcdef", "x"):
         ok, _ = accepts(lambda: Dto.model_validate(SimpleNamespace(x=wrap(probe))))
@@ -202,21 +215,39 @@ def judge_read(Thing, Dto, wrap) -> str:
     ok, _ = accepts(lambda: Dto.model_validate(SimpleNamespace(x=wrap(1.5))))
     if ok:
         return f"wrong: read accepts the wrong type {wrap(1.5)!r}"
-    row = Thing.model_construct(x=Thing(x=wrap("ab")).x)
+    row = Thing.model_construct(x=Thing(x=wrap(good)).x)
     sent = Dto.model_validate(row).model_dump()["x"]
     if sent != row.model_dump()["x"]:
         return f"wrong: model sends {row.model_dump()['x']!r}, read DTO sends {sent!r}"
     return "correct"
 
 
+FINDINGS = {
+    (place, "encoder", "Update"): (
+        "patch() reads the update DTO's attributes, which the encoder already "
+        "decoded, and validates them through the model, which decodes them again"
+    )
+    for place in PLACES
+}
+"""Cells that fail against merged behaviour, each with its reason, until the fix lands."""
+
 CELLS = [
-    (place, payload, kind) for place in PLACES for payload in PAYLOADS for kind in KINDS
+    pytest.param(
+        place,
+        payload,
+        kind,
+        id=f"{place}/{payload}/{kind}",
+        marks=[pytest.mark.xfail(strict=True, reason=FINDINGS[place, payload, kind])]
+        if (place, payload, kind) in FINDINGS
+        else [],
+    )
+    for place in PLACES
+    for payload in PAYLOADS
+    for kind in KINDS
 ]
 
 
-@pytest.mark.parametrize(
-    ("place", "payload", "kind"), CELLS, ids=["/".join(cell) for cell in CELLS]
-)
+@pytest.mark.parametrize(("place", "payload", "kind"), CELLS)
 def test_a_dto_field_checks_what_the_column_checks_or_is_refused(
     project, capsys, place, payload, kind
 ):
@@ -230,10 +261,15 @@ def test_a_dto_field_checks_what_the_column_checks_or_is_refused(
     else:
         Thing, Dto, _ = built
         if kind == "Read":
-            outcome = judge_read(Thing, Dto, wrap)
+            outcome = judge_read(Thing, Dto, wrap, GOOD.get(payload, "ab"))
         else:
             outcome = judge_inbound(
-                Thing, Dto, kind, wrap, ("ab", "abcdef", "x", 7, 1.5)
+                Thing,
+                Dto,
+                kind,
+                wrap,
+                ("ab", "abcdef", "x", 7, 1.5, "YWI="),
+                GOOD.get(payload, "ab"),
             )
     expected = "refused" if (place, payload, kind) in REFUSED else "correct"
     assert outcome == expected, built if isinstance(built, str) else built[2]

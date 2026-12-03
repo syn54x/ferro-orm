@@ -27,13 +27,17 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
+from annotated_types import BaseMetadata, GroupedMetadata
 from pydantic import (
+    AfterValidator,
     BeforeValidator,
     ConfigDict,
     GetCoreSchemaHandler,
     GetJsonSchemaHandler,
     PlainSerializer,
+    PlainValidator,
     WrapSerializer,
+    WrapValidator,
 )
 from pydantic import Field as PydanticField
 from pydantic.fields import FieldInfo
@@ -1261,6 +1265,77 @@ def _instance_serializer_refusal(model: type[Model], name: str, method: str) -> 
 
 _SERIALIZERS = (PlainSerializer, WrapSerializer)
 
+_VALIDATORS = (AfterValidator, BeforeValidator, PlainValidator, WrapValidator)
+
+_CONSTRAINTS = (BaseMetadata, GroupedMetadata, FieldInfo)
+"""What a constraint in `Annotated` metadata is: an `annotated_types` bound, a group of them, or `Field(...)`."""
+
+
+def _read_item(item: Any) -> Any:
+    """What a read field keeps of one `Annotated` item, or `None` for nothing.
+
+    A serializer is kept as it is. A validator or a constraint is left
+    behind. An item that builds its own schema, such as the encoder in
+    `Base64Bytes`, both validates and serializes: the read field keeps how
+    it sends a value and not how it reads one, since a stored value is
+    already what the item made it. Anything else (a docstring, a JSON
+    schema note) checks nothing and is kept.
+    """
+    if isinstance(item, _SERIALIZERS):
+        return item
+    if isinstance(item, (*_VALIDATORS, *_CONSTRAINTS)):
+        return None
+    if hasattr(item, "__get_pydantic_core_schema__"):
+        return _SendsAs(item)
+    return item
+
+
+def _write_item(item: Any) -> Any:
+    """What a write or update field keeps of one `Annotated` item: all but a serializer."""
+    return None if isinstance(item, _SERIALIZERS) else item
+
+
+class _SendsAs:
+    """An `Annotated` item that sends a value as `item` does and reads it as the type alone."""
+
+    __slots__ = ("item",)
+
+    def __init__(self, item: Any) -> None:
+        self.item = item
+        """The item whose serialization the field keeps."""
+
+    def __repr__(self) -> str:
+        return f"_SendsAs({self.item!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SendsAs) and other.item == self.item
+
+    def __hash__(self) -> int:
+        try:
+            return hash((_SendsAs, self.item))
+        except TypeError:
+            return hash(_SendsAs)
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        schema = handler(source)
+        sends = handler.generate_schema(Annotated[source, self.item]).get(
+            "serialization"
+        )
+        if sends is None:
+            return schema
+        return typing.cast(core_schema.CoreSchema, {**schema, "serialization": sends})
+
+    def __get_pydantic_json_schema__(
+        self, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        shown = handler(schema)
+        own = getattr(self.item, "__get_pydantic_json_schema__", None)
+        if handler.mode != "serialization" or own is None:
+            return shown
+        return own(schema, handler)
+
 
 class _Runtime:
     """An `Annotated` item: the field checks `runtime`, whatever type the file prints.
@@ -1315,14 +1390,14 @@ def _write_runtime(model: type[Model], name: str) -> Any:
             )
     walk = _Walk(
         where,
-        keeps=lambda item: not isinstance(item, _SERIALIZERS),
+        keep=_write_item,
         left="a serializer",
         named="a write or update DTO",
         fix=f"send the value through a @field_serializer on {model.__name__}",
     )
     stripped = walk(declared.annotation)
     # A type that holds no serializer stays the model's own object, unwalked.
-    annotation = stripped if walk.dropped else declared.annotation
+    annotation = stripped if walk.changed else declared.annotation
     metadata = [
         item
         for item in declared.metadata
@@ -1353,7 +1428,7 @@ def _read_runtime(model: type[Model], name: str) -> Any:
     where = f"{model.__name__}.{name}"
     walk = _Walk(
         where,
-        keeps=lambda item: isinstance(item, _SERIALIZERS),
+        keep=_read_item,
         left="a constraint or validator",
         named="a read DTO",
         fix="check the rule in a field validator on the model",
@@ -1361,7 +1436,11 @@ def _read_runtime(model: type[Model], name: str) -> Any:
     bare = walk(declared.annotation)
     if field_facts(model, name).primary_key:
         bare = _without_none(bare, where)
-    sends = [item for item in declared.metadata if isinstance(item, _SERIALIZERS)]
+    sends = [
+        kept
+        for item in declared.metadata
+        if not isinstance(item, FerroField) and (kept := _read_item(item)) is not None
+    ]
     if _carried_serializer(model, name) is not None:
         sends.append(serializer_of(model, name))
     return Annotated[bare, *sends] if sends else bare
@@ -1407,7 +1486,7 @@ _ALIAS_DEPTH = 32
 
 @dataclass
 class _Walk:
-    """One walk over a column's type that leaves behind each `Annotated` item `keeps` refuses.
+    """One walk over a column's type that leaves behind each `Annotated` item `keep` refuses.
 
     The result is a runtime type and is never printed, so a `type` alias is
     spelled out with its arguments in place. The walk rebuilds only what the
@@ -1421,16 +1500,16 @@ class _Walk:
 
     where: str
     """The model's field, as `Model.name`, which a refusal names."""
-    keeps: Callable[[Any], bool]
-    """Whether the walk keeps an `Annotated` item."""
+    keep: Callable[[Any], Any]
+    """What the walk keeps of an `Annotated` item: the item, what stands in for it, or `None`."""
     left: str
     """What the walk leaves behind, as a refusal names it."""
     named: str
     """The DTOs the walk is for, as a refusal names them."""
     fix: str
     """Where the left-behind item goes instead, as a refusal says it."""
-    dropped: int = 0
-    """How many `Annotated` items the walk has left behind so far."""
+    changed: int = 0
+    """How many `Annotated` items the walk has left behind or replaced so far."""
     recursed: list[Any] = field(default_factory=list)
     """Each alias, with its arguments, that the walk met inside its own value."""
 
@@ -1441,19 +1520,23 @@ class _Walk:
         origin = typing.get_origin(annotation)
         if origin is Annotated:
             inner = self(annotation.__origin__, inside)
-            kept = [item for item in annotation.__metadata__ if self.keeps(item)]
-            self.dropped += len(annotation.__metadata__) - len(kept)
+            kept = []
+            for item in annotation.__metadata__:
+                stays = self.keep(item)
+                self.changed += stays is not item
+                if stays is not None:
+                    kept.append(stays)
             return Annotated[inner, *kept] if kept else inner
         args = typing.get_args(annotation)
         if origin is None or origin is Literal or not args:
             return annotation
-        before = self.dropped
+        before = self.changed
         rebuilt = tuple(self(arg, inside) for arg in args)
         if origin in (typing.Union, types.UnionType):
             return typing.Union[rebuilt]
         if origin in _CONTAINERS:
             return origin[rebuilt]
-        if self.dropped > before:
+        if self.changed > before:
             raise DtoRefusal(
                 f"{self.where}: the column's type holds {self.left} inside "
                 f"{_spelled(annotation)}, and {self.named} leaves one behind only "
@@ -1483,7 +1566,7 @@ class _Walk:
                 f"arguments, so {self.named} cannot spell it out; spell the type "
                 "out on the field"
             )
-        before = self.dropped
+        before = self.changed
         within = (*inside, annotation)
         params = alias.__type_params__
         if len(args) != len(params) or not all(
@@ -1492,7 +1575,7 @@ class _Walk:
             defaults = [param.__default__ for param in params if param.has_default()]
             for part in (alias.__value__, *args, *defaults):
                 self(part, within)
-            if self.dropped > before:
+            if self.changed > before:
                 raise DtoRefusal(
                     f"{self.where}: the type alias {alias.__name__} holds "
                     f"{self.left}, which {self.named} leaves behind, and its value "
@@ -1502,7 +1585,7 @@ class _Walk:
                 )
             return annotation
         walked = self(_expand(alias, args, self.where, self.named, ""), within)
-        if annotation in self.recursed and self.dropped > before:
+        if annotation in self.recursed and self.changed > before:
             raise DtoRefusal(
                 f"{self.where}: the type alias {alias.__name__} refers to itself "
                 f"and holds {self.left}, which {self.named} leaves behind; "
