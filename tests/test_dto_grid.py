@@ -5,7 +5,7 @@ One test over place x payload x kind, with the model as the oracle:
 - a write or update DTO accepts exactly the bodies the model accepts for the
   column, and the row built or patched from it holds what the model stores
   (a type-level validator runs on the DTO and again on the model, so the
-  payloads here are idempotent; `test_dto_validators.py` pins the rest);
+  payloads here are idempotent; `test_dto_runtime.py` pins one that is not);
 - a read DTO accepts a stored value that breaks only a constraint or a
   validator, refuses a value of the wrong type, and sends a value as the model
   sends it.

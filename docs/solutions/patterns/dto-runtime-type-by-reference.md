@@ -61,8 +61,10 @@ annotations. It rebuilds only what `tests/test_dto_grid.py` proves against the
 model (place x payload x kind): `Annotated`, unions, `list`, `tuple`, `dict`,
 and an alias whose parameters are plain type variables given arguments. Any
 item it would have to leave behind elsewhere raises `DtoRefusal` naming the
-fix, and so does an alias nested past 32 deep (one whose recursion changes its
-arguments, which Pydantic itself cannot build).
+fix. It has no depth cap: a long chain of aliases is finite and walks to
+its end, and an alias whose recursion changes its arguments never reaches
+it, because Pydantic cannot define a model over one. A cap would only refuse
+a valid chain (a 33-alias one did, through `Model.dtos()`).
 
 ## When to apply
 

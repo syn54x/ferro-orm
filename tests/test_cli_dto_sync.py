@@ -166,7 +166,7 @@ def test_the_written_class_checks_the_type_and_runs_no_validator_of_the_model_cl
     assert ArticleWrite(title="same", token="t", slug="same").slug == "same"
 
 
-def test_the_model_runs_every_validator_once_on_the_written_body(
+def test_the_model_runs_its_class_validators_and_the_types_on_the_written_body(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
     ArticleWrite = article_write(project, capsys)

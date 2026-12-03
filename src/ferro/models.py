@@ -833,7 +833,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
         The sent fields are merged into the instance's current values and the
         whole row is validated through the model, so every field validator
-        and model validator runs once and sees every column. A row saved
+        and model validator runs once in the patch and sees every column. A
+        validator written in a column's type has already run once more on an
+        update DTO passed in, which checks the column's type. A row saved
         before a rule was tightened is refused until the patch repairs it;
         the error names the column. A value a validator derived, such as one
         column computed from another, is not recomputed for a column the
