@@ -137,6 +137,11 @@ REFUSED = {
     ("recursive-alias", "input-validator", "Read"),
     ("parameter-default", "encoder", "Read"),
     ("recursive-alias", "encoder", "Read"),
+    # A write or update type leaves a serializer behind the same way.
+    ("parameter-default", "serializer", "Write"),
+    ("parameter-default", "serializer", "Update"),
+    ("recursive-alias", "serializer", "Write"),
+    ("recursive-alias", "serializer", "Update"),
 }
 """Every cell sync refuses, naming a fix; every other cell checks as the model does."""
 

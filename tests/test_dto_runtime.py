@@ -298,6 +298,17 @@ class Lamp(Model):
 SENT = {"note": "sent", "label": "hidden", "code": "sent"}
 
 
+def test_a_write_dtos_dump_rebuilds_the_row_whatever_the_columns_output_settings(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    models, dtos = synced(project, capsys, OUTPUT_SETTINGS)
+    body = dtos.LampWrite(**SENT)
+
+    for dumped in (body.model_dump(), body.model_dump(by_alias=True)):
+        lamp = models.Lamp(**dumped)
+        assert (lamp.note, lamp.label, lamp.code) == ("sent", "hidden", "sent")
+
+
 def test_a_write_dto_builds_the_row_whatever_the_columns_output_settings(
     project: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -308,14 +319,15 @@ def test_a_write_dto_builds_the_row_whatever_the_columns_output_settings(
     assert (lamp.note, lamp.label, lamp.code) == ("sent", "hidden", "sent")
 
 
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "its-dump"])
 def test_an_update_dto_patches_a_column_whose_output_the_model_shapes(
-    project: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, capsys: pytest.CaptureFixture[str], as_dto: bool
 ):
     models, dtos = synced(project, capsys, OUTPUT_SETTINGS)
     lamp = models.Lamp(id=1)
     body = dtos.LampUpdate(**SENT)
 
-    sent = lamp.patch(body)
+    sent = lamp.patch(body if as_dto else body.model_dump(exclude_unset=True))
 
     assert sent == {"note", "label", "code"}
     assert (lamp.note, lamp.label, lamp.code) == ("sent", "hidden", "sent")

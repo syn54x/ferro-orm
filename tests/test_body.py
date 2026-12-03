@@ -7,7 +7,10 @@ a value that would reach the row changed is refused, naming fixes that work.
 
 import copy
 import dataclasses
+import traceback
+from collections import deque
 from collections.abc import Iterable, Sequence
+from typing import NamedTuple, TypedDict
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Annotated, Any
@@ -15,11 +18,14 @@ from typing import Annotated, Any
 import pytest
 from pydantic import (
     AfterValidator,
+    ConfigDict,
+    ValidationError,
     AliasPath,
     Base64Bytes,
     BaseModel,
     BeforeValidator,
     Json,
+    StringConstraints,
     create_model,
     field_validator,
     model_validator,
@@ -140,18 +146,64 @@ def lamp() -> type[Model]:
     return Lamp
 
 
-def test_a_key_the_dto_does_not_declare_never_reaches_the_row():
+def test_a_key_the_dto_does_not_declare_is_refused_naming_the_fields_it_lists():
     Lamp = lamp()
     LampWrite, LampUpdate = dtos(Lamp, "title", extra="allow")
     created_body = LampWrite.model_validate({"title": "t", "other": "sent"})
     update_body = LampUpdate.model_validate({"title": "u", "other": "sent"})
     assert "other" in created_body.model_fields_set
+    row = Lamp(id=1)
 
-    row = Lamp.from_dto(created_body)
-    sent = Lamp(id=1).patch(update_body)
+    with pytest.raises(TypeError) as created:
+        Lamp.from_dto(created_body)
+    with pytest.raises(TypeError) as patched:
+        row.patch(update_body)
 
-    assert (row.title, row.other) == ("t", "kept")
-    assert sent == {"title"}
+    assert str(created.value) == (
+        "Lamp.from_dto() cannot read LampWrite.other: LampWrite does not declare "
+        "other, a key it took as an extra, so the body sends a field its class "
+        "does not list. Send only the fields LampWrite lists: title."
+    )
+    assert str(patched.value).startswith("patch() cannot read LampUpdate.other: ")
+    assert row.other == "kept"
+
+
+@pytest.mark.parametrize(
+    ("added", "fix"),
+    [
+        (
+            "other",
+            "List other in Lamp's declaration of LampWrite and run ferro dto "
+            "sync, or drop other from Extended.",
+        ),
+        ("note", "Lamp has no column note: drop it from Extended."),
+    ],
+    ids=["a-column-the-dto-does-not-list", "no-such-column"],
+)
+def test_a_field_a_subclass_of_the_dto_adds_is_refused_naming_the_fix(added, fix):
+    Lamp = lamp()
+    LampWrite, LampUpdate = dtos(Lamp, "title")
+    Extended = create_model("Extended", __base__=LampWrite, **{added: (str, "")})
+    ExtendedUpdate = create_model(
+        "ExtendedUpdate", __base__=LampUpdate, **{added: (str, "")}
+    )
+    row = Lamp(id=1)
+
+    with pytest.raises(TypeError) as created:
+        Lamp.from_dto(Extended(title="a", **{added: "sent"}))
+    with pytest.raises(TypeError) as patched:
+        row.patch(ExtendedUpdate(title="a", **{added: "sent"}))
+
+    assert str(created.value) == (
+        f"Lamp.from_dto() cannot read Extended.{added}: Extended adds {added} to "
+        f"LampWrite, the DTO ferro dto sync writes, which lists title. {fix}"
+    )
+    assert str(patched.value).startswith(
+        f"patch() cannot read ExtendedUpdate.{added}: ExtendedUpdate adds"
+    )
+    assert row.other == "kept"
+    # The same subclass, with the added field left unset, builds the row.
+    assert Lamp.from_dto(Extended(title="a")).title == "a"
 
 
 @pytest.mark.parametrize(
@@ -684,3 +736,373 @@ def test_a_value_that_contains_itself_is_refused_naming_the_fix():
             "Hold a value that does not contain itself, such as a copy without "
             "the loop."
         )
+
+
+class Shade(BaseModel):
+    color: str
+
+
+class ShadeIn(BaseModel):
+    """The same one field as Shade, under a class of the body's own."""
+
+    color: str
+
+
+@dataclasses.dataclass
+class ShadeData:
+    color: str
+
+
+class Copied(BaseModel):
+    """A model Pydantic builds from any object's attributes."""
+
+    model_config = {"from_attributes": True}
+
+    color: str
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held", "shown"),
+    [
+        (Shade, ShadeIn | None, ShadeIn(color="red"), "ShadeIn"),
+        (Shade, ShadeData | None, ShadeData(color="red"), "ShadeData"),
+        (list[Shade], list[ShadeIn] | None, [ShadeIn(color="red")], "ShadeIn"),
+        (
+            dict[str, Shade],
+            dict[str, ShadeIn] | None,
+            {"k": ShadeIn(color="r")},
+            "ShadeIn",
+        ),
+    ],
+    ids=["model", "dataclass", "in-a-list", "in-a-dict"],
+)
+def test_a_nested_value_of_a_class_the_column_does_not_take_is_refused_naming_the_fix(
+    column, body_type, held, shown
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type, None))
+    row = Lamp(id=1)
+
+    with pytest.raises(TypeError) as refused:
+        row.patch(Hand(shade=held))
+
+    assert str(refused.value).startswith(
+        f"patch() cannot read Hand.shade: it holds a {shown} at shade"
+    )
+    assert str(refused.value).endswith(
+        "a class Lamp.shade's type does not take there, and the reader hands a "
+        "nested value over as the instance it is. Declare Hand.shade with the "
+        "class Lamp.shade declares, or pass patch a mapping."
+    )
+    assert refused.value.__cause__ is None
+    assert row.shade is None
+
+    # Each fix: the column's own class in the body, or a mapping.
+    plain = held.model_dump() if isinstance(held, BaseModel) else held
+    if isinstance(held, ShadeData):
+        plain = {"color": held.color}
+    if isinstance(held, list):
+        plain = [item.model_dump() for item in held]
+    if isinstance(held, dict):
+        plain = {key: item.model_dump() for key, item in held.items()}
+    row.patch({"shade": plain})
+    assert row.shade is not None
+    Own = create_model("Own", shade=(column | None, None))
+    row.patch(Own.model_validate({"shade": plain}))
+    assert row.shade is not None
+
+
+def test_a_nested_class_the_column_takes_by_its_attributes_passes():
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: Copied | None = None
+
+    Hand = create_model("Hand", shade=(ShadeIn | None, None))
+    row = Lamp(id=1)
+
+    assert row.patch(Hand(shade=ShadeIn(color="red"))) == {"shade"}
+    assert row.shade == Copied(color="red")
+
+
+def hash_password(password: str) -> str:
+    return "HASH$" + password * 3
+
+
+def test_a_refusal_carries_no_cause_and_its_traceback_never_prints_the_value():
+    # The hash passes the length on the DTO and fails it when checked again.
+    Row = note(
+        Annotated[str, AfterValidator(hash_password), StringConstraints(max_length=40)]
+    )
+    RowWrite, RowUpdate = dtos(Row, "title")
+    # Built, so no source line the traceback quotes spells it.
+    password = "".join(["hun", "ter2"])
+
+    for call in (
+        lambda: Row.from_dto(RowWrite(title=password)),
+        lambda: Row(id=1).patch(RowUpdate(title=password)),
+    ):
+        with pytest.raises(TypeError) as refused:
+            call()
+        assert "its own type refuses the value it holds" in str(refused.value)
+        assert refused.value.__cause__ is None
+        printed = "".join(traceback.format_exception(refused.value))
+        assert "hunter2" not in printed
+
+
+def holder(kind: str, name: str, field: Any) -> Any:
+    """A class of `kind` with one field `f` of type `field`."""
+    if kind == "dataclass":
+        return dataclasses.make_dataclass(name, [("f", field)])
+    if kind == "typed-dict":
+        return TypedDict(name, {"f": field})
+    return NamedTuple(name, [("f", field)])
+
+
+KINDS = ["dataclass", "typed-dict", "named-tuple"]
+
+
+@pytest.mark.parametrize("first", KINDS)
+@pytest.mark.parametrize("second", KINDS)
+def test_an_iterator_in_the_second_of_two_classes_is_found_each_time(first, second):
+    # Two classes walked one after the other: the first's field types must
+    # not make the walk take the second for one it has already seen.
+    Size = holder(first, "Size", list[int])
+    Feed = holder(second, "Feed", Iterable[int])
+    Row = note(tuple[Size, Feed] | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    for _ in range(2):
+        body = RowWrite.model_validate({"title": [{"f": [1]}, {"f": [1, 2]}]})
+        with pytest.raises(TypeError) as refused:
+            Row.from_dto(body)
+        assert "it holds an iterator, which can be read once" in str(refused.value)
+
+
+def test_an_iterator_in_a_bare_list_column_is_refused_naming_a_list():
+    Row = note(list | None)
+    RowWrite, _ = dtos(Row, "title")
+
+    with pytest.raises(TypeError) as refused:
+        Row.from_dto(RowWrite(title=[iter([1])]))
+
+    assert "it holds an iterator, which can be read once" in str(refused.value)
+
+
+class Box(TypedDict):
+    shade: Shade
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (Box, dict, {"shade": ShadeIn(color="red")}),
+        (
+            dict[str, Sequence[Shade]],
+            dict[str, list[ShadeIn]],
+            {"k": [ShadeIn(color="red")]},
+        ),
+        (Sequence[Shade], list[ShadeIn], [ShadeIn(color="red")]),
+        (deque[Shade], deque[ShadeIn], deque([ShadeIn(color="red")])),
+    ],
+    ids=["typed-dict-field", "dict-of-sequence", "sequence", "deque"],
+)
+def test_a_foreign_nested_class_is_refused_inside_any_container(
+    column, body_type, held
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type | None, None))
+
+    for _ in range(2):
+        with pytest.raises(TypeError) as refused:
+            Lamp(id=1).patch(Hand(shade=held))
+        assert "it holds a ShadeIn at shade" in str(refused.value)
+        assert "a class Lamp.shade's type does not take there" in str(refused.value)
+
+
+class Owner(BaseModel):
+    name: str
+
+
+class Sconce(BaseModel):
+    """A column class whose own fields take a model and anything at all."""
+
+    color: str
+    owner: Owner | None = None
+    extra: Any = None
+
+
+class Lenient(BaseModel):
+    """A column class whose own before-validator takes another class's instance."""
+
+    color: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def take(cls, value: Any) -> Any:
+        return value.model_dump() if isinstance(value, BaseModel) else value
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (
+            Sconce,
+            dict[str, Any],
+            {"color": "red", "owner": Owner(name="x")},
+        ),
+        (Sconce, dict[str, Any], {"color": "red", "extra": ShadeIn(color="blue")}),
+        (
+            list[Sconce],
+            list[dict[str, Any]],
+            [{"color": "red", "owner": Owner(name="x")}],
+        ),
+        (Copied, ShadeIn, ShadeIn(color="red")),
+        (Lenient, ShadeIn, ShadeIn(color="red")),
+        (Shade | ShadeIn, ShadeIn, ShadeIn(color="red")),
+    ],
+    ids=[
+        "a-mapping-holding-the-columns-own-field-class",
+        "a-model-under-an-any-field",
+        "a-list-of-mappings",
+        "from-attributes",
+        "a-before-validator",
+        "a-union-member-takes-it",
+    ],
+)
+def test_a_value_the_model_takes_is_patched_as_the_constructor_stores_it(
+    column, body_type, held
+):
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: column | None = None  # ty: ignore[invalid-type-form]
+
+    Hand = create_model("Hand", shade=(body_type | None, None))
+    row = Lamp(id=1)
+
+    assert row.patch(Hand(shade=held)) == {"shade"}
+    assert row.shade == Lamp(id=1, shade=held).shade
+
+
+class Cat(BaseModel):
+    name: str
+
+
+def small(dog: "Dog") -> "Dog":
+    if dog.weight > 10:
+        raise ValueError("too heavy")
+    return dog
+
+
+class Dog(BaseModel):
+    name: str
+    weight: int = 1
+
+
+class Strict(BaseModel):
+    """A class that validates an instance of itself again."""
+
+    model_config = ConfigDict(revalidate_instances="always")
+
+    name: str
+
+
+def test_a_foreign_instance_no_union_member_takes_is_refused_naming_the_fix():
+    class Kennel(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        pet: Cat | Dog | None = None
+
+    Hand = create_model("Hand", pet=(ShadeIn | None, None))
+
+    with pytest.raises(TypeError) as refused:
+        Kennel(id=1).patch(Hand(pet=ShadeIn(color="red")))
+
+    assert "it holds a ShadeIn at pet." in str(refused.value)
+    assert str(refused.value).endswith("or pass patch a mapping.")
+
+
+def kennel(annotation: Any) -> type[Model]:
+    return type(
+        "Kennel",
+        (Model,),
+        {
+            "__module__": __name__,
+            "__annotations__": {"id": int | None, "pet": annotation | None},
+            "id": Field(default=None, primary_key=True),
+            "pet": None,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (
+            Cat | Annotated[Dog, AfterValidator(small)],
+            Cat | Dog,
+            Dog(name="a", weight=50),
+        ),
+        (
+            list[Cat] | list[Dog],
+            list[Dog | dict[str, Any]],
+            [Dog(name="a"), {"name": 3}],
+        ),
+        (Strict, Any, Strict.model_construct(name=3)),
+    ],
+    ids=[
+        "its-class-refuses-it-for-another-reason",
+        "another-item-is-bad",
+        "revalidated-content-is-bad",
+    ],
+)
+def test_a_value_the_model_refuses_for_another_reason_keeps_the_models_own_error(
+    column, body_type, held
+):
+    Kennel = kennel(column)
+    Hand = create_model("Hand", pet=(body_type | None, None))
+    body = Hand.model_construct(pet=held, _fields_set={"pet"})
+
+    with pytest.raises(ValidationError) as refused:
+        Kennel(id=1).patch(body)
+
+    with pytest.raises(ValidationError) as constructed:
+        Kennel(id=1, pet=held)
+    assert [(e["type"], e["loc"][1:]) for e in refused.value.errors()] == [
+        (e["type"], e["loc"][1:]) for e in constructed.value.errors()
+    ]
+
+
+def test_a_foreign_instance_beside_another_bad_value_keeps_the_models_own_error():
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: Shade | None = None
+        watts: int = 0
+
+    Hand = create_model("Hand", shade=(ShadeIn | None, None), watts=(Any, 0))
+
+    with pytest.raises(ValidationError) as refused:
+        Lamp(id=1).patch(Hand(shade=ShadeIn(color="red"), watts="many"))
+
+    assert {e["type"] for e in refused.value.errors()} == {"model_type", "int_parsing"}
+
+
+@pytest.mark.parametrize(
+    "column", [Shade | int, Shade | list[int]], ids=["scalar-member", "list-member"]
+)
+def test_the_stated_boundary_a_union_with_a_non_class_member_keeps_the_models_own_error(
+    column,
+):
+    # Pydantic reports the non-class member's entry too, so not every entry
+    # is a foreign-instance entry, and the reader leaves the error as it is.
+    Kennel = kennel(column)
+    Hand = create_model("Hand", pet=(ShadeIn | None, None))
+
+    with pytest.raises(ValidationError) as refused:
+        Kennel(id=1).patch(Hand(pet=ShadeIn(color="red")))
+
+    assert "model_type" in {e["type"] for e in refused.value.errors()}

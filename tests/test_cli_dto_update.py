@@ -449,6 +449,14 @@ def test_a_column_with_a_serializer_is_patched_with_the_value_sent(invoices, as_
     assert (invoice.cents, invoice.watts) == (1999, 60)
 
 
+def test_a_write_dto_dump_builds_the_row_the_client_sent(invoices):
+    models, dtos = invoices
+
+    invoice = models.Invoice(**dtos.InvoiceWrite(cents=1999, watts=60).model_dump())
+
+    assert (invoice.cents, invoice.watts) == (1999, 60)
+
+
 def test_a_write_dto_builds_the_row_the_client_sent_whatever_its_serializers(invoices):
     models, dtos = invoices
 

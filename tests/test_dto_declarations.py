@@ -507,11 +507,10 @@ def test_dtos_carry_what_the_resolver_decided_for_each_field():
         ("editor", "WriterRead", Writer, True),
     ]
     assert [column.field_type for column in write.columns] == [str, int]
-    # The column's own type: its constraint checks on the DTO and its
-    # serializer stays, since from_dto and patch read the values held, not a dump.
+    # The column's constraint checks on the DTO; its serializer is left behind.
     assert [column.runtime_type for column in write.columns] == [
         Annotated[str, MaxLen(120)],
-        Annotated[int, as_text],
+        int,
     ]
     update = Article.dtos()["ArticleUpdate"]
     assert [column.field_type for column in update.columns] == [str | None, int | None]

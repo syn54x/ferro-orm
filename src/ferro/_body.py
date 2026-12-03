@@ -1,8 +1,8 @@
 """How `Model.from_dto` and `Model.patch` read a Pydantic body: by the values it holds, never by a dump.
 
-`held_values` is the one reader. Each field the body sets and its class
-declares is read as the attribute the body holds; a key the class does not
-declare never reaches the row. A value is handed to the model as held, a
+`held_values` is the one reader. Each field the body sets is read as the
+attribute the body holds; a set key its DTO does not list (an extra, or a
+field a subclass of a generated DTO adds) is refused, naming the fix. A value is handed to the model as held, a
 nested model as the instance it is, unless the field's type holds one of
 Pydantic's encoded types (`ENCODED`), whose held value its own validation
 would refuse or decode a second time. Only then is the type walked beside
@@ -19,13 +19,16 @@ changed. A refusal names the field and its type, never the value.
 
 from __future__ import annotations
 
+import collections
+import collections.abc
 import copy
 import dataclasses
 import datetime
 import enum
 import types
 import typing
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -34,8 +37,9 @@ import pydantic_core
 from pydantic import BaseModel, EncodedBytes, EncodedStr, Json, ValidationError
 from pydantic.aliases import AliasChoices
 from pydantic.fields import FieldInfo
-from pydantic.types import _SecretBase
 from uuid import UUID
+
+from ._bind_payload import unwrap_secret
 
 if TYPE_CHECKING:
     from .models import Model
@@ -77,13 +81,13 @@ def held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]:
         model: The model the row belongs to, which a refusal names.
 
     Returns:
-        Each field the body sets and its class declares, mapped to the
-        value to hand to the model.
+        Each field the body sets, mapped to the value to hand to the model.
 
     Raises:
-        TypeError: A set field's value cannot be written back as input, or
-            does not validate back to itself; the message names the field,
-            its type and the fix, and never the value.
+        TypeError: A set field is one the body's DTO does not list, or its
+            value cannot be written back as input, or does not validate
+            back to itself; the message names the field, its type and the
+            fix, and never the value.
     """
     try:
         return _held_values(body, by, model)
@@ -101,15 +105,14 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
     cls = type(body)
     fields = cls.model_fields
     named = cls.__name__
+    listed = _listed(cls)
     values: dict[str, Any] = {}
     for name in sorted(body.model_fields_set):
-        field = fields.get(name)
-        if field is None:
-            # A key the class does not declare (extra="allow") is not a field
-            # the DTO lists, so it never reaches the row.
-            continue
+        if name not in listed:
+            raise TypeError(_unlisted(cls, name, listed, model, by))
+        field = fields[name]
         held = getattr(body, name)
-        if _holds_iterator(held):
+        if name in _iterating(cls) and _holds_iterator(held):
             raise TypeError(
                 f"{by} cannot read {named}.{name}: it holds an iterator, which can "
                 f"be read once, so {by} cannot both check it and hand it to "
@@ -118,7 +121,9 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
             )
         checked = _checked_type(field)
         try:
-            values[name] = _input(checked, held, False) if _encodes(checked) else held
+            values[name] = (
+                _input(checked, held, False) if name in _encoding(cls) else held
+            )
         except _Unreadable as unreadable:
             raise TypeError(
                 f"{by} cannot read {named}.{name}: {unreadable.reason}. "
@@ -127,6 +132,274 @@ def _held_values(body: BaseModel, by: str, model: type[Model]) -> dict[str, Any]
     if values:
         _refuse_changed(body, values, by, model)
     return values
+
+
+def _listed(cls: type[BaseModel]) -> dict[str, FieldInfo]:
+    """The fields a body of class `cls` may send: those of the DTO class `ferro dto sync` wrote, or of `cls` itself.
+
+    A subclass of a generated DTO inherits its `__ferro_dto__`; the fields it
+    adds are not ones the model's declaration lists.
+    """
+    owner = next((c for c in cls.__mro__ if "__ferro_dto__" in c.__dict__), cls)
+    return owner.model_fields
+
+
+def _unlisted(
+    cls: type[BaseModel],
+    name: str,
+    listed: dict[str, FieldInfo],
+    model: type[Model],
+    by: str,
+) -> str:
+    """The refusal of a set field `name` that the body's DTO does not list, naming the fix."""
+    sends = ", ".join(listed) or "no field"
+    where = f"{by} cannot read {cls.__name__}.{name}"
+    if name not in cls.model_fields:
+        return (
+            f"{where}: {cls.__name__} does not declare {name}, a key it took as "
+            f"an extra, so the body sends a field its class does not list. Send "
+            f"only the fields {cls.__name__} lists: {sends}."
+        )
+    owner = next(c for c in cls.__mro__ if "__ferro_dto__" in c.__dict__)
+    if name in model.model_fields:
+        fix = (
+            f"List {name} in {model.__name__}'s declaration of {owner.__name__} "
+            f"and run ferro dto sync, or drop {name} from {cls.__name__}"
+        )
+    else:
+        fix = f"{model.__name__} has no column {name}: drop it from {cls.__name__}"
+    return (
+        f"{where}: {cls.__name__} adds {name} to {owner.__name__}, the DTO "
+        f"ferro dto sync writes, which lists {sends}. {fix}."
+    )
+
+
+_INSTANCE_TYPES = frozenset({"model_type", "dataclass_type"})
+"""Pydantic's error types for a value that is not an instance of the model or dataclass class a field takes."""
+
+
+def refuse_foreign_instance(
+    error: ValidationError,
+    body: BaseModel,
+    values: dict[str, Any],
+    model: type[Model],
+    by: str,
+) -> None:
+    """Raise the reader's refusal when `model` refused an instance the body held, of a class it does not take there.
+
+    The body hands a nested model or dataclass over as the instance it is,
+    and Pydantic takes an instance only of the class a field declares, so the
+    model would refuse it with an error that reads as the client's mistake.
+    The refusal is raised only when every entry of `error` is such an
+    instance: a `model_type` or `dataclass_type` entry whose `input` is the
+    very object the body held. A union reports that entry for each member the
+    instance is not, so one entry alone does not say no member took it; a
+    member that took its class and refused it for another reason leaves an
+    entry of another type, and the model's error then stands, whole. So a
+    foreign instance that arrives beside another error shows the model's
+    error first, and this refusal once that error is gone. A foreign nested
+    instance in a union that also has a non-class member (`Shade | int`,
+    `Shade | list[int]`) gets the model's own `ValidationError`, because
+    Pydantic reports that member's entry too and the reader translates only
+    when every entry is a foreign-instance entry.
+
+    Args:
+        error: What the model raised validating `values`.
+        body: The Pydantic object the values were read from.
+        values: The values handed to the model, as `held_values` returned them.
+        model: The model that refused them.
+        by: The call, as a refusal names it.
+
+    Raises:
+        TypeError: Every entry of `error` is such an instance; the message
+            names the field, where in it, the class and the two fixes, never
+            the value.
+    """
+    held = {id(item) for item in _instances(values.values())}
+    entries = error.errors(include_url=False)
+    if all(
+        entry["type"] in _INSTANCE_TYPES and id(entry["input"]) in held
+        for entry in entries
+    ):
+        entry = entries[0]
+        loc = entry["loc"]
+        name = _field_named(model, loc[0]) if loc else ""
+        where = ".".join(str(part) for part in loc)
+        named = type(body).__name__
+        raise TypeError(
+            f"{by} cannot read {named}.{name}: it holds a "
+            f"{type(entry['input']).__name__} at {where}, a class "
+            f"{model.__name__}.{name}'s type does not take there, and the reader "
+            "hands a nested value over as the instance it is. Declare "
+            f"{named}.{name} with the class {model.__name__}.{name} declares, or "
+            f"pass {by.removesuffix('()')} a mapping."
+        ) from None
+
+
+def _instances(values: Any) -> Iterator[Any]:
+    """Each model or dataclass instance in `values`, at any depth, the instances themselves included."""
+    for value in values:
+        if isinstance(value, BaseModel):
+            yield value
+            yield from _instances(value.__dict__.values())
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            yield value
+            yield from _instances(
+                getattr(value, f.name) for f in dataclasses.fields(value)
+            )
+        elif isinstance(value, dict):
+            yield from _instances(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset, collections.deque)):
+            yield from _instances(value)
+
+
+def _field_named(model: type[BaseModel], key: Any) -> str:
+    """The field of `model` an error's first location names, by name or by the alias validation reads."""
+    if key in model.model_fields:
+        return key
+    for name, field in model.model_fields.items():
+        if key in (field.alias, field.validation_alias):
+            return name
+    return str(key)
+
+
+_ITERATING: weakref.WeakKeyDictionary[type, frozenset[str]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Per body class, the fields whose type could hold an iterator, decided once."""
+
+_ITERABLES = (
+    collections.abc.Iterable,
+    collections.abc.Iterator,
+    collections.abc.Generator,
+)
+
+_ENCODING: weakref.WeakKeyDictionary[type, frozenset[str]] = weakref.WeakKeyDictionary()
+"""Per body class, the fields whose type holds an encoded type, decided once."""
+
+
+def _encoding(cls: type[BaseModel]) -> frozenset[str]:
+    """The fields of `cls` whose checked type holds one of `ENCODED`, so whose value is written back."""
+    found = _ENCODING.get(cls)
+    if found is None:
+        found = frozenset(
+            name
+            for name, field in cls.model_fields.items()
+            if _encodes(_checked_type(field))
+        )
+        _ENCODING[cls] = found
+    return found
+
+
+def _iterating(cls: type[BaseModel]) -> frozenset[str]:
+    """The fields of `cls` whose checked type could hold an iterator, so whose value is scanned for one."""
+    found = _ITERATING.get(cls)
+    if found is None:
+        found = frozenset(
+            name
+            for name, field in cls.model_fields.items()
+            if _may_iterate(_checked_type(field))
+        )
+        _ITERATING[cls] = found
+    return found
+
+
+def _may_iterate(annotation: Any) -> bool:
+    """Whether a value of this type could hold an iterator: an `Iterable`, an `Any`, or a type the walk cannot read."""
+    for part in _types_within(annotation, prune=lambda part: False):
+        if (
+            part is _UNREADABLE
+            or part in (Any, object)
+            or isinstance(part, typing.TypeVar)
+            or (typing.get_origin(part) or part) in _ITERABLES
+        ):
+            return True
+    return False
+
+
+_UNREADABLE = object()
+"""What `_components` gives for a type it cannot read, which every walk treats as the widest case."""
+
+
+def _is_instance_class(part: Any) -> bool:
+    """Whether `part` is a model or dataclass class, whose value is handed over as the instance it is."""
+    return isinstance(part, type) and (
+        issubclass(part, BaseModel) or dataclasses.is_dataclass(part)
+    )
+
+
+def _components(annotation: Any) -> tuple[Any, ...]:
+    """The types directly inside `annotation`: the one place that says which types sit inside which.
+
+    `Annotated`'s base, a generic's arguments (a union's members among
+    them), an alias's value, and the fields of a dataclass, TypedDict,
+    NamedTuple or model. A container with no arguments holds `Any`.
+    """
+    try:
+        from .dto import _alias
+
+        alias, args = _alias(annotation)
+        if alias is not None:
+            try:
+                return (_unaliased(annotation),)
+            except _Unreadable:
+                # Not spelled out: everything an argument could stand for.
+                defaults = [
+                    p.__default__ for p in alias.__type_params__ if p.has_default()
+                ]
+                return (alias.__value__, *args, *defaults)
+        origin = typing.get_origin(annotation)
+        if origin is Annotated:
+            return (annotation.__origin__,)
+        if origin is Literal:
+            return ()
+        if origin is not None:
+            args = tuple(
+                arg for arg in typing.get_args(annotation) if arg is not Ellipsis
+            )
+            return args or (Any,)
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            return tuple(
+                _checked_type(field) for field in annotation.model_fields.values()
+            )
+        if (
+            typing.is_typeddict(annotation)
+            or _is_named_tuple(annotation)
+            or dataclasses.is_dataclass(annotation)
+        ):
+            return tuple(_hints(annotation).values())
+        if (
+            isinstance(annotation, type)
+            and issubclass(annotation, collections.abc.Collection)
+            and not issubclass(annotation, (str, bytes, bytearray))
+        ):
+            return (Any,)
+        return ()
+    except Exception:
+        return (_UNREADABLE,)
+
+
+def _types_within(annotation: Any, prune: Callable[[Any], bool]) -> Iterator[Any]:
+    """Each type inside `annotation`, itself first, depth first, through `_components`.
+
+    Below a type `prune` accepts, nothing is walked. Each class and alias is
+    walked once, remembered as the object itself, so a type that refers to
+    itself ends.
+    """
+    met: list[Any] = []
+    pending = [annotation]
+    while pending:
+        part = pending.pop()
+        named = isinstance(part, (type, typing.TypeAliasType)) or isinstance(
+            typing.get_origin(part), typing.TypeAliasType
+        )
+        if named:
+            if any(part is old or part == old for old in met):
+                continue
+            met.append(part)
+        yield part
+        if part is not _UNREADABLE and not prune(part):
+            pending.extend(reversed(_components(part)))
 
 
 def _holds_iterator(value: Any) -> bool:
@@ -262,9 +535,18 @@ def _refuse_changed(
                 if inside_json
                 else ""
             )
-        ) from error
+            # Not chained: a ValidationError's text carries the input value.
+        ) from None
     for name in values:
-        found = _difference(getattr(body, name), getattr(again, name))
+        held, got = getattr(body, name), getattr(again, name)
+        try:
+            # Only a plain True passes here; NaN, a non-bool answer or a
+            # raising == go to the walk, which decides and names the reason.
+            if (held == got) is True:
+                continue
+        except Exception:
+            pass
+        found = _difference(held, got)
         if found is None:
             continue
         kind, shown = found
@@ -407,45 +689,22 @@ def _is_named_tuple(cls: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, tuple) and hasattr(cls, "_fields")
 
 
-def _encodes(
-    annotation: Any, seen: tuple[Any, ...] = (), kinds: tuple[type, ...] = ENCODED
-) -> bool:
+def _encodes(annotation: Any, kinds: tuple[type, ...] = ENCODED) -> bool:
     """Whether a held value of this type has a value of one of `kinds` in it, outside any model.
 
     A nested model or dataclass is handed over as the instance it is, which
     its validation takes without reading its fields again, so the walk stops
     there.
     """
-    if annotation is Json:
-        return Json in kinds
-    origin = typing.get_origin(annotation)
-    alias = origin if isinstance(origin, typing.TypeAliasType) else annotation
-    if isinstance(alias, typing.TypeAliasType):
-        if any(annotation == met for met in seen):
-            return False
-        within = (*seen, annotation)
-        try:
-            return _encodes(_unaliased(annotation), within, kinds)
-        except _Unreadable:
-            # Not spelled out: look everywhere an encoded type could sit, and
-            # let the walk refuse it if one does.
-            defaults = [p.__default__ for p in alias.__type_params__ if p.has_default()]
-            parts = (alias.__value__, *typing.get_args(annotation), *defaults)
-            return any(_encodes(part, within, kinds) for part in parts)
-    if origin is Annotated:
-        return any(
-            isinstance(item, kinds) for item in annotation.__metadata__
-        ) or _encodes(annotation.__origin__, seen, kinds)
-    if origin is Literal:
-        return False
-    if typing.is_typeddict(annotation) or _is_named_tuple(annotation):
-        if annotation in seen:
-            return False
-        return any(
-            _encodes(hint, (*seen, annotation), kinds)
-            for hint in _hints(annotation).values()
-        )
-    return any(_encodes(arg, seen, kinds) for arg in typing.get_args(annotation))
+    for part in _types_within(annotation, prune=_is_instance_class):
+        if part is Json:
+            if Json in kinds:
+                return True
+        elif typing.get_origin(part) is Annotated and any(
+            isinstance(item, kinds) for item in part.__metadata__
+        ):
+            return True
+    return False
 
 
 def _admits(annotation: Any, value: Any) -> bool:
@@ -589,9 +848,8 @@ def _plain(value: Any) -> Any:
         return {_plain(key): _plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_plain(item) for item in value]
-    if isinstance(value, _SecretBase):
-        return _plain(value.get_secret_value())
-    return value
+    unwrapped = unwrap_secret(value)
+    return value if unwrapped is value else _plain(unwrapped)
 
 
 def _input_key(cls: type[BaseModel], name: str, field: FieldInfo) -> str:

@@ -31,8 +31,35 @@ naming the fix.
 
 `ferro._body.held_values` is the one reader:
 
-- Only the fields the body's class declares are read; a key it allows as an
-  extra never reaches the row.
+- A set field the body's DTO does not list is refused, naming the fields it
+  lists: a key the class took as an extra, or a field a subclass of a
+  generated DTO adds (the DTO is the class in the MRO that defines
+  `__ferro_dto__` itself, found with no resolve).
+- A nested model or dataclass instance the model refuses as one of
+  another class is refused as the reader's own `TypeError`, naming the
+  field, where in it, the column's own class or a mapping as the fix. The
+  reader does not predict which classes a type takes (a mapping, a
+  `from_attributes` model, a before-validator, a nested field's own class
+  all take more than the type names). It hands the value over, and when
+  every entry of `patch`'s `ValidationError` is of type `model_type` or
+  `dataclass_type` with the very object the body held as its `input`,
+  `refuse_foreign_instance` turns it into the refusal; otherwise the
+  model's error stands, whole. One entry alone proves nothing: a union
+  reports it for each member the instance is not, also when another member
+  is its class and refused it for another reason, which leaves an entry of
+  another type. So a foreign instance that arrives beside another error
+  shows the model's error first, and the refusal once that error is gone.
+  A foreign nested instance in a union that also has a non-class member
+  (`Shade | int`, `Shade | list[int]`) gets the model's own
+  `ValidationError`, because Pydantic reports that member's entry too and
+  the reader translates only when every entry is a foreign-instance entry. `from_dto` needs no such step: a generated write
+  DTO checks each field with the column's own type, so the guard refuses a
+  foreign instance first.
+- **Gotcha: a prediction from the type misses.** Walking the column's type
+  for the classes it takes refused a mapping holding the column class's own
+  field class, a model under an `Any` field and a `list[dict]`, and missed
+  a `deque`. Pydantic's error entries (the same on 2.12.0 and 2.12.5) give
+  the exact answer at the exact location, in every container and union.
 - `ENCODED = (Json, EncodedBytes, EncodedStr)` is the closed list. A type
   holding none of them is handed over as held, a nested model as the
   instance it is. Otherwise `_input` walks the type beside the value and
@@ -71,13 +98,30 @@ naming the fix.
   changed. A Decimal signalling NaN raises on `==`; `compare_total` decides
   it.
 - A value that contains itself is refused, naming a value without the loop.
+- **One answer to "which types sit inside this type".** `_components` gives
+  a type's direct parts: `Annotated`'s base, a generic's arguments, an
+  alias's value, the fields of a dataclass, TypedDict, NamedTuple or model,
+  and `Any` for a container with no arguments. `_types_within` walks them,
+  remembering only classes and aliases, as the objects themselves. The
+  encoded-type check and the iterator scan read it, each decided once per
+  class. Gotcha: a memo of visited types kept
+  by `id()` skips a later type that reuses a freed address (a class's field
+  hints are fresh objects), so the answer, and the cache holding it, can be
+  wrong. `tests/test_type_shapes.py` runs one list of shapes over every
+  walk of a column's type.
 - An iterator (`Iterable[int]` holds a `ValidatorIterator`) anywhere in the
   value (a list item, a union member, a nested model's field) is refused
   before the check, since checking it would consume it: declare the column
-  as a `list`. A value `copy.deepcopy` cannot copy is refused naming
-  `__deepcopy__`.
+  as a `list`. The value is scanned only where its type could hold one (an
+  `Iterable`, `Any`, a type variable, or a type the walk cannot read),
+  decided once per body class. A value `copy.deepcopy` cannot copy is
+  refused naming `__deepcopy__`.
+- The check takes a plain `True` from `==` as the same value, and walks
+  item by item only otherwise, to decide a NaN, a non-bool answer or a
+  raising `==`, and to name the reason.
 - A refusal names the model, the field and the type, never the value: a
-  body can hold a secret or a hash.
+  body can hold a secret or a hash. None is chained to the error it
+  replaces, since a `ValidationError`'s text carries the input.
 - `from_dto` keys each value as the model's own validation reads it
   (`model_input`), so a column with a `validation_alias` takes its value;
   one read from an `AliasPath` is refused naming a single key or
@@ -108,9 +152,18 @@ pays for the extra validation alone, and a nested model pays for its copy:
 | Body | `from_dto` | `patch` |
 | --- | --- | --- |
 | three plain columns, dump reader | 3.2 µs | 4.9 µs |
-| three plain columns, this reader | 5.2 µs | 8.4 µs |
+| three plain columns, this reader | 4.6 µs | 6.1 µs |
 | a nested model and a list, dump reader | 7.5 µs | 9.7 µs |
-| a nested model and a list, this reader | 15.5 µs | 18.0 µs |
+| a nested model and a list, this reader | 9.5 µs | 11.1 µs |
+
+A large body pays per item for the copy and the second validation. Measured
+the same way, best of three, `from_dto` only (the constructor alone takes
+7 ms and under 0.1 ms):
+
+| Body | before the scan and `==` were narrowed | now |
+| --- | --- | --- |
+| a `list[str]` column of 1,000,000 items | 474 ms | 43 ms |
+| an `Any` column of 100,000 small dicts | 180 ms | 130 ms |
 
 ## When to apply
 
