@@ -198,7 +198,7 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "Notes on the Engine"}'
         )
-        article = await Article.create(**body.model_dump())
+        article = await Article.create(**body.model_dump(by_alias=True))
         assert (article.id, article.summary) == (1, None)
         # --8<-- [end:write]
 
@@ -206,7 +206,7 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "On tags", "tags": "engines,history"}'
         )
-        tagged = Article(**body.model_dump())
+        tagged = Article(**body.model_dump(by_alias=True))
         assert body.tags == ["engines", "history"]
         assert tagged.tags == ["engines", "history"]
         schema = ArticleWrite.model_json_schema()["properties"]["tags"]

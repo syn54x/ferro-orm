@@ -119,7 +119,7 @@ A write DTO takes a body a client sends to make a row. Each field is required or
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-`body.model_dump()` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+`body.model_dump(by_alias=True)` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. Dump by alias: a column that holds a Pydantic model whose fields have aliases reads them back only under those aliases, and a column with an alias is read the same way, so a plain `model_dump()` can be refused for a value the client sent correctly. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"
