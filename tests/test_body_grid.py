@@ -446,3 +446,60 @@ def test_a_body_read_by_what_it_holds_rebuilds_the_models_row(case, how, op):
     got, detail = outcome(case, how, op)
 
     assert got == ("refused" if case in REFUSED else "ok"), detail
+
+
+def masked(value: Any) -> str:
+    return "masked"
+
+
+OUTPUT_RULES: dict[str, Any] = {
+    "exclude": True,
+    "exclude_if": lambda value: True,
+    "serialization_alias": "vee",
+}
+"""The `Field()` arguments that shape only how the model sends a column out."""
+
+
+@pytest.mark.parametrize("op", ["from_dto", "patch"])
+@pytest.mark.parametrize("how", ["python", "json"])
+@pytest.mark.parametrize("case", CASES)
+def test_a_columns_output_rules_change_neither_its_dtos_dump_nor_the_row(case, how, op):
+    """The two DTO contracts, side by side, over every case of the grid.
+
+    (i) A write or update DTO's own dump holds what the client sent: a
+    column's serializer, `exclude`, `exclude_if` and `serialization_alias`
+    are output rules, so its DTO dumps as the same column without them.
+    (ii) The row `from_dto` and `patch` build equals the constructor's.
+    """
+    annotation, create, change, field = CASES[case]
+    sent = create if op == "from_dto" else change
+    _, PlainWrite, PlainUpdate = declare(annotation, field)
+    reset()
+    Row, RowWrite, RowUpdate = declare(
+        Annotated[annotation, PlainSerializer(masked)], {**field, **OUTPUT_RULES}
+    )
+    plain_dto, dto = (
+        (PlainWrite, RowWrite) if op == "from_dto" else (PlainUpdate, RowUpdate)
+    )
+    try:
+        plain = validated(plain_dto, {"v": sent}, how)
+    except ValidationError:
+        with pytest.raises(ValidationError):
+            validated(dto, {"v": sent}, how)
+        return
+    body = validated(dto, {"v": sent}, how)
+
+    assert body.model_dump() == plain.model_dump()
+    assert body.model_dump(by_alias=True) == plain.model_dump(by_alias=True)
+    if case in REFUSED:
+        return
+    oracle = Row(id=1, v=sent).v
+    if op == "from_dto":
+        assert Row.from_dto(body).v == oracle
+    else:
+        try:
+            row = Row(id=1, v=create)
+        except ValidationError:
+            row = Row(id=1, v={"kind": "dog"})
+        row.patch(body)
+        assert row.v == oracle
