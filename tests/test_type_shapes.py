@@ -15,7 +15,13 @@ from typing import Annotated, Any, Callable, NamedTuple, TypedDict
 
 import pydantic.dataclasses
 import pytest
-from pydantic import AfterValidator, Base64Bytes, BaseModel, create_model
+from pydantic import (
+    AfterValidator,
+    Base64Bytes,
+    BaseModel,
+    ValidationError,
+    create_model,
+)
 
 from ferro import Field, Model, Update, Write, clear_registry, reset_engine
 from ferro.dto import DtoRefusal, column, config, update_column
@@ -184,7 +190,9 @@ class ShadeIn(BaseModel, frozen=True):
     color: str
 
 
-@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize(
+    "shape", [shape for shape in SHAPES if shape != "union-member"]
+)
 def test_a_nested_class_the_column_does_not_take_is_refused_in_every_shape(shape):
     around, spell, _ = SHAPES[shape]
     Row = declare(around(Shade))
@@ -196,3 +204,15 @@ def test_a_nested_class_the_column_does_not_take_is_refused_in_every_shape(shape
         row.patch(body)
 
     assert "a class Row.v's type does not take" in str(refused.value)
+
+
+def test_the_stated_boundary_the_union_member_shape_keeps_the_models_own_error():
+    """`Shade | int`: Pydantic reports the `int` member's entry too, so the model's error stands."""
+    around, spell, _ = SHAPES["union-member"]
+    Row = declare(around(Shade))
+    Hand = create_model("Hand", v=(around(ShadeIn) | None, None))
+    body = Hand.model_validate({"v": spell({"color": "red"})})
+    row = Row(id=1, v=spell({"color": "blue"}))
+
+    with pytest.raises(ValidationError):
+        row.patch(body)

@@ -190,8 +190,18 @@ def refuse_foreign_instance(
     The body hands a nested model or dataclass over as the instance it is,
     and Pydantic takes an instance only of the class a field declares, so the
     model would refuse it with an error that reads as the client's mistake.
-    An entry counts only when its `input` is the very object the body held;
-    every other error is left as it is.
+    The refusal is raised only when every entry of `error` is such an
+    instance: a `model_type` or `dataclass_type` entry whose `input` is the
+    very object the body held. A union reports that entry for each member the
+    instance is not, so one entry alone does not say no member took it; a
+    member that took its class and refused it for another reason leaves an
+    entry of another type, and the model's error then stands, whole. So a
+    foreign instance that arrives beside another error shows the model's
+    error first, and this refusal once that error is gone. A foreign nested
+    instance in a union that also has a non-class member (`Shade | int`,
+    `Shade | list[int]`) gets the model's own `ValidationError`, because
+    Pydantic reports that member's entry too and the reader translates only
+    when every entry is a foreign-instance entry.
 
     Args:
         error: What the model raised validating `values`.
@@ -201,14 +211,17 @@ def refuse_foreign_instance(
         by: The call, as a refusal names it.
 
     Raises:
-        TypeError: An entry of `error` is such an instance; the message names
-            the field, where in it, the class and the two fixes, never the
-            value.
+        TypeError: Every entry of `error` is such an instance; the message
+            names the field, where in it, the class and the two fixes, never
+            the value.
     """
     held = {id(item) for item in _instances(values.values())}
-    for entry in error.errors(include_url=False):
-        if entry["type"] not in _INSTANCE_TYPES or id(entry["input"]) not in held:
-            continue
+    entries = error.errors(include_url=False)
+    if all(
+        entry["type"] in _INSTANCE_TYPES and id(entry["input"]) in held
+        for entry in entries
+    ):
+        entry = entries[0]
         loc = entry["loc"]
         name = _field_named(model, loc[0]) if loc else ""
         where = ".".join(str(part) for part in loc)

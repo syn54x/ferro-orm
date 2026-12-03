@@ -18,6 +18,8 @@ from typing import Annotated, Any
 import pytest
 from pydantic import (
     AfterValidator,
+    ConfigDict,
+    ValidationError,
     AliasPath,
     Base64Bytes,
     BaseModel,
@@ -771,9 +773,8 @@ class Copied(BaseModel):
             {"k": ShadeIn(color="r")},
             "ShadeIn",
         ),
-        (Shade | int, ShadeIn | int | None, ShadeIn(color="red"), "ShadeIn"),
     ],
-    ids=["model", "dataclass", "in-a-list", "in-a-dict", "in-a-union"],
+    ids=["model", "dataclass", "in-a-list", "in-a-dict"],
 )
 def test_a_nested_value_of_a_class_the_column_does_not_take_is_refused_naming_the_fix(
     column, body_type, held, shown
@@ -986,3 +987,122 @@ def test_a_value_the_model_takes_is_patched_as_the_constructor_stores_it(
 
     assert row.patch(Hand(shade=held)) == {"shade"}
     assert row.shade == Lamp(id=1, shade=held).shade
+
+
+class Cat(BaseModel):
+    name: str
+
+
+def small(dog: "Dog") -> "Dog":
+    if dog.weight > 10:
+        raise ValueError("too heavy")
+    return dog
+
+
+class Dog(BaseModel):
+    name: str
+    weight: int = 1
+
+
+class Strict(BaseModel):
+    """A class that validates an instance of itself again."""
+
+    model_config = ConfigDict(revalidate_instances="always")
+
+    name: str
+
+
+def test_a_foreign_instance_no_union_member_takes_is_refused_naming_the_fix():
+    class Kennel(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        pet: Cat | Dog | None = None
+
+    Hand = create_model("Hand", pet=(ShadeIn | None, None))
+
+    with pytest.raises(TypeError) as refused:
+        Kennel(id=1).patch(Hand(pet=ShadeIn(color="red")))
+
+    assert "it holds a ShadeIn at pet." in str(refused.value)
+    assert str(refused.value).endswith("or pass patch a mapping.")
+
+
+def kennel(annotation: Any) -> type[Model]:
+    return type(
+        "Kennel",
+        (Model,),
+        {
+            "__module__": __name__,
+            "__annotations__": {"id": int | None, "pet": annotation | None},
+            "id": Field(default=None, primary_key=True),
+            "pet": None,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("column", "body_type", "held"),
+    [
+        (
+            Cat | Annotated[Dog, AfterValidator(small)],
+            Cat | Dog,
+            Dog(name="a", weight=50),
+        ),
+        (
+            list[Cat] | list[Dog],
+            list[Dog | dict[str, Any]],
+            [Dog(name="a"), {"name": 3}],
+        ),
+        (Strict, Any, Strict.model_construct(name=3)),
+    ],
+    ids=[
+        "its-class-refuses-it-for-another-reason",
+        "another-item-is-bad",
+        "revalidated-content-is-bad",
+    ],
+)
+def test_a_value_the_model_refuses_for_another_reason_keeps_the_models_own_error(
+    column, body_type, held
+):
+    Kennel = kennel(column)
+    Hand = create_model("Hand", pet=(body_type | None, None))
+    body = Hand.model_construct(pet=held, _fields_set={"pet"})
+
+    with pytest.raises(ValidationError) as refused:
+        Kennel(id=1).patch(body)
+
+    with pytest.raises(ValidationError) as constructed:
+        Kennel(id=1, pet=held)
+    assert [(e["type"], e["loc"][1:]) for e in refused.value.errors()] == [
+        (e["type"], e["loc"][1:]) for e in constructed.value.errors()
+    ]
+
+
+def test_a_foreign_instance_beside_another_bad_value_keeps_the_models_own_error():
+    class Lamp(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        shade: Shade | None = None
+        watts: int = 0
+
+    Hand = create_model("Hand", shade=(ShadeIn | None, None), watts=(Any, 0))
+
+    with pytest.raises(ValidationError) as refused:
+        Lamp(id=1).patch(Hand(shade=ShadeIn(color="red"), watts="many"))
+
+    assert {e["type"] for e in refused.value.errors()} == {"model_type", "int_parsing"}
+
+
+@pytest.mark.parametrize(
+    "column", [Shade | int, Shade | list[int]], ids=["scalar-member", "list-member"]
+)
+def test_the_stated_boundary_a_union_with_a_non_class_member_keeps_the_models_own_error(
+    column,
+):
+    # Pydantic reports the non-class member's entry too, so not every entry
+    # is a foreign-instance entry, and the reader leaves the error as it is.
+    Kennel = kennel(column)
+    Hand = create_model("Hand", pet=(ShadeIn | None, None))
+
+    with pytest.raises(ValidationError) as refused:
+        Kennel(id=1).patch(Hand(pet=ShadeIn(color="red")))
+
+    assert "model_type" in {e["type"] for e in refused.value.errors()}

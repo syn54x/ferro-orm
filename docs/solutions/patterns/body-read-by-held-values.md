@@ -41,10 +41,18 @@ naming the fix.
   reader does not predict which classes a type takes (a mapping, a
   `from_attributes` model, a before-validator, a nested field's own class
   all take more than the type names). It hands the value over, and when
-  `patch`'s validation fails with an entry of type `model_type` or
-  `dataclass_type` whose `input` is the very object the body held,
-  `refuse_foreign_instance` turns it into the refusal. Every other model
-  error stays as it is. `from_dto` needs no such step: a generated write
+  every entry of `patch`'s `ValidationError` is of type `model_type` or
+  `dataclass_type` with the very object the body held as its `input`,
+  `refuse_foreign_instance` turns it into the refusal; otherwise the
+  model's error stands, whole. One entry alone proves nothing: a union
+  reports it for each member the instance is not, also when another member
+  is its class and refused it for another reason, which leaves an entry of
+  another type. So a foreign instance that arrives beside another error
+  shows the model's error first, and the refusal once that error is gone.
+  A foreign nested instance in a union that also has a non-class member
+  (`Shade | int`, `Shade | list[int]`) gets the model's own
+  `ValidationError`, because Pydantic reports that member's entry too and
+  the reader translates only when every entry is a foreign-instance entry. `from_dto` needs no such step: a generated write
   DTO checks each field with the column's own type, so the guard refuses a
   foreign instance first.
 - **Gotcha: a prediction from the type misses.** Walking the column's type
