@@ -198,7 +198,8 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "Notes on the Engine"}'
         )
-        article = await Article.create(**body.model_dump(by_alias=True))
+        article = Article.from_dto(body)
+        await article.save()
         assert (article.id, article.summary) == (1, None)
         # --8<-- [end:write]
 
@@ -206,7 +207,7 @@ async def demo() -> None:
         body = ArticleWrite.model_validate_json(
             '{"author_id": 1, "title": "On tags", "tags": "engines,history"}'
         )
-        tagged = Article(**body.model_dump(by_alias=True))
+        tagged = Article.from_dto(body)
         assert body.tags == ["engines", "history"]
         assert tagged.tags == ["engines", "history"]
         schema = ArticleWrite.model_json_schema()["properties"]["tags"]
@@ -218,20 +219,27 @@ async def demo() -> None:
             return text + "!"
 
         class Note(Model):
+            __ferro_dtos__ = {
+                "NoteWrite": Write(lambda note: (note.text,)),
+                "NoteUpdate": Update(lambda note: (note.text,)),
+            }
+
             id: Annotated[int | None, Field(primary_key=True)] = None
             text: Annotated[str, AfterValidator(exclaim)] = ""
 
         class NoteWrite(BaseModel):
             model_config = config(Note, extra="forbid")
+            __ferro_dto__ = (Note, "NoteWrite")
 
             text: str = column(Note, "text")
 
         class NoteUpdate(BaseModel):
             model_config = config(Note, extra="forbid")
+            __ferro_dto__ = (Note, "NoteUpdate")
 
             text: str | None = update_column(Note, "text")
 
-        print(Note(**NoteWrite(text="hi").model_dump()).text)
+        print(Note.from_dto(NoteWrite(text="hi")).text)
         note = Note(id=1)
         note.patch(NoteUpdate(text="hi"))
         print(note.text)

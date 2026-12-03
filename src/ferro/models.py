@@ -1025,8 +1025,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         Args:
             sent: Column names mapped to their new values, or a Pydantic
                 object, such as an update DTO, whose fields that were set are
-                sent as its round-trip dump, by field name, as
-                `Model(**body.model_dump(by_alias=True))` reads a body.
+                read as [`from_dto`][ferro.Model.from_dto] reads a write DTO:
+                each value spelled as its own type reads it back, each key
+                mapped back to the body's field name.
 
         Returns:
             The names sent, fit to pass as `save(only=...)`.

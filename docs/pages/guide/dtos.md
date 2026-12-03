@@ -113,13 +113,13 @@ The examples below import the generated classes from `blog.models_dtos`.
 
 ### Write DTOs
 
-A write DTO takes a body a client sends to make a row. Each field is required or defaulted as the model declares it, and a field the DTO does not list is refused. The body below leaves `summary` out, which defaults to `None`:
+A write DTO takes a body a client sends to make a row. Each field is required or defaulted as the model declares it, and a field the DTO does not list is refused. [`Model.from_dto`][ferro.Model.from_dto] builds the unsaved row from the body, and `save()` writes it. The body below leaves `summary` out, which defaults to `None`:
 
 ```python
 --8<-- "docs/examples/dtos.py:write"
 ```
 
-`body.model_dump(by_alias=True)` holds exactly the listed fields, so `Article.create()` gets nothing the client was not allowed to send. Dump by alias: a column that holds a Pydantic model whose fields have aliases reads them back only under those aliases, and a column with an alias is read the same way, so a plain `model_dump()` can be refused for a value the client sent correctly. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
+`from_dto` reads only the fields the client set, so the row gets nothing the client was not allowed to send. It reads each value as the column's own type reads it back (a `Json[...]` column, a `Base64Bytes` one, a nested model whose fields have aliases), whatever alias settings the DTO's own config adds, which no single `model_dump(...)` call does for every body. It takes this model's own write DTOs: another model's, a read or an update DTO is refused, naming what to pass. A body that sets `id`, which `ArticleWrite` does not list, is refused with the field's name:
 
 ```python
 --8<-- "docs/examples/dtos.py:write-refused"
