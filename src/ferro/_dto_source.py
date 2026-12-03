@@ -49,6 +49,7 @@ from .dto import (
     Dto,
     DtoNested,
     DtoRefusal,
+    _spelled,
     module_dtos,
 )
 
@@ -548,7 +549,7 @@ class _Imports:
         except _Unwritable as unwritable:
             raise DtoRefusal(
                 f"{where}: ferro dto sync cannot write {what} "
-                f"{_shown(annotation if shown is None else shown)} as source, "
+                f"{_spelled(annotation if shown is None else shown)} as source, "
                 f"since {unwritable.reason}; "
                 f"{unwritable.fix}"
             ) from None
@@ -634,13 +635,6 @@ def _public_module(module: str, name: str, owner: object) -> str:
 def _import_order(line: str) -> tuple[str, str]:
     module = line.split()[1]
     return (module, line)
-
-
-def _shown(annotation: Any) -> str:
-    """A type as a person wrote it: `list[...]` in full, a class by its name."""
-    if typing.get_origin(annotation) is None and isinstance(annotation, type):
-        return annotation.__name__
-    return repr(annotation).replace("typing.", "")
 
 
 class _Unwritable(Exception):

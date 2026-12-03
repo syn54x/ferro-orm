@@ -21,6 +21,7 @@ import difflib
 import importlib
 import inspect
 import keyword
+import re
 import sys
 import types
 import typing
@@ -1010,14 +1011,27 @@ _FIELD_ATTRIBUTES = tuple(
 """Every `Field()` argument a `FieldInfo` keeps as an attribute: its default, alias, title and the rest."""
 
 
+_OUTPUT_ATTRIBUTES = frozenset({"serialization_alias", "exclude", "exclude_if"})
+"""The `Field()` arguments that shape only how a model sends a value out.
+
+A write or update field leaves them behind, so `body.model_dump()` holds
+what the client sent and rebuilds the row through `Model(**...)` or
+`patch()`. A read field keeps them, so it sends a row as the model does.
+"""
+
+
 def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> FieldInfo:
-    """A new `FieldInfo` with `declared`'s attributes, `settings` over them, and `metadata`.
+    """A new write or update `FieldInfo`: `declared`'s attributes but its output ones, `settings` over them, and `metadata`.
 
     It is built through `Field()` and `FieldInfo.from_annotation`, never by
     assigning onto a copy: a copy's assigned default is lost on some
     Pydantic versions when the DTO class is built.
     """
-    attributes = {name: getattr(declared, name) for name in _FIELD_ATTRIBUTES}
+    attributes = {
+        name: getattr(declared, name)
+        for name in _FIELD_ATTRIBUTES
+        if name not in _OUTPUT_ATTRIBUTES
+    }
     # Typed Any: from_annotation reads an Annotated form, though its
     # signature says type[Any].
     annotated: Any = Annotated[
@@ -1134,17 +1148,19 @@ def read_column(model: type[Model], name: str) -> Any:
     "name")]`, so the field checks the column's type with every constraint
     and validator left behind, at any depth, and the key without `None`: a
     read DTO checks types only, and a row saved before a rule was added
-    still reads. Each serializer stays where it sat, and a field the model
-    sends through a `@field_serializer` is sent through it, so the value is
-    sent the way the model sends it.
+    still reads. Each serializer stays where it sat, a field the model
+    sends through a `@field_serializer` is sent through it, and the field
+    keeps the model field's output settings (`exclude`, `exclude_if`,
+    `serialization_alias`), so a row is sent the way the model sends it: a
+    column the model excludes is read and never sent.
 
     Args:
         model: The model that declares the field.
         name: The field's name on the model.
 
     Returns:
-        An `Annotated` item that gives the field its type, whatever type
-            the class prints.
+        A required `FieldInfo` holding the model field's output settings,
+            whose type is the read type, whatever type the class prints.
 
     Raises:
         KeyError: `model` has no field called `name`.
@@ -1175,7 +1191,14 @@ def read_column(model: type[Model], name: str) -> Any:
         assert InvoiceRead(total=Decimal("-1")).model_dump() == {"total": "-1"}
         ```
     """
-    return _Runtime(_read_runtime(model, name))
+    declared = model.model_fields[name]
+    output = {name: getattr(declared, name) for name in _OUTPUT_ATTRIBUTES}
+    # Typed Any: from_annotation reads an Annotated form, though its
+    # signature says type[Any].
+    annotated: Any = Annotated[
+        Any, _Runtime(_read_runtime(model, name)), PydanticField(**output)
+    ]
+    return FieldInfo.from_annotation(annotated)
 
 
 def _carried_serializer(model: type[Model], name: str) -> str | None:
@@ -1487,9 +1510,6 @@ def _without_none(annotation: Any, where: str) -> Any:
 _CONTAINERS = (list, tuple, dict)
 """The generic classes a walk rebuilds with an item left behind inside, each one the DTO grid proves."""
 
-_ALIAS_DEPTH = 32
-"""How many `type` aliases deep a walk spells out before it refuses the type."""
-
 
 @dataclass
 class _Walk:
@@ -1566,19 +1586,10 @@ class _Walk:
         if annotation in inside:
             self.recursed.append(annotation)
             return annotation
-        if len(inside) >= _ALIAS_DEPTH:
-            raise DtoRefusal(
-                f"{self.where}: the column's type nests type aliases more than "
-                f"{_ALIAS_DEPTH} deep at {alias.__name__}, each given new "
-                f"arguments, so {self.named} cannot spell it out; spell the type "
-                "out on the field"
-            )
         before = self.changed
         within = (*inside, annotation)
         params = alias.__type_params__
-        if len(args) != len(params) or not all(
-            isinstance(param, typing.TypeVar) for param in params
-        ):
+        if not _spells_out(alias, args):
             defaults = [param.__default__ for param in params if param.has_default()]
             for part in (alias.__value__, *args, *defaults):
                 self(part, within)
@@ -1601,9 +1612,21 @@ class _Walk:
         return walked
 
 
+_ADDRESS = re.compile(
+    r"<(?:function|built-in function|method) ([^\s>]+) at 0x[0-9a-f]+>"
+)
+"""A function's `repr`, which carries its address in memory."""
+
+
 def _spelled(annotation: Any) -> str:
-    """A type as a person wrote it, for a refusal."""
-    return repr(annotation).replace("typing.", "")
+    """A type as a person wrote it, for a refusal: the same text on every run.
+
+    A function in an `Annotated` item is spelled by its qualified name, not
+    by the `repr` that carries its address.
+    """
+    if typing.get_origin(annotation) is None and isinstance(annotation, type):
+        return annotation.__name__
+    return _ADDRESS.sub(r"\1", repr(annotation).replace("typing.", ""))
 
 
 def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...]]:
@@ -1614,6 +1637,14 @@ def _alias(annotation: Any) -> tuple[typing.TypeAliasType | None, tuple[Any, ...
     if isinstance(origin, typing.TypeAliasType):
         return origin, typing.get_args(annotation)
     return None, ()
+
+
+def _spells_out(alias: typing.TypeAliasType, args: tuple[Any, ...]) -> bool:
+    """Whether each of the alias's parameters is a plain type variable given its own argument."""
+    params = alias.__type_params__
+    return len(args) == len(params) and all(
+        isinstance(param, typing.TypeVar) for param in params
+    )
 
 
 def _expand(
@@ -1633,9 +1664,7 @@ def _expand(
     params = alias.__type_params__
     if not params:
         return value
-    if len(args) != len(params) or not all(
-        isinstance(param, typing.TypeVar) for param in params
-    ):
+    if not _spells_out(alias, args):
         names = ", ".join(param.__name__ for param in params)
         raise DtoRefusal(
             f"{where}: the type alias {alias.__name__}[{names}] is given "

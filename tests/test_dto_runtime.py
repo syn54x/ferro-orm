@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from ferro.dto import DtoRefusal, _Walk
 from tests.conftest import write_source
 from tests.test_cli_dto_sync import sync
 
@@ -239,22 +238,109 @@ def test_a_model_over_an_alias_whose_recursion_changes_its_arguments_cannot_be_d
         sys.modules.pop("nested", None)
 
 
-def test_the_walk_refuses_an_alias_nested_past_its_depth_naming_the_fix():
-    type Nest[T] = list[Nest[list[T]]] | T
-    walk = _Walk(
-        "Lamp.nest",
-        keep=lambda item: None,
-        left="a constraint or validator",
-        named="a read DTO",
-        fix="check the rule in a field validator on the model",
+def _chain(depth: int) -> str:
+    """A models module whose column names a chain of `depth` aliases over a constraint."""
+    aliases = "\n".join(f"type A{level} = A{level + 1}" for level in range(depth))
+    return f"""
+from typing import Annotated
+
+from annotated_types import MaxLen
+
+from ferro import Field, Model, Read, Write
+
+{aliases}
+type A{depth} = Annotated[str, MaxLen(3)]
+
+
+class Lamp(Model):
+    __ferro_dtos__ = {{
+        "LampRead": Read(lambda lamp: (lamp.title,)),
+        "LampWrite": Write(lambda lamp: (lamp.title,)),
+    }}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: A0 = ""
+"""
+
+
+def test_a_long_chain_of_aliases_reads_without_its_constraint_and_writes_with_it(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    models, dtos = synced(project, capsys, _chain(40))
+
+    (read,) = models.Lamp.dtos()["LampRead"].columns
+
+    assert read.runtime_type is str
+    assert (
+        dtos.LampRead.model_validate(models.Lamp.model_construct(title="long")).title
+        == "long"
+    )
+    with pytest.raises(ValidationError, match="at most 3"):
+        dtos.LampWrite(title="long")
+    assert (
+        '    title: Annotated[A0, read_column(Lamp, "title")]\n'
+        in (project / "lamps_dtos.py").read_text()
     )
 
-    with pytest.raises(DtoRefusal) as refused:
-        walk(Nest[int])
 
-    assert "Lamp.nest" in str(refused.value)
-    assert "more than 32 deep at Nest" in str(refused.value)
-    assert "spell the type out on the field" in str(refused.value)
+OUTPUT_SETTINGS = """
+from ferro import Field, Model, Read, Update, Write
+
+
+class Lamp(Model):
+    __ferro_dtos__ = {
+        "LampWrite": Write(lambda lamp: (lamp.note, lamp.label, lamp.code)),
+        "LampUpdate": Update(lambda lamp: (lamp.note, lamp.label, lamp.code)),
+        "LampRead": Read(lambda lamp: (lamp.id, lamp.note, lamp.label, lamp.code)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    note: str = Field(default="unset", exclude=True)
+    label: str = Field(default="unset", exclude_if=lambda label: label == "hidden")
+    code: str = Field(default="unset", serialization_alias="kode")
+"""
+"""Each column carries a setting that shapes the model's output alone."""
+
+SENT = {"note": "sent", "label": "hidden", "code": "sent"}
+
+
+def test_a_write_dtos_dump_rebuilds_the_row_whatever_the_columns_output_settings(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    models, dtos = synced(project, capsys, OUTPUT_SETTINGS)
+    body = dtos.LampWrite(**SENT)
+
+    for dumped in (body.model_dump(), body.model_dump(by_alias=True)):
+        lamp = models.Lamp(**dumped)
+        assert (lamp.note, lamp.label, lamp.code) == ("sent", "hidden", "sent")
+
+
+@pytest.mark.parametrize("as_dto", [True, False], ids=["dto", "its-dump"])
+def test_an_update_dto_patches_a_column_whose_output_the_model_shapes(
+    project: Path, capsys: pytest.CaptureFixture[str], as_dto: bool
+):
+    models, dtos = synced(project, capsys, OUTPUT_SETTINGS)
+    lamp = models.Lamp(id=1)
+    body = dtos.LampUpdate(**SENT)
+
+    sent = lamp.patch(body if as_dto else body.model_dump(exclude_unset=True))
+
+    assert sent == {"note", "label", "code"}
+    assert (lamp.note, lamp.label, lamp.code) == ("sent", "hidden", "sent")
+
+
+def test_a_read_dto_shapes_its_output_as_the_model_does(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    models, dtos = synced(project, capsys, OUTPUT_SETTINGS)
+    lamp = models.Lamp(id=1, **SENT)
+
+    read = dtos.LampRead.model_validate(lamp)
+
+    assert (read.note, read.label, read.code) == ("sent", "hidden", "sent")
+    assert read.model_dump() == lamp.model_dump() == {"id": 1, "code": "sent"}
+    assert read.model_dump(by_alias=True) == lamp.model_dump(by_alias=True)
+    assert read.model_dump_json(by_alias=True) == '{"id":1,"kode":"sent"}'
 
 
 WRITTEN_BEFORE = """\
@@ -410,3 +496,46 @@ def test_the_runtime_type_of_a_write_field_is_the_columns_own_object_without_a_s
         for item in models.Lamp.model_fields["title"].metadata
         if type(item).__name__ != "FerroField"
     )
+
+
+OUTSIDE_THE_LIST = """
+from typing import Annotated
+
+from pydantic import AfterValidator
+
+from ferro import Field, Model, Read
+
+
+def trimmed(tag: str) -> str:
+    return tag.strip()
+
+
+class Lamp(Model):
+    __ferro_dtos__ = {"LampRead": Read(lambda lamp: (lamp.tags,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    tags: frozenset[Annotated[str, AfterValidator(trimmed)]] = frozenset()
+"""
+
+
+def test_a_refusal_spells_a_function_by_its_name_the_same_on_every_run(
+    project: Path, capsys: pytest.CaptureFixture[str]
+):
+    from ferro import clear_registry
+    from ferro.registry import REGISTRY
+
+    said = []
+    for _ in range(2):
+        for module in ("lamps", "lamps_dtos"):
+            sys.modules.pop(module, None)
+        clear_registry()
+        REGISTRY.reset_for_test()
+        write_source(project / "lamps.py", OUTSIDE_THE_LIST)
+        code, _, err = sync(capsys)
+        assert code == 1, err
+        said.append(err)
+
+    assert said[0] == said[1]
+    assert "AfterValidator(func=trimmed)" in said[0]
+    assert " at 0x" not in said[0]
+    assert "inside frozenset[" in said[0] and "Lamp.tags" in said[0]
