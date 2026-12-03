@@ -834,7 +834,8 @@ def column(model: type[Model], name: str) -> Any:
     column's `Annotated` metadata, inside a `type` alias, under `| None` or
     on a container's item) and its default. A validator on the model class,
     a `@field_validator` or `@model_validator`, is a rule of the row and
-    runs on the model alone. A validator in the type that takes `info` is
+    runs on the model alone. No serializer is carried: a write DTO's dump
+    is the value it holds. A validator in the type that takes `info` is
     refused, since the DTO validates the column without the row's other
     columns. A required field uses this call inside `Annotated`, a defaulted
     one as the default.
@@ -846,13 +847,14 @@ def column(model: type[Model], name: str) -> Any:
     Returns:
         A new `FieldInfo` built from the model's field, without the
             options `Field()` keeps for the database, whose type is the
-            column's own type.
+            column's type without its serializers.
 
     Raises:
         KeyError: `model` has no field called `name`.
         DtoRefusal: A `@field_validator` over the column declares the input
-            it takes, which a DTO cannot run, or a validator in the column's
-            type takes `info`; the message names the fix.
+            it takes, which a DTO cannot run, a serializer sits where it
+            cannot be left behind, or a validator in the column's type takes
+            `info`; the message names the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -1015,11 +1017,16 @@ _FIELD_ATTRIBUTES = tuple(
 
 
 _OUTPUT_ATTRIBUTES = frozenset({"serialization_alias", "exclude", "exclude_if"})
-"""The `Field()` arguments that shape only how a model sends a value out, which a read field keeps."""
+"""The `Field()` arguments that shape only how a model sends a value out.
+
+A write or update field leaves them behind, so the body's dump holds what
+the client sent. A read field keeps them, so it sends a row as the model
+does.
+"""
 
 
 def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> FieldInfo:
-    """A new write or update `FieldInfo`: `declared`'s attributes, `settings` over them, and `metadata`.
+    """A new write or update `FieldInfo`: `declared`'s attributes but its output ones, `settings` over them, and `metadata`.
 
     It is built through `Field()` and `FieldInfo.from_annotation`, never by
     assigning onto a copy: a copy's assigned default is lost on some
@@ -1029,7 +1036,7 @@ def _rebuilt(declared: FieldInfo, metadata: list[Any], **settings: Any) -> Field
         name: getattr(declared, name)
         for name in _FIELD_ATTRIBUTES
         # The discriminator rides in the checked type (`_discriminated`).
-        if name != "discriminator"
+        if name not in _OUTPUT_ATTRIBUTES and name != "discriminator"
     }
     # Typed Any: from_annotation reads an Annotated form, though its
     # signature says type[Any].
@@ -1323,6 +1330,11 @@ def _read_item(item: Any) -> Any:
     return item
 
 
+def _write_item(item: Any) -> Any:
+    """What a write or update field keeps of one `Annotated` item: all but a serializer."""
+    return None if isinstance(item, _SERIALIZERS) else item
+
+
 class _SendsAs:
     """An `Annotated` item that sends a value as `item` does and reads it as the type alone."""
 
@@ -1389,18 +1401,21 @@ class _Runtime:
 
 
 def _write_runtime(model: type[Model], name: str) -> Any:
-    """The type a write field checks: the column's own type and metadata.
+    """The type a write field checks: the column's own type and metadata, less its serializers.
 
     A validator written in the type is part of the type and runs on the DTO
     as on the model. A validator on the model class does not, so one that
     declares the input it takes is refused: the DTO would refuse that input.
     A validator in the type that takes `info` is refused too, since the DTO
-    validates the column without the row's other columns.
+    validates the column without the row's other columns. A serializer is
+    left behind, so the DTO dumps the value it holds; the type is walked only
+    when it holds one.
 
     Raises:
         DtoRefusal: A `@field_validator` over the column declares
-            `json_schema_input_type`, or a validator in the column's type
-            takes `info`; the message names the fix.
+            `json_schema_input_type`, a serializer sits where the walk cannot
+            leave it behind, or a validator in the column's type takes
+            `info`; the message names the fix.
     """
     declared = model.model_fields[name]
     where = f"{model.__name__}.{name}"
@@ -1416,13 +1431,24 @@ def _write_runtime(model: type[Model], name: str) -> Any:
                 f"`{name}: Annotated[<type>, BeforeValidator(<function>, "
                 "json_schema_input_type=<input type>)]`"
             )
-    metadata = [item for item in declared.metadata if not isinstance(item, FerroField)]
+    kept = [item for item in declared.metadata if not isinstance(item, FerroField)]
     _refuse_info_validator(
         model,
         name,
-        Annotated[declared.annotation, *metadata] if metadata else declared.annotation,
+        Annotated[declared.annotation, *kept] if kept else declared.annotation,
     )
-    annotation = _discriminated(declared.annotation, declared)
+    walk = _Walk(
+        where,
+        keep=_write_item,
+        left="a serializer",
+        named="a write or update DTO",
+        fix=f"send the value through a @field_serializer on {model.__name__}",
+    )
+    stripped = walk(declared.annotation)
+    # A type that holds no serializer stays the model's own object, unwalked.
+    annotation = stripped if walk.changed else declared.annotation
+    metadata = [item for item in kept if not isinstance(item, _SERIALIZERS)]
+    annotation = _discriminated(annotation, declared)
     return Annotated[annotation, *metadata] if metadata else annotation
 
 
