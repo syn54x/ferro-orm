@@ -26,6 +26,7 @@ from typing import (
 
 from pydantic import (
     BaseModel,
+    Json,
     PydanticUserError,
     SecretBytes,
     SecretStr,
@@ -432,17 +433,48 @@ def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any
     return adapter, {**prop, "format": fmt}
 
 
-_cached_stored_type = lru_cache(maxsize=1024)(_build_stored_type)
+@lru_cache(maxsize=1024)
+def _cached_stored_type(
+    annotation: Any, written: str
+) -> tuple[TypeAdapter[Any], dict[str, Any]]:
+    # ``written`` keeps apart unions that compare equal with their members in
+    # another order: the adapter validates in the order written.
+    return _build_stored_type(annotation)
+
+
+def _says_what_a_field_accepts(metadata: Any) -> bool:
+    return (
+        hasattr(metadata, "json_schema_input_type")  # a validator
+        or metadata is Json
+        or isinstance(metadata, (Json, FerroField))
+    )
+
+
+def _stored_form(annotation: Any, metadata: tuple[Any, ...] = ()) -> Any:
+    """Return ``annotation`` without the metadata that says what a field accepts.
+
+    A validator and ``Json`` describe the input; ``FerroField`` holds database
+    options. What is left under ``Annotated`` (a constraint, a UUID version, a
+    declared schema) describes the stored value, in a union's members too.
+    ``metadata`` is what Pydantic moved off the annotation into the field.
+    """
+    if get_origin(annotation) is Annotated:
+        base, *inner = get_args(annotation)
+        return _stored_form(base, (*inner, *metadata))
+    if get_origin(annotation) in (Union, types.UnionType):
+        annotation = Union[tuple(_stored_form(arg) for arg in get_args(annotation))]
+    kept = tuple(m for m in metadata if not _says_what_a_field_accepts(m))
+    return Annotated[(annotation, *kept)] if kept else annotation  # ty: ignore[invalid-type-form]
 
 
 def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
     """Return the adapter and JSON schema of the type a field stores.
 
-    ``annotation`` is the field's own annotation, which holds no validator,
-    serializer or ``Json`` marker: Pydantic keeps those in the field's
-    metadata. So the schema, its local refs inlined, says what the column
-    holds, where the model's schema says what the field accepts (validation
-    side) or prints (serialization side). Its ``format`` is Ferro's own where
+    ``annotation`` is the field's stored form, which holds no validator or
+    ``Json`` marker. So the schema, its local refs inlined, says what the
+    column holds, where the model's schema says what the field accepts
+    (validation side) or prints (serialization side). Its ``format`` is
+    Ferro's own where
     the schema's is not the storage (``Decimal``, ``SecretBytes``, ``bytes``
     behind ``EncodedBytes``). Both are shared by every field with the same
     annotation and must not be mutated.
@@ -451,7 +483,7 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
         hash(annotation)
     except TypeError:  # unhashable ``Annotated`` metadata
         return _build_stored_type(annotation)
-    return _cached_stored_type(annotation)
+    return _cached_stored_type(annotation, repr(annotation))
 
 
 def _union_args(annotation: Any) -> tuple[Any, ...]:
@@ -499,7 +531,7 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
         PydanticUserError: Pydantic has no schema for a member.
     """
     members = _stored_members(annotation)
-    kinds = [_member_logical_type(member) for member in members]
+    kinds = [_logical_type(_stored_type(member)[1]) for member in members]
     if "json" in kinds:
         return "json"
     other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
@@ -512,24 +544,6 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
             "stored as JSON (a Pydantic model, a list or a dict)."
         )
     return kinds[0]
-
-
-def _member_logical_type(member: Any) -> str:
-    """Return the logical type one member of a union has as a column of its own.
-
-    The type under ``Annotated`` decides when it has a type of its own, as a
-    field's annotation does over the field's metadata: a validator beside it
-    says what the member accepts. Metadata that defines the type (a schema
-    for a class Pydantic has none for) is read when the bare type is silent.
-    """
-    if get_origin(member) is Annotated:
-        try:
-            bare = _member_logical_type(get_args(member)[0])
-        except PydanticUserError:
-            bare = "unknown"
-        if bare != "unknown":
-            return bare
-    return _logical_type(_stored_type(member)[1])
 
 
 def _logical_type(col_info: dict[str, Any]) -> str:
@@ -705,6 +719,8 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     Raises:
         TypeError: A field's ``json_schema_extra`` names a field option,
             which `Field()` declares instead.
+        TypeError: A union field's members are stored as different column
+            types, and none of them as JSON.
     """
     # By field name: an alias names the input and the `by_alias` dump, never
     # the column.
@@ -745,7 +761,11 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
 
         # The type facts come from the annotation, the type the field stores;
         # ``prop`` says what the field accepts.
-        stored_annotation = field_info.annotation if field_info is not None else ann
+        stored_annotation = (
+            _stored_form(field_info.annotation, tuple(field_info.metadata))
+            if field_info is not None
+            else ann
+        )
         adapter, type_prop, logical_type = None, prop, "unknown"
         if stored_annotation is not None:
             try:

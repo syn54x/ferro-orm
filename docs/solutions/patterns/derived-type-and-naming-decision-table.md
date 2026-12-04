@@ -63,12 +63,20 @@ side of the model's schema can say that:
   column, a `Decimal` column would be text, and a `@computed_field` would
   become a column.
 
-`build_column_specs` therefore takes the type facts from
-`TypeAdapter(field_info.annotation).json_schema()` (`_stored_type` in
-`src/ferro/columns.py`): Pydantic keeps validators, serializers and the `Json`
-marker in the field's metadata, outside the annotation. The model's schema
-still decides which fields are columns, and gives each its default and enum
-values.
+`build_column_specs` therefore takes the type facts from the schema of the
+field's **stored form** (`_stored_form` and `_stored_type` in
+`src/ferro/columns.py`): the annotation, with the metadata Pydantic moved into
+the field put back, minus what says what the field accepts (a validator, the
+`Json` marker) and Ferro's own `FerroField`. Metadata that describes the
+stored value stays, so `UUID4` (`Annotated[UUID, UuidVersion(4)]`) keeps the
+`uuid4` format and the `varchar` column it has always had, at the top of a
+field and inside `UUID4 | None` alike. The model's schema still decides which
+fields are columns, and gives each its default and enum values.
+
+Two fields may share a cached schema only when their annotations are written
+the same: `Lo | Hi == Hi | Lo` in Python, but the hydration adapter tries the
+members in the order written, so the cache key carries the annotation's
+`repr` too.
 
 Two cases follow from "the type the field stores":
 
@@ -79,8 +87,8 @@ Two cases follow from "the type the field stores":
   members stored alike share their type; members stored as different column
   types (`float | int`, `str | int`) raise `TypeError` at class definition,
   naming the two types and the fix. A member written `Annotated[T, ...]` is
-  typed as `T`, as a field is, so a validator inside a union changes nothing
-  either.
+  read in its stored form, as a field is, so a validator inside a union
+  changes nothing either.
 - **An annotation with no type of its own leaves the column to the field's
   schema.** `Any`, and a class Pydantic has no schema for, say nothing; when
   such a field has a column at all, its metadata is the type's definition

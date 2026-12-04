@@ -372,3 +372,34 @@ def test_a_union_of_members_stored_alike_is_one_column():
 
     assert JSameKind.__ferro_columns__["level"].logical_type == "string"
     assert JSameKind.__ferro_columns__["name"].logical_type == "string"
+
+
+class JLo(BaseModel):
+    x: int
+
+
+class JHi(BaseModel):
+    x: int
+
+
+class JLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pet: JLo | JHi
+
+
+class JHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pet: JHi | JLo
+
+
+@pytest.mark.asyncio
+async def test_a_union_column_hydrates_in_its_own_member_order(db_url):
+    """`JLo | JHi == JHi | JLo`, so nothing keyed on the annotation may be
+    shared between the two fields: each reads a row as its first match."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JLoFirst(id=1, pet=JHi(x=1)).save()
+        await JHiFirst(id=1, pet=JHi(x=1)).save()
+    async with ferro.engines.session():
+        assert type((await JLoFirst.get(1)).pet) is JLo
+        assert type((await JHiFirst.get(1)).pet) is JHi

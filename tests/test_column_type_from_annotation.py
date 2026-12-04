@@ -7,10 +7,13 @@ below is the JSON column the plain one is, and hydrates as a list (I-2).
 
 import json
 import re
+from datetime import UTC, datetime
 from typing import Annotated, Any
+from uuid import uuid4
 
 import pytest
 from pydantic import (
+    UUID4,
     BeforeValidator,
     GetPydanticSchema,
     Json,
@@ -125,6 +128,18 @@ class CtWallet(Model):
     label: Annotated[Any, GetPydanticSchema(lambda _, __: core_schema.str_schema())]
 
 
+class CtTicket(Model):
+    """`UUID4` keeps its version in the field's metadata, which describes the
+    stored value: the column is the one a nullable `UUID4` has."""
+
+    id: UUID4 = Field(default_factory=uuid4, primary_key=True)
+    batch: UUID4 | None = None
+    seen: (
+        Annotated[datetime, BeforeValidator(lambda v: v, json_schema_input_type=str)]
+        | None
+    ) = None
+
+
 OTHERS = [CtBefore, CtPlain, CtWrap, CtDecorated, CtJson, CtPlainNoInput]
 ALL = [CtControl, *OTHERS]
 
@@ -201,6 +216,25 @@ async def test_a_type_defined_by_its_metadata_keeps_the_schema_it_declares(db_ur
         await CtWallet(id=1, balance=Cents(250), label="main").save()
         [row] = await fetch_all('SELECT "balance", "reserve", "label" FROM "ctwallet"')
     assert (row["balance"], row["reserve"], row["label"]) == (250, None, "main")
+
+
+@pytest.mark.asyncio
+async def test_metadata_that_describes_the_stored_value_stays_in_the_column_type(
+    db_url,
+):
+    columns = CtTicket.__ferro_columns__
+    assert (columns["id"].logical_type, columns["id"].format) == ("string", "uuid4")
+    assert columns["batch"].logical_type == "string"
+    assert columns["seen"].logical_type == "datetime"
+    await ferro.connect(db_url, auto_migrate=True)
+    built = CtTicket(batch=uuid4(), seen=datetime(2026, 3, 1, 15, 0, tzinfo=UTC))
+    async with ferro.engines.session():
+        await built.save()
+    async with ferro.engines.session():
+        fetched = await CtTicket.get(built.id)
+    # A `UUID4` column is text, as before, and hydrates as the stored text.
+    assert (str(fetched.id), str(fetched.batch)) == (str(built.id), str(built.batch))
+    assert fetched.seen == built.seen
 
 
 @pytest.mark.asyncio
