@@ -267,9 +267,7 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
     generated = getattr(type(instance), "__ferro_generated__", {})
     # A computed field is Python's, not a column: excluded, its property unread.
     computed = type(instance).model_computed_fields
-    payload = stored_fields(
-        instance, exclude=set(raw) | set(generated) | set(computed)
-    )
+    payload = stored_fields(instance, exclude=set(raw) | set(generated) | set(computed))
     ordered: dict[str, Any] = {}
     for name in type(instance).model_fields:
         if name in generated:
