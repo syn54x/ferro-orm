@@ -60,6 +60,7 @@ from .metaclass import (
     prune_cached_relations,
 )
 from .query import Predicate, Query
+from .reader import ModelReader, _field_eq, build_slice
 from .state import (
     _CURRENT_TRANSACTION,
     _CURRENT_TRANSACTION_CONNECTION,
@@ -235,11 +236,6 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             f"{where}: {model} is a frozen model, whose instances never change. "
             f"Drop frozen=True from {model}'s model_config to patch its rows."
         )
-
-
-def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
-    """Build a lambda predicate for dynamic field equality without operator style."""
-    return lambda t, f=field_name, v=value: getattr(t, f) == v
 
 
 async def _transaction_or_using(
@@ -444,7 +440,7 @@ def _hydrated_returning(cls: type["Model"], returned: dict[str, Any]) -> dict[st
     return converted
 
 
-class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
+class Model(ModelReader, CheckerGeneric[K], metaclass=ModelMetaclass):
     """The base class of every Ferro model: a Pydantic model backed by a table.
 
     A subclass declares its columns as annotated fields, and its table is
@@ -1100,83 +1096,26 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         return resolve_dtos(cls)
 
     @classmethod
-    async def all(
+    def _read_query(
         cls, *, using: str | None = None, session: "Session | None" = None
-    ) -> list[Self]:
-        """Fetch every row of the model's table.
-
-        Args:
-            using: The named connection to read from. Defaults to `None`, the
-                session's connection.
-            session: The session to run in. Defaults to `None`, the session
-                opened by the enclosing `async with engines.session():`.
-
-        Returns:
-            One instance per row, in the order the database returns them.
-
-        Examples:
-            ```python {test=run prelude=reference}
-            authors = await Author.all()
-            assert sorted(author.name for author in authors) == ["Ada Lovelace", "Grace Hopper"]
-            ```
-        """
-        return await Query(cls, using=using, session=session).all()
+    ) -> Query[Self]:
+        # A model's reads return whole, tracked instances of itself.
+        return Query(cls, using=using, session=session)
 
     @classmethod
-    async def get(cls, pk: Any, *, session: "Session | None" = None) -> Self:
-        """Fetch one record by primary key.
+    def slice(cls, *columns: Any, **nested: type[ModelReader]) -> type[ModelReader]:
+        """PROTOTYPE: build a read-only class over some of this model's columns.
 
         Args:
-            pk: The primary key value to look up.
-            session: The session to run in. Defaults to `None`, the session
-                opened by the enclosing `async with engines.session():`.
+            *columns: One lambda listing columns,
+                `lambda article: (article.id, article.title)`, or column names.
+            **nested: A reader of a related model, by the forward relation's name.
 
         Returns:
-            The record whose primary key is `pk`.
-
-        Raises:
-            ModelDoesNotExist: No row has that key. Use
-                [`get_or_none`][ferro.Model.get_or_none] to get `None` instead.
-            RuntimeError: The model declares no primary key.
-
-        Examples:
-            ```python {test=run prelude=reference}
-            author = await Author.get(1)
-            assert author.name == "Ada Lovelace"
-            ```
+            A [`ModelReader`][ferro.ModelReader] whose queries select only
+                those columns.
         """
-        instance = await cls.get_or_none(pk, session=session)
-        if instance is None:
-            raise ModelDoesNotExist(cls, pk)
-        return instance
-
-    @classmethod
-    async def get_or_none(
-        cls, pk: Any, *, session: "Session | None" = None
-    ) -> Self | None:
-        """Fetch one record by primary key, or `None` when no row has it.
-
-        Args:
-            pk: The primary key value to look up.
-            session: The session to run in. Defaults to `None`, the session
-                opened by the enclosing `async with engines.session():`.
-
-        Returns:
-            The record whose primary key is `pk`, or `None`.
-
-        Raises:
-            RuntimeError: The model declares no primary key.
-
-        Examples:
-            ```python {test=run prelude=reference}
-            assert await Author.get_or_none(99) is None
-            ```
-        """
-        pk_field_name = cls.__ferro_pk__
-        if pk_field_name is None:
-            raise RuntimeError(f"Model {cls.__name__} does not define a primary key")
-
-        return await cls.where(_field_eq(pk_field_name, pk), session=session).first()
+        return build_slice(cls, columns, nested)
 
     async def refresh(
         self, *, using: str | None = None, session: "Session | None" = None
@@ -1263,35 +1202,6 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         if _unloaded.is_unloaded(self):
             await self.refresh()
         return self
-
-    @classmethod
-    def where(
-        cls, predicate: "Predicate[Self]", *, session: "Session | None" = None
-    ) -> Query[Self]:
-        """Start a query filtered by a lambda predicate.
-
-        The lambda receives a stand-in for one row; comparing its fields
-        builds the SQL condition. Name the parameter after the model, in
-        lowercase. A field name the model does not declare raises when the
-        query is built. See [Queries](../guide/queries.md#filtering-with-where).
-
-        Args:
-            predicate: A lambda that takes the row stand-in and returns a
-                condition, such as `lambda post: post.views > 1000`.
-            session: The session the query runs in. Defaults to `None`, the
-                session opened by the enclosing `async with engines.session():`.
-
-        Returns:
-            A query over the matching rows; nothing runs until you await one
-                of its methods, such as [`all`][ferro.query.builder.Query.all].
-
-        Examples:
-            ```python {test=run prelude=reference}
-            popular = await Post.where(lambda post: post.views > 1000).all()
-            assert [post.title for post in popular] == ["Notes on the Analytical Engine"]
-            ```
-        """
-        return Query(cls, session=session).where(predicate)
 
     @overload
     @classmethod

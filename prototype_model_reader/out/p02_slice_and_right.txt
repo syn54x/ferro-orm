@@ -1,0 +1,54 @@
+== backend: sqlite; validator runs while building: 1
+
+== Q2 spellings
+Article.slice(Article.avatar)
+   -> AttributeError: avatar
+Article.slice(lambda article: (article.id, article.avatar))
+   -> ArticleSlice of=Article columns=('id', 'avatar') mro=['ArticleSlice', 'ModelReader', 'BaseModel']
+Article.slice("id", "avatar")
+   -> ArticleSlice of=Article columns=('id', 'avatar') mro=['ArticleSlice', 'ModelReader', 'BaseModel']
+
+== Q2 field definitions carried from the model
+   id: slice=FieldInfo(annotation=Union[int, NoneType], required=False, default=None, metadata=[<ferro.base.FerroField object at 0x103493350>])
+       model=FieldInfo(annotation=Union[int, NoneType], required=False, default=None, metadata=[<ferro.base.FerroField object at 0x103493350>])
+   title: slice=FieldInfo(annotation=str, required=True, metadata=[MaxLen(max_length=5)])
+          model=FieldInfo(annotation=str, required=True, metadata=[MaxLen(max_length=5)])
+   avatar: slice=FieldInfo(annotation=bytes, required=True, metadata=[EncodedBytes(encoder=<class 'pydantic.types.Base64Encoder'>)])
+           model=FieldInfo(annotation=bytes, required=True, metadata=[EncodedBytes(encoder=<class 'pydantic.types.Base64Encoder'>)])
+
+== Q2 SQL: full row, then the slice
+   full : SELECT "article"."author_id", "article"."avatar", "article"."card", "article"."created", "article"."day", "article"."id", "article"."kind", "article"."labels", "article"."live", "article"."meta", "article"."note", "article"."price", "article"."rating", "article"."shout", "article"."tags", "article"."title", "article"."uid", "article"."views" FROM "article" WHERE "article"."id" = ? LIMIT ? params=(1, 1) 0.1ms
+   slice: SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."avatar" AS "avatar" FROM "article" WHERE "article"."id" = ? LIMIT ? params=(1, 1) 0.0ms
+   slice: SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."avatar" AS "avatar" FROM "article" WHERE "article"."views" > ? params=(1,) 0.0ms
+   .all.sql(): SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."avatar" AS "avatar" FROM "article" WHERE "article"."views" > ?
+   type: ArticleSlice | isinstance ModelReader: True | isinstance Model: False
+   __dict__: {'id': 1, 'title': 'much longer than five', 'avatar': b'hi!'}
+   __pydantic_extra__: None | fields_set: ['avatar', 'id', 'title']
+   where().all() -> ['ArticleSlice'] | filter on a column outside the slice works
+   validator runs during the fetches above: 0
+
+== Q3 column by column: slice row dump vs full row dump(include=)
+column   | stored (raw)                           | full row holds | slice holds  | full dump(include)                 | slice dump                         | verdict
+title    | much longer than five                  | str          | str          | much longer than five              | much longer than five              | EQUAL
+views    | 7                                      | int          | int          | 7                                  | 7                                  | EQUAL
+rating   | 2.25                                   | float        | float        | 2.25                               | 2.25                               | EQUAL
+live     | 1                                      | bool         | bool         | True                               | True                               | EQUAL
+created  | 2026-03-01T15:00:00Z                   | datetime     | datetime     | 2026-03-01T15:00:00Z               | 2026-03-01T15:00:00Z               | EQUAL
+day      | 2026-03-01                             | date         | date         | 2026-03-01                         | 2026-03-01                         | EQUAL
+price    | 12.5                                   | Decimal      | Decimal      | 12.5                               | 12.5                               | EQUAL
+uid      | 12345678-1234-5678-1234-567812345678   | UUID         | UUID         | 12345678-1234-5678-1234-5678123456 | 12345678-1234-5678-1234-5678123456 | EQUAL
+kind     | essay                                  | Kind         | Kind         | essay                              | essay                              | EQUAL
+avatar   | b'hi!'                                 | bytes        | bytes        | aGkh                               | aGkh                               | EQUAL
+tags     | ["a","b"]                              | str          | str          | ["a","b"] +warning                 | ["a","b"] +warning                 | EQUAL
+card     | {"number":"****1111"}                  | Card         | Card         | {'number': '****1111'}             | {'number': '****1111'}             | EQUAL
+meta     | {"k":[1,{"z":null}]}                   | dict         | dict         | {'k': [1, {'z': None}]}            | {'k': [1, {'z': None}]}            | EQUAL
+labels   | ["x","y"]                              | list         | list         | ['x', 'y']                         | ['x', 'y']                         | EQUAL
+shout    | hey!                                   | str          | str          | hey!                               | hey!                               | EQUAL
+note     | None                                   | NoneType     | NoneType     | None                               | None                               | EQUAL
+   validator runs during Q3: 0
+
+== Q3 all columns in one slice
+   equal to full.model_dump(mode='json'): True  +warning  +warning
+   key order equal: True
+   model_dump_json equal: True
+exit=0

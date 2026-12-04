@@ -50,6 +50,7 @@ from .pass_report import (
     _run_pass,
 )
 from .query import REDACTED, Relation, RenderedSql, Row, Rows, now
+from .reader import ModelReader
 from .raw import Transaction, execute, fetch_all, fetch_one
 from .rowsecurity import RowPolicy, RowSecurity
 from .session import EngineManager, Session, current_session, engines
@@ -620,6 +621,7 @@ __all__ = [
     "connect",
     "PoolConfig",
     "Model",
+    "ModelReader",
     "FerroError",
     "InterfaceError",
     "OperationalError",

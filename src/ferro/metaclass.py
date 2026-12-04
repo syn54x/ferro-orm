@@ -56,6 +56,7 @@ from .fields import (
 )
 from .ir import compile_model_schema_ir
 from .ir.compiler import declared_retired_labels
+from .reader import ReaderMetaclass
 from .registry import REGISTRY
 from .relations import (
     _a,
@@ -556,7 +557,7 @@ def _relation_setattr(cls: type, relations: frozenset[str], inherited: Any):
         ManyToMany,
     ),
 )
-class ModelMetaclass(type(BaseModel)):
+class ModelMetaclass(ReaderMetaclass):
     """The metaclass of [`Model`][ferro.Model], which records each model's schema when the class is defined.
 
     Defining a model class checks its declaration and records its table in
