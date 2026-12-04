@@ -1,5 +1,5 @@
 ---
-description: "Every ferro migrate command, with its options, exit codes and output."
+description: "Every ferro migrate and ferro dto command, with its options, exit codes and output."
 ---
 
 # CLI
@@ -10,7 +10,7 @@ The `ferro` command ships with the core package; its command line needs the `cli
 pip install "ferro-orm[cli]"
 ```
 
-Without the extra, `ferro` prints `ferro's CLI needs the cli extra: pip install "ferro-orm[cli]"` and exits 2. Every verb lives under `ferro migrate`; the guides show them in use ([Migrations](../guide/schema/migrations.md), [Deploying](../guide/schema/deploying.md), [Adopting](../guide/schema/adopting-migrations.md)).
+Without the extra, `ferro` prints `ferro's CLI needs the cli extra: pip install "ferro-orm[cli]"` and exits 2. Every verb lives under `ferro migrate` or `ferro dto`; the guides show them in use ([Migrations](../guide/schema/migrations.md), [Deploying](../guide/schema/deploying.md), [Adopting](../guide/schema/adopting-migrations.md), [DTOs](../guide/dtos.md)).
 
 ## Global options
 
@@ -20,14 +20,14 @@ Given before or after the verb (`ferro --database billing migrate up` or `ferro 
 | :--- | :--- |
 | `--config PATH` | The config file to read, in place of the [lookup](configuration.md#lookup-order). |
 | `--database NAME` | Which configured database the verb acts on. Needed when several are configured. |
-| `--url URL` | The database URL, in place of the variable `url_env` names (`DATABASE_URL` by default). Refused by the verbs that never connect (`init`, `new`, `squash`, `check`). |
+| `--url URL` | The database URL, in place of the variable `url_env` names (`DATABASE_URL` by default). Refused by the verbs that never connect (`init`, `new`, `squash`, `check`, and both `dto` verbs). |
 | `--version`, `--help` | The installed version; the help for a verb. |
 
 The environment: `FERRO_CONFIG` names the config file (as `--config` does), and the URL is read from the variable each database's `url_env` names.
 
 ### What the output looks like
 
-Every verb but `init` opens with one line naming the database it acts on and where that is. The verbs that connect print the database's name and its URL with any password masked (`default · sqlite:///./app.db`). `new`, `squash` and `check` never connect, so they name the migrations directory instead (`default · migrations`). Everything under that line is the result.
+Every `migrate` verb but `init` opens with one line naming the database it acts on and where that is; the `dto` verbs act on no database and print their result alone. The verbs that connect print the database's name and its URL with any password masked (`default · sqlite:///./app.db`). `new`, `squash` and `check` never connect, so they name the migrations directory instead (`default · migrations`). Everything under that line is the result.
 
 Ferro prints each result in one of two forms, chosen by where it is printing. The blocks on this page are the **plain form**, which is what a pipe, a file or a CI log gets: ASCII markers (`ok` done, `!!` needs a look, `xx` failed or refused, `--` pending, `~~` half applied), one item to a line, nothing collapsed and no colour. A terminal gets the same words with Unicode markers, colour and some folding, which each verb's section below describes. Every refusal sentence, and every `warning:` line on stderr, is the same in both forms.
 
@@ -48,7 +48,7 @@ Every verb shares them, and a value never changes meaning:
 | 0 | `OK` | The command did what it was asked, or there was nothing to do. |
 | 1 | `REFUSED` | The command refused, naming the fix, or a step failed. |
 | 2 | `USAGE` | The command was invoked wrongly (an unknown verb or flag, a missing argument), or the `cli` extra is not installed. |
-| 3 | `PENDING` | `status`: migrations are waiting to be applied. `check`: a problem in the models or the directory. |
+| 3 | `PENDING` | `migrate status`: migrations are waiting to be applied. `migrate check`: a problem in the models or the directory. `dto check`: a DTO file `ferro dto sync` would change. |
 | 4 | `NEEDS_ATTENTION` | `status`, `drift` and `baseline`: a failed or reverting step, an edited file, a database ahead of the checkout, drift; a person has to look before anything runs. |
 
 They are importable as `ferro.cli.exit_codes.OK`, `REFUSED`, `USAGE`, `PENDING` and `NEEDS_ATTENTION`.
@@ -358,6 +358,35 @@ re-recorded 0001_create_author/01_schema.up.sqlite.sql (sha384:54bff2e2e0d1888fb
 ```
 
 On a terminal the line is a green tick and a bold `re-recorded`, with the step's stem in its kind's colour, and both checksums sit on a line of their own under it.
+
+## `ferro dto sync`
+
+Write the DTO classes the models declare in `__ferro_dtos__` as source, one file beside each models module: `blog/models.py` gets `blog/models_dtos.py`, and a package's `models/__init__.py` gets `models_dtos.py` beside the `models` directory. It imports the models every configured database names and connects to none, so it takes no flag of its own, and `--database` and `--url` are refused. A file sync wrote for a module that declares no DTO any more is removed, and a hand-written file of the same name beside such a module is left alone. A refused declaration, or a file sync did not write standing where a declaring module's file goes, is printed with its fix (exit 1), and no file is written; for the second, the fix is to move or rename that file. When the models' imports reach a generated file, sync builds it from what it would write now rather than running the file on disk, so a stale or missing file does not stop it. The [DTOs guide](../guide/dtos.md#generating-the-classes) shows a generated file.
+
+<!-- prints: dtos.py:sync -->
+```text
+Wrote blog/models_dtos.py
+```
+
+A removed file prints `Removed blog/models_dtos.py, as its models module declares no DTO`.
+
+## `ferro dto check`
+
+Check, writing nothing, that every DTO file is what `ferro dto sync` would write. It takes no flag of its own, and `--database` and `--url` are refused. No generated file on disk is run: when the models' imports reach one, it is built from what sync would write. Exits 0 when every file matches:
+
+<!-- prints: dtos.py:check -->
+```text
+ok: every DTO file is what sync writes
+```
+
+Otherwise it exits 3 with one line per file sync would change: one that is missing, one whose models' DTOs changed since it was written (stale), one edited by hand, or one left over for a module that declares no DTO. With `summary` taken out of `ArticleUpdate` and sync not run:
+
+<!-- prints: dtos.py:stale -->
+```text
+blog/models_dtos.py is stale: its models' DTOs changed since it was written; run `ferro dto sync`
+```
+
+A refused declaration, or a file sync did not write standing where a declaring module's file goes, is printed as sync prints it (exit 1).
 
 ## Configuration refusals
 

@@ -47,6 +47,8 @@ __all__ = [
     "build_column_specs",
     "build_relation_specs",
     "build_reverse_specs",
+    "FieldFacts",
+    "field_facts",
     "fk_column_spec",
     "primary_key_field_name",
     "retired_clause",
@@ -545,6 +547,65 @@ def foreign_key_ref(options: FerroField) -> ForeignKeyRef | None:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class FieldFacts:
+    """The facts of one field's column that its declaration decides alone."""
+
+    primary_key: bool
+    """Whether the column is the model's primary key."""
+    nullable: bool
+    """Whether the column may hold `NULL`."""
+    secret_class: type[SecretStr] | type[SecretBytes] | None
+    """The secret type the column holds, or `None`."""
+
+
+def field_facts(
+    model_cls: type[Any],
+    field_name: str,
+    *,
+    annotation: Any = None,
+    required: frozenset[str] | set[str] = frozenset(),
+) -> FieldFacts:
+    """Derive a column's key, nullability and secret type from its field, by field name.
+
+    The one derivation of these facts: `build_column_specs` compiles each
+    column spec with it, and the DTO resolver reads it for a field's
+    per-column rules.
+
+    Args:
+        model_cls: The model that declares the field.
+        field_name: The field's name.
+        annotation: The field's annotation with its `Annotated` metadata, as
+            the compile resolves it; defaults to the field's own annotation.
+        required: The names the model's schema requires, which decide
+            nullability for a name the model has no field for.
+
+    Returns:
+        The column's key, nullability and secret type.
+    """
+    field_info = getattr(model_cls, "model_fields", {}).get(field_name)
+    declared = (getattr(model_cls, "__ferro_fields__", {}) or {}).get(
+        field_name, _NO_FIELD_OPTIONS
+    )
+    if annotation is None and field_info is not None:
+        annotation = field_info.annotation
+    primary_key = bool(declared.primary_key)
+    allows_none = (
+        annotation_allows_none(field_info.annotation)
+        if field_info is not None
+        else field_name not in required
+    )
+    return FieldFacts(
+        primary_key=primary_key,
+        nullable=_derive_nullable(
+            explicit=declared.nullable if isinstance(declared.nullable, bool) else None,
+            primary_key=primary_key,
+            allows_none=allows_none,
+        ),
+        secret_class=secret_class_from_annotation(annotation),
+    )
+
+
 def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     """Build one `ColumnSpec` per schema property, in model-field order.
 
@@ -599,27 +660,16 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
 
         # The field options come from the field alone, never the JSON schema.
         declared = declared_fields.get(field_name, _NO_FIELD_OPTIONS)
+        facts = field_facts(model_cls, field_name, annotation=ann, required=required)
 
-        is_pk = bool(declared.primary_key)
+        is_pk = facts.primary_key
         autoincrement = _derive_autoincrement(
             declared.autoincrement, is_pk, _property_is_integer(prop)
         )
 
         fk_ref = foreign_key_ref(declared)
 
-        explicit_nullable = (
-            declared.nullable if isinstance(declared.nullable, bool) else None
-        )
-        allows_none = (
-            annotation_allows_none(field_info.annotation)
-            if field_info is not None
-            else field_name not in required
-        )
-        nullable = _derive_nullable(
-            explicit=explicit_nullable,
-            primary_key=is_pk,
-            allows_none=allows_none,
-        )
+        nullable = facts.nullable
 
         # Path-blind db_type validation (ADR-0003): `Field()` and
         # `FerroField()` converge here, so token validity and annotation
@@ -632,7 +682,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         )
         db_check = bool(declared.db_check)
 
-        secret_cls = secret_class_from_annotation(ann)
+        secret_cls = facts.secret_class
         if annotation_is_decimal(ann):
             fmt = "decimal"
         elif secret_cls is SecretBytes:

@@ -16,11 +16,12 @@ from typing import (
 if TYPE_CHECKING:
     from .checks import Check
     from .columns import ColumnSpec, RelationSpec, ReverseSpec
+    from .dto import Dto
     from .query import Predicate, ProjectedQuery, RowSelector
     from .rowsecurity import RowSecurity
     from .session import Session
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ._bind_payload import (
     apply_save_exclude,
@@ -46,10 +47,14 @@ from ._core import (
 )
 from . import _unloaded
 from ._key import CheckerGeneric, K, _Keyed, _Pk
+from .dto import resolve as resolve_dtos
 from .base import ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
+from ._body import held_values, model_input, refuse_foreign_instance
+from ._patch import validate_patch
 from .metaclass import (
     ModelMetaclass,
+    clear_stale_generated,
     forward_spec,
     generated_refusal,
     prune_cached_relations,
@@ -124,6 +129,112 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
     if not model_cls.model_fields[spec.fk_column].is_required():
         refusal += f", or set {instance}.{name} = {name} on the instance"
     raise TypeError(refusal)
+
+
+def _refuse_foreign_body(model_cls: type, body: object) -> None:
+    """Refuse a body that is not one of `model_cls`'s write DTOs, naming what to pass.
+
+    A generated DTO class names its model and its declaration in
+    `__ferro_dto__`, and the model's own `__ferro_dtos__` holds that
+    declaration's `Write`, `Read` or `Update`, so a body is accepted without
+    resolving any declaration and no second record is kept. The text of
+    what to pass is built only when a body is refused.
+    """
+    from .dto import FERRO_DTOS, Read, Update, Write
+
+    declared = model_cls.__dict__.get(FERRO_DTOS)
+    declared = declared if isinstance(declared, dict) else {}
+    marker = getattr(type(body), "__ferro_dto__", None)
+    is_dto = (
+        isinstance(body, BaseModel) and isinstance(marker, tuple) and len(marker) == 2
+    )
+    owner, name = marker if is_dto else (None, None)
+    wrapper = declared.get(name) if owner is model_cls else None
+    if isinstance(wrapper, Write):
+        return
+    named = model_cls.__name__
+    writes = [key for key, value in declared.items() if isinstance(value, Write)]
+    choices = (
+        " or ".join(writes)
+        if writes
+        else f"a write DTO, after declaring one in {named}.{FERRO_DTOS} and "
+        "running `ferro dto sync`"
+    )
+    takes = f"{named}.from_dto() takes one of {named}'s write DTOs"
+    shown = type(body).__name__
+    if not is_dto:
+        raise TypeError(
+            f"{takes}, a class `ferro dto sync` writes, and {shown} is not one. "
+            f"Pass {choices}, or build the row with {named}(...)."
+        )
+    if owner is not model_cls:
+        owner_name = getattr(owner, "__name__", repr(owner))
+        raise TypeError(
+            f"{takes}, and {shown} is a DTO of {owner_name}. Pass {choices}, or "
+            f"build that row with {owner_name}.from_dto(body)."
+        )
+    if isinstance(wrapper, Read):
+        raise TypeError(
+            f"{takes}, and {shown} is a read DTO, which carries a saved row out. "
+            f"Pass {choices}."
+        )
+    if isinstance(wrapper, Update):
+        from .relations import _snake
+
+        row = _snake(named)
+        raise TypeError(
+            f"{takes}, and {shown} is an update DTO, which changes a saved row. "
+            f"Apply it with {row}.patch(body) and save the row with save(only=...)."
+        )
+    raise TypeError(
+        f"{takes}, and {shown} was written for {named}'s DTO {name!r}, which "
+        f"{named} no longer declares. Run `ferro dto sync` and pass {choices}."
+    )
+
+
+def _refuse_patch_name(model_cls: type, name: str) -> None:
+    """Refuse a name `patch()` may not write, naming its fix."""
+    where = f"patch() cannot write {model_cls.__name__}.{name}"
+    forward = model_cls.__ferro_relation_specs__
+    if name in forward:
+        raise TypeError(
+            f"{where}, a relation. Send its foreign-key column, "
+            f"{forward[name].fk_column}, instead."
+        )
+    if name in model_cls.__ferro_relations__:
+        raise TypeError(
+            f"{where}, a relation: patch sends columns only. "
+            f"Drop {name!r} from the sent fields."
+        )
+    if name == model_cls.__ferro_pk__:
+        raise TypeError(
+            f"{where}, the primary key: patch never changes a row's key. "
+            f"Drop {name!r} from the sent fields."
+        )
+    inputs = model_cls.__ferro_generated__.get(name)
+    if inputs is not None:
+        raise TypeError(
+            f"{where}: it is a generated column the database computes from "
+            f"{', '.join(sorted(inputs))}. Send those columns instead."
+        )
+    if name not in model_cls.model_fields:
+        reason = (
+            "it is retired in this release"
+            if name in model_cls.__ferro_retired_names__
+            else "the model has no such column"
+        )
+        raise TypeError(f"{where}: {reason}. Drop {name!r} from the sent fields.")
+    if model_cls.model_fields[name].frozen:
+        raise TypeError(
+            f"{where}: it is a frozen field, which keeps the value the instance "
+            f"was built with. Drop {name!r} from the sent fields."
+        )
+    if model_cls.model_config.get("frozen"):
+        model = model_cls.__name__
+        raise TypeError(
+            f"{where}: {model} is a frozen model, whose instances never change. "
+            f"Drop frozen=True from {model}'s model_config to patch its rows."
+        )
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -778,6 +889,215 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             _core_evict_instance(name, str(pk_val), route)
             # The instance is transient again: a later save() re-INSERTs.
             _set_persisted(self, False)
+
+    def patch(self, sent: Mapping[str, Any] | BaseModel) -> frozenset[str]:
+        """Apply a partial update to the instance, each sent field validated once.
+
+        Each sent field is validated once, in the model's field order, as an
+        assignment is: its type, its constraints, the validators written in
+        its type and its `@field_validator`s, with `info.data` holding the
+        rest of the row (a later sent field reads as stored). Then the
+        model's `@model_validator`s run once on the row the sent fields make
+        with the stored ones. An unsent column is never validated, so a row
+        saved before a rule was tightened is patchable when the patch leaves
+        that column alone, and a column holding a retired enum label keeps
+        it. A `@field_validator` on an unsent column does not run, as with
+        Pydantic's own validated assignment: write a rule over two columns
+        as a `@model_validator`. A value a validator derived, such as one
+        column computed from another, is not recomputed for a column the
+        patch does not send. The [DTOs guide](../guide/dtos.md#patching-a-row)
+        shows each rule, and what a `mode="wrap"` or `mode="before"` model
+        validator gets in a patch.
+
+        On success the sent fields are set and the instance stays saved; on
+        any refusal it is left as it was. Write the change with
+        `await instance.save(only=sent)`; an empty result needs no save. The
+        row is validated without calling `__init__`, as a fetched row is
+        built, so an `__init__` the model overrides does not run.
+
+        Args:
+            sent: Column names mapped to their new values, or a Pydantic
+                object, such as an update DTO, whose fields that were set are
+                read as [`from_dto`][ferro.Model.from_dto] reads a write DTO:
+                the values the body holds, never a dump; a set field its DTO
+                does not list is refused.
+
+        Returns:
+            The names sent, fit to pass as `save(only=...)`.
+
+        Raises:
+            InstanceNotLoaded: The instance is unloaded; load it with
+                `.load()` first.
+            TypeError: A sent name is a relation, the primary key, a
+                generated column, a frozen field, a column of a frozen model
+                or no column of the model, or a Pydantic object sets a field
+                its DTO does not list, or holds a value that would not reach
+                the row as it holds it (a validator in the column's type that
+                does not return its own output unchanged, a nested value of a
+                class the column does not take, or a value the reader cannot
+                write back as input); the message names the field and the fix.
+            ValidationError: A sent field, or a model validator over the row
+                it makes, refuses the patch; every sent field refused is named
+                with its own error.
+            TypeError: The model's Pydantic schema has a layout `patch` cannot
+                read, such as one a custom `__get_pydantic_core_schema__`
+                wraps; the message names what it found.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            post = await Post.get(2)
+            sent = post.patch({"views": 1000})
+            await post.save(only=sent)
+
+            assert sent == {"views"}
+            assert (await Post.get(2)).views == 1000
+            ```
+        """
+        _unloaded.require_loaded(self)
+        model_cls = type(self)
+        if isinstance(sent, BaseModel):
+            values = held_values(sent, "patch()", model_cls)
+        else:
+            values = dict(sent)
+        for name in sorted(values):
+            _refuse_patch_name(model_cls, name)
+        if not values:
+            return frozenset()
+        stored = {
+            name: self.__dict__[name]
+            for name in model_cls.model_fields
+            if name in self.__dict__
+        }
+        # A model validator sees a generated column the patch makes stale as
+        # the instance will hold it: None until the save reads it back.
+        for name, inputs in model_cls.__ferro_generated__.items():
+            if name in stored and not inputs.isdisjoint(values):
+                stored[name] = None
+        try:
+            validated = validate_patch(
+                model_cls, stored, values, extra=self.__pydantic_extra__
+            )
+        except ValidationError as error:
+            if isinstance(sent, BaseModel):
+                refuse_foreign_instance(error, sent, values, model_cls, "patch()")
+            raise
+        # Set straight into the instance, so no assignment hook validates or
+        # refuses one field against a row the rest of the patch has not reached.
+        for name, value in validated.items():
+            self.__dict__[name] = value
+        self.__pydantic_fields_set__.update(values)
+        clear_stale_generated(self, values)
+        prune_cached_relations(self)
+        return frozenset(values)
+
+    @classmethod
+    def from_dto(cls, body: BaseModel) -> Self:
+        """Build an unsaved row from one of the model's own write DTOs.
+
+        The body's set fields are read as `patch` reads a body: the values
+        it holds, never a dump; a set field the DTO does not list, such as
+        one a subclass of it adds, is refused. A nested
+        model is handed over as the instance it is, and a `Json[...]` or
+        `Base64Bytes` value as the text its type takes. Before the model
+        sees them, the body's own class validates the values once more, and
+        each must come back as it is held, so a validator in a column's type
+        that does not return its own output unchanged is refused rather
+        than applied again. The model validates the values as it validates
+        any constructor input; a field the client left out takes the
+        model's default. Save the row with `await row.save()`. The
+        [DTOs guide](../guide/dtos.md#write-dtos) shows a write DTO end to
+        end.
+
+        Args:
+            body: A write DTO of this model, a class `ferro dto sync`
+                writes from a `Write` in the model's `__ferro_dtos__`.
+
+        Returns:
+            A new instance, not yet saved, holding the body's values.
+
+        Raises:
+            TypeError: `body` is not one of the model's write DTOs (another
+                model's DTO, a read or update DTO, or no generated DTO at
+                all), it sets a field the DTO does not list, or it holds a
+                value that would not reach the row as it holds it; the
+                message names what to pass or change instead.
+            ValidationError: The model refuses the values.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from pydantic import BaseModel
+
+            from ferro import Field, Model, Write
+            from ferro.dto import column, config
+
+
+            class Lamp(Model):
+                __ferro_dtos__ = {"LampWrite": Write(lambda lamp: (lamp.title,))}
+
+                id: int | None = Field(default=None, primary_key=True)
+                title: str = Field(max_length=40)
+
+
+            # The class `ferro dto sync` writes for LampWrite.
+            class LampWrite(BaseModel):
+                model_config = config(Lamp, extra="forbid")
+                __ferro_dto__ = (Lamp, "LampWrite")
+
+                title: str = column(Lamp, "title")
+
+
+            lamp = Lamp.from_dto(LampWrite(title="Desk"))
+            assert (lamp.id, lamp.title) == (None, "Desk")
+            ```
+        """
+        _refuse_foreign_body(cls, body)
+
+        by = f"{cls.__name__}.from_dto()"
+        # A foreign nested class cannot reach the model here: the body's class
+        # checks each field with the column's own type, and the guard in
+        # held_values refuses it first.
+        return cls(**model_input(cls, held_values(body, by, cls), by))
+
+    @classmethod
+    def dtos(cls) -> "dict[str, Dto]":
+        """Return the DTOs the model declares in its own `__ferro_dtos__`.
+
+        A subclass declares its own: it reads none of its parent's. See
+        [`Read`][ferro.Read], [`Write`][ferro.Write] and
+        [`Update`][ferro.Update] for what each kind may list.
+
+        Returns:
+            Each DTO by name, in declaration order, with its kind, its model
+                and its columns in the lambda's order, each with the model's
+                annotation and `FieldInfo`. Empty when the model declares none.
+
+        Raises:
+            TypeError: The declaration is malformed, or a DTO lists a column
+                its kind may not carry; the message names the DTO, the column
+                and the fix.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from ferro import Field, Model, Read, Write
+
+
+            class Article(Model):
+                __ferro_dtos__ = {
+                    "ArticleRead": Read(lambda article: (article.id, article.title)),
+                    "ArticleWrite": Write(lambda article: (article.title,)),
+                }
+
+                id: int | None = Field(default=None, primary_key=True)
+                title: str
+
+
+            dtos = Article.dtos()
+            assert list(dtos) == ["ArticleRead", "ArticleWrite"]
+            assert [column.name for column in dtos["ArticleRead"].columns] == ["id", "title"]
+            assert Author.dtos() == {}
+            ```
+        """
+        return resolve_dtos(cls)
 
     @classmethod
     async def all(

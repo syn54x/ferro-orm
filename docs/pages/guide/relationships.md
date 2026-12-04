@@ -282,6 +282,8 @@ It prints:
 {'id': 1, 'name': 'Rustaceans'}
 ```
 
+When you serve a model, nest the relation in a [read DTO](dtos.md#read-dtos), which refuses an unloaded relation with `InstanceNotLoaded` rather than sending only its key.
+
 The [`Field`][ferro.Field], [`Forward`][ferro.Forward], [`Reverse`][ferro.Reverse], [`ManyToMany`][ferro.ManyToMany] and [`Relation`][ferro.Relation] reference lists every parameter.
 
 ## One-to-one

@@ -26,7 +26,7 @@ Run it with `asyncio.run(main())`. The database assigns `id`, and `status` takes
 
 Columns are written in name order, and every annotation that does not allow `None` is `NOT NULL`. The rest of this page takes the model apart one feature at a time. Each later example runs inside the session the first one opens; see [Sessions](connections.md#sessions).
 
-Every Ferro model is also a [Pydantic](https://docs.pydantic.dev/latest/) `BaseModel`, so `model_dump()`, `model_dump_json()`, validators and `model_config` work as they do in Pydantic.
+Every Ferro model is also a [Pydantic](https://docs.pydantic.dev/latest/) `BaseModel`, so `model_dump()`, `model_dump_json()`, validators and `model_config` work as they do in Pydantic. To serve a model over an API, declare its [DTOs](dtos.md) rather than dumping the model, so a response carries only the columns you list.
 
 ## Declaration styles
 

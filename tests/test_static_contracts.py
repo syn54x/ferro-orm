@@ -552,6 +552,79 @@ def test_pk_reads_as_the_keys_own_type():
     assert "Found 1 diagnostic" in result.stdout, result.stdout
 
 
+DTO_PROJECT = FIXTURES / "dto_project"
+
+
+def test_a_generated_write_dto_passes_the_type_checker():
+    """A generated write DTO's field reads as its own type, and the class
+    names a hand-written route's parameter with no ignore comment (#1038).
+    An update DTO's field of a `str` column reads as `str | None`, and the
+    class takes no argument (#1039)."""
+    fixture = DTO_PROJECT / "good_dtos.py"
+    source = fixture.read_text(encoding="utf-8")
+    assert "ignore" not in source
+    assert "ArticleUpdate()" in source
+
+    result = _run_ty(fixture)
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    revealed = [line for line in result.stdout.splitlines() if "revealed-type" in line]
+    assert len(revealed) == 2, result.stdout
+    assert revealed[0].endswith("`str`"), result.stdout
+    assert revealed[1].endswith("`str | None`"), result.stdout
+    assert "Found 2 diagnostics" in result.stdout, result.stdout
+
+
+def test_a_generated_file_that_prints_type_alias_names_passes_pyright():
+    """The generated read and update classes print `Title` and `Pair[Title]`
+    as the models module spells them and import both names; pyright, pinned as
+    the strict-mode test pins it, reads each field as the type the alias
+    names, with no error."""
+    generated = (DTO_PROJECT / "articles_dtos.py").read_text(encoding="utf-8")
+    assert "from articles import Article, Pair, Title\n" in generated
+    assert (
+        '    labels: Annotated[Pair[Title], read_column(Article, "labels")]'
+        in generated
+    )
+    fixture = DTO_PROJECT / "good_dtos.py"
+    assert "assert_type(read.labels, tuple[str, str])" in fixture.read_text()
+
+    result = subprocess.run(
+        [
+            "uvx",
+            "pyright@1.1.414",
+            "--pythonpath",
+            sys.executable,
+            "--outputjson",
+            str(fixture),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).parent.parent,
+    )
+
+    assert '"errorCount": 0' in result.stdout, result.stdout + result.stderr
+
+
+def test_a_generated_write_dto_refuses_a_missing_field_and_an_unknown_keyword():
+    """Leaving out a required field is a `missing-argument` and passing a
+    field the DTO does not list an `unknown-argument` (#1038)."""
+    result = _run_ty(DTO_PROJECT / "bad_dtos.py")
+
+    assert result.returncode != 0, "bad_dtos.py must fail ty"
+    for line, rule, name in (
+        (13, "missing-argument", "`token`"),
+        (14, "unknown-argument", "`featured`"),
+    ):
+        found = [
+            diagnostic
+            for diagnostic in result.stdout.splitlines()
+            if f"bad_dtos.py:{line}:" in diagnostic and f"error[{rule}]" in diagnostic
+        ]
+        assert len(found) == 1 and name in found[0], result.stdout
+    assert "Found 2 diagnostics" in result.stdout, result.stdout
+
+
 def test_a_str_pk_fails_the_type_checker_as_an_int_foreign_key():
     """`Note(account_id=article.pk)` with a `str` key is an
     `invalid-argument-type` (#906)."""
