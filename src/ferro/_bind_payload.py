@@ -264,8 +264,10 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
     raw = _raw_bound_fields(instance)
     # A generated column is the database's to write (ADR-0058): never bound.
     generated = getattr(type(instance), "__ferro_generated__", {})
+    # A computed field is Python's, not a column: excluded, its property unread.
+    computed = type(instance).model_computed_fields
     payload: dict[str, Any] = instance.model_dump(
-        mode="json", exclude=set(raw) | set(generated)
+        mode="json", exclude=set(raw) | set(generated) | set(computed)
     )
     ordered: dict[str, Any] = {}
     for name in type(instance).model_fields:
