@@ -426,7 +426,7 @@ def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any
     return adapter, {**prop, "format": fmt}
 
 
-_cached_stored_type = lru_cache(maxsize=None)(_build_stored_type)
+_cached_stored_type = lru_cache(maxsize=1024)(_build_stored_type)
 
 
 def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
@@ -438,8 +438,8 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
     holds, where the model's schema says what the field accepts (validation
     side) or prints (serialization side). Its ``format`` is Ferro's own where
     the schema's is not the storage (``Decimal``, ``SecretBytes``, ``bytes``
-    behind ``EncodedBytes``). Both are
-    shared by every field with the same annotation and must not be mutated.
+    behind ``EncodedBytes``). Both are shared by every field with the same
+    annotation and must not be mutated.
     """
     try:
         return _cached_stored_type(annotation)
@@ -447,8 +447,8 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
         return _build_stored_type(annotation)
 
 
-def _stored_members(annotation: Any) -> list[Any]:
-    """The members of ``annotation`` a column stores: a union's, without ``None``."""
+def _union_args(annotation: Any) -> tuple[Any, ...]:
+    """The members of a union as written, ``None`` included; empty for any other type."""
     hint = annotation
     while True:
         alias_value = getattr(hint, "__value__", None)
@@ -458,11 +458,17 @@ def _stored_members(annotation: Any) -> list[Any]:
             hint = get_args(hint)[0]
         else:
             break
-    if get_origin(hint) not in (Union, types.UnionType):
+    return get_args(hint) if get_origin(hint) in (Union, types.UnionType) else ()
+
+
+def _stored_members(annotation: Any) -> list[Any]:
+    """The members of ``annotation`` a column stores: a union's, without ``None``."""
+    args = _union_args(annotation)
+    if not args:
         return [annotation]
     return [
         member
-        for arg in get_args(hint)
+        for arg in args
         if arg is not type(None)
         for member in _stored_members(arg)
     ]
@@ -491,10 +497,7 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
             return "json"
         other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
         if other is not None:
-            written = " | ".join(
-                _member_name(arg)
-                for arg in get_args(_scalar_part_of_annotation(annotation))
-            )
+            written = " | ".join(map(_member_name, _union_args(annotation)))
             raise TypeError(
                 f"{owner} is declared {written}, and {_member_name(members[0])} "
                 f"and {_member_name(members[other])} are stored as different "
