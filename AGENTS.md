@@ -739,8 +739,8 @@ Rules:
   every lambda passed to a query method whose parameter is one character,
   as `path:line: message`, and exits 1. It also lists a query method called
   on the model class, such as `order_by` called on `Post` itself, which
-  raises; a model starts a query with `where` or `select`. It reads Python files, Python fences
-  in Markdown and docstrings. `tests/test_docs_lint.py` runs it over
+  raises; a model starts a query with `where` or `select`. It reads Python
+  files, Python fences in Markdown and docstrings. `tests/test_docs_lint.py` runs it over
   `docs/pages`, `docs/examples` and `src/ferro`, so a violation fails the
   suite; run it yourself over every docs page, example and docstring you
   touch.
