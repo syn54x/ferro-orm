@@ -562,7 +562,9 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         TypeError: A field's ``json_schema_extra`` names a field option,
             which `Field()` declares instead.
     """
-    schema = model_cls.model_json_schema()
+    # By field name: an alias names the input and the `by_alias` dump, never
+    # the column.
+    schema = model_cls.model_json_schema(by_alias=False)
     properties = schema.get("properties")
     if not isinstance(properties, dict):
         return {}

@@ -564,6 +564,34 @@ A negative price raises Pydantic's `ValidationError` before Ferro writes the row
 
 The error names the field and the rule it broke. `@field_validator`, `@model_validator` and `model_config` settings such as `validate_assignment=True` work as they do in Pydantic.
 
+A Pydantic alias names a field's input, and never its column. `Subscriber.email_address` takes its value from the key `emailAddress`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields.py:alias"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields_annotated.py:alias"
+    ```
+
+The column is named after the field:
+
+```sql
+--8<-- "docs/examples/models_and_fields.py:alias-ddl"
+```
+
+The alias is the constructor keyword and the key of `model_dump(by_alias=True)`. Queries, like the column, use the field name:
+
+```python
+--8<-- "docs/examples/models_and_fields.py:alias-rows"
+```
+
+The same holds for `Field(validation_alias=...)`, `Field(serialization_alias=...)` and an `alias_generator` in `model_config`.
+
 ## Sharing columns between models
 
 To give several models the same columns, declare them once on a mixin: a class that subclasses `pydantic.BaseModel`, not `Model`, listed before `Model` among a model's bases. `Stamped` gives `Feedback` a `created_at` column with a default and an index:
