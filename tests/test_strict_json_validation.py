@@ -142,6 +142,44 @@ def test_a_generated_column_in_a_validated_body_is_refused_naming_the_fix():
         assert error["msg"].endswith("; drop direction from the input")
 
 
+@pytest.mark.parametrize("annotation", [int | None, int], ids=["optional", "required"])
+@pytest.mark.parametrize("where", ["config", "field"])
+def test_validate_default_never_runs_the_generated_refusal_on_an_absent_key(
+    where, annotation
+):
+    # The default is Ferro's placeholder until a save reads the value back.
+    config = ConfigDict(validate_default=True) if where == "config" else ConfigDict()
+    validate_default = {"validate_default": True} if where == "field" else {}
+
+    class Transaction(Model):
+        model_config = config
+
+        id: int | None = Field(default=None, primary_key=True)
+        amount_minor: int
+        direction: annotation = Field(  # ty: ignore[invalid-type-form]
+            generated=lambda transaction: fn.sign(transaction.amount_minor),
+            **validate_default,
+        )
+
+    for build in (
+        lambda: Transaction(amount_minor=-5),
+        lambda: Transaction.model_validate({"amount_minor": -5}),
+        lambda: Transaction.model_validate_json('{"amount_minor": -5}'),
+    ):
+        assert build().direction is None
+
+    with pytest.raises(TypeError, match="drop direction= from the call"):
+        Transaction(amount_minor=-5, direction=1)
+    for validate in (
+        lambda: Transaction.model_validate({"amount_minor": -5, "direction": 1}),
+        lambda: Transaction.model_validate_json('{"amount_minor": -5, "direction": 1}'),
+    ):
+        with pytest.raises(ValidationError) as refused:
+            validate()
+        (error,) = refused.value.errors()
+        assert (error["loc"], error["type"]) == (("direction",), "generated_column")
+
+
 def test_a_relation_or_retired_name_in_a_validated_body_is_an_extra_input():
     class Team(Model):
         id: int | None = Field(default=None, primary_key=True)

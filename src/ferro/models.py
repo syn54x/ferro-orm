@@ -138,7 +138,9 @@ def _refuse_generated_input(model_cls: type, name: str, field: Any) -> None:
     """Make a validated body that sets generated field `name` an error at its key.
 
     The refusal runs inside the field's default, so a body without the key
-    still takes the default, and the JSON schema reads the inner schema.
+    still takes the default, and the JSON schema reads the inner schema. The
+    default is never validated, even under `validate_default=True`: it is a
+    placeholder until a save reads the value back, never the caller's input.
     """
 
     def refuse(value: Any) -> Any:
@@ -148,6 +150,8 @@ def _refuse_generated_input(model_cls: type, name: str, field: Any) -> None:
         )
 
     holder = field["schema"] if field["schema"]["type"] == "default" else field
+    if holder is not field:
+        holder["validate_default"] = False
     holder["schema"] = core_schema.no_info_before_validator_function(
         refuse, holder["schema"]
     )
