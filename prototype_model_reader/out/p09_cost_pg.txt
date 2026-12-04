@@ -1,0 +1,10 @@
+== backend: postgres
+   Article.all()  (18 columns, tracked instances)               13.08 us/row  (best of 7, 5000 rows)
+   Article.select().include(author).all()                       16.77 us/row  (best of 7, 5000 rows)
+   Article.select(3 columns).all()  (Row records, today)         1.97 us/row  (best of 7, 5000 rows)
+   slice of 3 columns .all()                                     2.22 us/row  (best of 7, 5000 rows)
+   slice of all 18 columns .all()                               11.27 us/row  (best of 7, 5000 rows)
+   slice of 3 columns + nested author slice (2 columns)          4.18 us/row  (best of 7, 5000 rows)
+   slice(3) / full = 0.17;  slice(18) / full = 0.86;  slice(3) - Row(3) = +0.25 us/row (the Python pass that moves extras into __dict__);  nested - slice(3) = +1.96 us/row
+   dump: full.model_dump(mode='json', include=3) 1.24 us/row;  slice.model_dump(mode='json') 0.49 us/row
+exit=0

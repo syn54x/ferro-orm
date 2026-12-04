@@ -56,7 +56,7 @@ from .fields import (
 )
 from .ir import compile_model_schema_ir
 from .ir.compiler import declared_retired_labels
-from .reader import ColumnAttr, ReaderMetaclass
+from .reader import ReaderMetaclass
 from .registry import REGISTRY
 from .relations import (
     _a,
@@ -666,18 +666,6 @@ class ModelMetaclass(ReaderMetaclass):
             cls.__setattr__ = _relation_setattr(cls, forward, cls.__setattr__)
 
         return cls
-
-    def __getattr__(cls, item: str) -> Any:
-        # PROTOTYPE: `Article.avatar` on the class reads as the column, so
-        # `Article.slice(Article.avatar)` can be written. Only on a finished
-        # model, so Pydantic's own class-attribute probes during class
-        # creation still see no attribute.
-        namespace = type.__getattribute__(cls, "__dict__")
-        if "__ferro_query_columns__" in namespace and item in namespace.get(
-            "__pydantic_fields__", ()
-        ):
-            return ColumnAttr(cls, item)
-        return super().__getattr__(item)
 
     @staticmethod
     def _retire_fields(cls) -> None:

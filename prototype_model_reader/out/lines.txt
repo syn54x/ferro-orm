@@ -1,0 +1,8 @@
+2	0	src/ferro/__init__.py
+2	1	src/ferro/metaclass.py
+14	104	src/ferro/models.py
+5	1	src/ferro/query/builder.py
+463	0	src/ferro/reader.py
+4	1	src/ferro/registry.py
+ 6 files changed, 490 insertions(+), 107 deletions(-)
+463

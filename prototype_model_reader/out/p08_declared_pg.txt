@@ -1,0 +1,24 @@
+every column as the model declares it
+   -> OK columns=('id', 'title', 'kind', 'avatar', 'tags', 'card', 'shout')
+a name the model does not have: titel: str
+   -> TypeError: R.titel: Article has no column 'titel'. Its columns are id, title, views, rating, live, created, day, price, uid, kind, avatar, tags, card, meta, labels, shout, note, author_id; name one of them or remove the field.
+avatar: bytes  (model: Base64Bytes)
+   -> TypeError: R.avatar is declared bytes but Article.avatar is Annotated[bytes, EncodedBytes(encoder=<class 'pydantic.types.Base64Encoder'>)]. Write `avatar: Annotated[bytes, EncodedBytes(encoder=<class 'pydantic.types.Base64Encoder'>)]`, as Article declares it.
+id: int  (model: int | None)
+   -> TypeError: R.id is declared int but Article.id is int | None. Write `id: int | None`, as Article declares it.
+shout: str  (model: Annotated[str, AfterValidator(bump)])
+   -> TypeError: R.shout is declared str but Article.shout is Annotated[str, AfterValidator(func=<function bump at 0x102c38460>)]. Write `shout: Annotated[str, AfterValidator(func=<function bump at 0x102c38460>)]`, as Article declares it.
+views: str  (model: int)
+   -> TypeError: R.views is declared str but Article.views is int. Write `views: int`, as Article declares it.
+model in the Annotated style, reader writes title: str
+   -> OK columns=('id', 'title')
+of= a plain Pydantic class
+   -> TypeError: R: of= takes a Ferro model class, got <class 'shared.Card'>. Write `class R(ModelReader, of=<Model>)`.
+
+== declared class and slice() over one mechanism
+   same metaclass: True ReaderMetaclass
+   same columns: True
+   same field definitions: True
+   same JSON schema (but the title): True
+   same SQL: True
+exit=0
