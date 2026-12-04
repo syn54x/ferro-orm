@@ -249,9 +249,9 @@ def _canonical_wire_value(value: Any) -> Any:
 def save_bind_payload(instance: Any) -> dict[str, Any]:
     """Column->value map for ``save``/``bulk_create``, in field order.
 
-    Columns go through pydantic ``model_dump(mode="json")`` (honoring field
-    serializers/aliases), except bytes and secret columns, which are bound
-    raw: bytes verbatim, a secret as ``unwrap_secret`` gives it.
+    Columns go through ``stored_fields`` (pydantic's JSON dump, keyed by field
+    name, with the save marker set), except bytes and secret columns, which
+    are bound raw: bytes verbatim, a secret as ``unwrap_secret`` gives it.
 
     The map is in field declaration order, so a statement lists its columns
     the same way on every call: the dump follows the instance's ``__dict__``,
@@ -563,7 +563,7 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
     """Column->value map for ``Query.update(**fields)``.
 
     Every value goes through ``canonicalize_wire_scalar`` (which unwraps a
-    secret as ``save()`` binds it), then dict-level ``to_json`` (enums still
+    secret as ``save()`` binds it), then ``stored_json`` (enums still
     stringify on this path). Bytes, an unwrapped ``SecretBytes`` included, are
     overlaid raw.
     """

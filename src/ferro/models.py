@@ -613,6 +613,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             ModelDoesNotExist: The row behind a saved instance no longer
                 exists, or its primary key was changed in memory.
             TypeError: `only` or `exclude` is a bare string.
+            DataError: A nested value in a JSON column would not read back
+                as the instance holds it. See [Serializers on a nested
+                model](../guide/models-and-fields.md#serializers-on-a-nested-model).
             ValueError: `on_conflict` is neither `None` nor `"update"`; `only`
                 or `exclude` is given on an insert or with `on_conflict`, both
                 are given, or one names an unknown field or a relation; or a
