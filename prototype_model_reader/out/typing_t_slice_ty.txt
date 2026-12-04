@@ -1,0 +1,13 @@
+ty 1.1.0 (bcbb5d295 2026-12-03)
+t_slice.py:18:13: info[revealed-type] Revealed type: `type[ModelReader]`
+t_slice.py:23:27: error[invalid-type-form] Variable `ArticleRead` cannot be used as a type: Variable of type `type[ModelReader]` is not allowed in a return type annotation
+t_slice.py:25:17: info[revealed-type] Revealed type: `ModelReader`
+t_slice.py:26:17: error[missing-attribute] Object of type `ModelReader` has no attribute `avatar`
+t_slice.py:26:17: info[revealed-type] Revealed type: `Unknown`
+t_slice.py:27:5: error[missing-attribute] Object of type `ModelReader` has no attribute `nope`
+t_slice.py:33:17: info[revealed-type] Revealed type: `ModelReader`
+t_slice.py:34:17: error[missing-attribute] Object of type `ModelReader` has no attribute `avatar`
+t_slice.py:34:17: info[revealed-type] Revealed type: `Unknown`
+t_slice.py:35:5: error[missing-attribute] Object of type `ModelReader` has no attribute `nope`
+Found 10 diagnostics
+exit=1

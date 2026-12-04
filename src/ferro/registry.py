@@ -177,10 +177,13 @@ def _entry_points() -> list[str]:
     """Every public query and persistence entry point a model class has: the
     callables ``ferro.models.Model`` itself defines."""
     from .models import Model
+    from .reader import ModelReader
 
+    # PROTOTYPE: the reads moved to ModelReader, so `vars(Model)` alone would
+    # leave `Author.where` unguarded inside a data step.
     return [
         name
-        for name, value in vars(Model).items()
+        for name, value in {**vars(ModelReader), **vars(Model)}.items()
         if not name.startswith("_")
         and callable(getattr(value, "__func__", value))
         and name != "model_config"

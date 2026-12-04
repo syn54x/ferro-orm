@@ -1,0 +1,13 @@
+ty 1.1.0 (bcbb5d295 2026-12-03)
+t_declared.py:28:17: info[revealed-type] Revealed type: `ArticleRead`
+t_declared.py:29:17: info[revealed-type] Revealed type: `bytes`
+t_declared.py:30:17: info[revealed-type] Revealed type: `int | None`
+t_declared.py:31:5: error[missing-attribute] Object of type `ArticleRead` has no attribute `content`
+t_declared.py:32:11: error[missing-attribute] Object of type `ArticleRead` has no attribute `save`
+t_declared.py:34:17: info[revealed-type] Revealed type: `list[ArticleRead]`
+t_declared.py:36:17: info[revealed-type] Revealed type: `ArticleRead | None`
+t_declared.py:46:17: info[revealed-type] Revealed type: `Article`
+t_declared.py:47:17: info[revealed-type] Revealed type: `Article | None`
+t_declared.py:48:17: info[revealed-type] Revealed type: `list[Article]`
+Found 10 diagnostics
+exit=1

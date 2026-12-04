@@ -1,0 +1,16 @@
+pyright 1.1.414
+/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:28:17 - information: Type of "row" is "ArticleRead"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:29:17 - information: Type of "row.avatar" is "bytes"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:30:17 - information: Type of "row.id" is "int | None"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:31:9 - error: Cannot access attribute "content" for class "ArticleRead"
+    Attribute "content" is unknown (reportAttributeAccessIssue)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:32:15 - error: Cannot access attribute "save" for class "ArticleRead"
+    Attribute "save" is unknown (reportAttributeAccessIssue)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:34:17 - information: Type of "rows" is "list[ArticleRead]"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:36:17 - information: Type of "first" is "ArticleRead | None"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:46:17 - information: Type of "await Article.get(pk)" is "Article"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:47:17 - information: Type of "await Article.where(lambda article: article.id == pk).first()" is "Article | None"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_declared.py:48:17 - information: Type of "await Article.all()" is "list[Article]"
+2 errors, 0 warnings, 8 informations
+exit=1

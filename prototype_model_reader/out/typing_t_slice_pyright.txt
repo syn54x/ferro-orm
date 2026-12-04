@@ -1,0 +1,18 @@
+pyright 1.1.414
+/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:18:13 - information: Type of "ArticleRead" is "type[ModelReader]"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:23:27 - error: Variable not allowed in type expression (reportInvalidTypeForm)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:25:17 - information: Type of "row" is "ModelReader"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:26:17 - information: Type of "row.avatar" is "Unknown"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:26:21 - error: Cannot access attribute "avatar" for class "ModelReader"
+    Attribute "avatar" is unknown (reportAttributeAccessIssue)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:27:9 - error: Cannot access attribute "nope" for class "ModelReader"
+    Attribute "nope" is unknown (reportAttributeAccessIssue)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:33:17 - information: Type of "row" is "ModelReader"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:34:17 - information: Type of "row.avatar" is "Unknown"
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:34:21 - error: Cannot access attribute "avatar" for class "ModelReader"
+    Attribute "avatar" is unknown (reportAttributeAccessIssue)
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:35:9 - error: Cannot access attribute "nope" for class "ModelReader"
+    Attribute "nope" is unknown (reportAttributeAccessIssue)
+5 errors, 0 warnings, 5 informations
+exit=1
