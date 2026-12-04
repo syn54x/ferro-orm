@@ -98,6 +98,26 @@ class JOwnerNested(Model):
     pet: Annotated[JCat | JDog, Field(discriminator="kind")] | None = None
 
 
+class JPetScalarFirst(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: int | JCat
+
+
+class JPetModelFirst(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | int
+
+
+class JPetNullable(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: int | JCat | None = None
+
+
+class JNote(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    note: str | list[str]
+
+
 STAMP = datetime(2026, 3, 1, 15, 0, tzinfo=UTC)
 OWNER = UUID("12345678-1234-5678-1234-567812345678")
 
@@ -276,3 +296,79 @@ async def test_a_nullable_discriminated_union_column_reads_back_none(db_url, mod
         await model(id=1, pet=None).save()
     async with ferro.engines.session():
         assert (await model.get(1)).pet is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [JPetScalarFirst, JPetModelFirst, JPetNullable],
+    ids=["scalar-first", "model-first", "nullable"],
+)
+async def test_a_union_with_a_json_member_is_a_json_column(db_url, model):
+    spec = model.__ferro_columns__["pet"]
+    assert spec.logical_type == "json"
+    assert spec.nullable is (model is JPetNullable)
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=JCat(lives=3)).save()
+        await model(id=2, pet=3).save()
+    async with ferro.engines.session():
+        cat_owner = await model.get(1)
+        number_owner = await model.get(2)
+    assert type(cat_owner.pet) is JCat
+    assert cat_owner.pet == JCat(lives=3)
+    assert type(number_owner.pet) is int
+    assert number_owner.pet == 3
+
+
+@pytest.mark.asyncio
+async def test_a_union_of_a_string_and_a_list_reads_back_each_as_saved(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JNote(id=1, note=["a"]).save()
+        await JNote(id=2, note="abc").save()
+    async with ferro.engines.session():
+        assert (await JNote.get(1)).note == ["a"]
+        assert (await JNote.get(2)).note == "abc"
+
+
+@pytest.mark.parametrize(
+    ("declared", "written", "differing"),
+    [
+        (float | int, "float | int", "float and int"),
+        (int | float, "int | float", "int and float"),
+        (str | int, "str | int", "str and int"),
+        (int | str, "int | str", "int and str"),
+        (bool | int, "bool | int", "bool and int"),
+        (datetime | str, "datetime | str", "datetime and str"),
+        (int | Any, "int | Any", "int and Any"),
+        (str | int | None, "str | int | None", "str and int"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_a_union_of_differently_stored_scalars_is_refused(declared, written, differing):
+    with pytest.raises(TypeError) as refusal:
+        type(Model)(
+            "JReading",
+            (Model,),
+            {
+                "__annotations__": {"id": int | None, "value": declared},
+                "id": Field(default=None, primary_key=True),
+                "__module__": __name__,
+            },
+        )
+    assert str(refusal.value) == (
+        f"JReading.value is declared {written}, and {differing} are stored as "
+        "different column types. Declare the column as one of them, or as a "
+        "type stored as JSON (a Pydantic model, a list or a dict)."
+    )
+
+
+def test_a_union_of_members_stored_alike_is_one_column():
+    class JSameKind(Model):
+        id: Annotated[int | None, FerroField(primary_key=True)] = None
+        level: Literal["low"] | Literal["high"] | None = None
+        name: str | Tone = "x"
+
+    assert JSameKind.__ferro_columns__["level"].logical_type == "string"
+    assert JSameKind.__ferro_columns__["name"].logical_type == "string"

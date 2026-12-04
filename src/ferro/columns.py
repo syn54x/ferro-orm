@@ -302,12 +302,6 @@ def _derive_nullable(
     return allows_none
 
 
-def _property_is_integer(prop: dict[str, Any]) -> bool:
-    return prop.get("type") == "integer" or any(
-        item.get("type") == "integer" for item in prop.get("anyOf", [])
-    )
-
-
 def _target_table_name(target: Any) -> str:
     from .registry import REGISTRY
 
@@ -399,31 +393,6 @@ def _union_members(col_info: dict[str, Any]) -> list[dict[str, Any]]:
     return members
 
 
-def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
-    adapter = TypeAdapter(annotation)
-    schema = adapter.json_schema()
-    return adapter, _resolve_nested_refs(schema, _resolve_ref(schema, schema))
-
-
-_cached_stored_type = lru_cache(maxsize=None)(_build_stored_type)
-
-
-def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
-    """Return the adapter and JSON schema of the type a field stores.
-
-    ``annotation`` is the field's own annotation, which holds no validator,
-    serializer or ``Json`` marker: Pydantic keeps those in the field's
-    metadata. So the schema, its local refs inlined, says what the column
-    holds, where the model's schema says what the field accepts (validation
-    side) or prints (serialization side). Both are shared by every field
-    with the same annotation and must not be mutated.
-    """
-    try:
-        return _cached_stored_type(annotation)
-    except TypeError:  # an annotation with unhashable ``Annotated`` metadata
-        return _build_stored_type(annotation)
-
-
 def secret_class_from_annotation(
     hint: Any,
 ) -> type[SecretStr] | type[SecretBytes] | None:
@@ -436,6 +405,98 @@ def secret_class_from_annotation(
     if isinstance(hint, type) and issubclass(hint, (SecretStr, SecretBytes)):
         return hint
     return None
+
+
+def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
+    adapter = TypeAdapter(annotation)
+    schema = adapter.json_schema()
+    prop = _resolve_nested_refs(schema, _resolve_ref(schema, schema))
+    if annotation_is_decimal(annotation):
+        fmt = "decimal"
+    elif secret_class_from_annotation(annotation) is SecretBytes:
+        # Pydantic schemas both secrets as ``format: password``; the
+        # column stores what the secret wraps, and SecretBytes wraps bytes.
+        fmt = "binary"
+    else:
+        return adapter, prop
+    return adapter, {**prop, "format": fmt}
+
+
+_cached_stored_type = lru_cache(maxsize=None)(_build_stored_type)
+
+
+def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
+    """Return the adapter and JSON schema of the type a field stores.
+
+    ``annotation`` is the field's own annotation, which holds no validator,
+    serializer or ``Json`` marker: Pydantic keeps those in the field's
+    metadata. So the schema, its local refs inlined, says what the column
+    holds, where the model's schema says what the field accepts (validation
+    side) or prints (serialization side). Its ``format`` is Ferro's own where
+    the schema's is not the storage (``Decimal``, ``SecretBytes``). Both are
+    shared by every field with the same annotation and must not be mutated.
+    """
+    try:
+        return _cached_stored_type(annotation)
+    except TypeError:  # an annotation with unhashable ``Annotated`` metadata
+        return _build_stored_type(annotation)
+
+
+def _stored_members(annotation: Any) -> list[Any]:
+    """The members of ``annotation`` a column stores: a union's, without ``None``."""
+    hint = annotation
+    while True:
+        alias_value = getattr(hint, "__value__", None)
+        if alias_value is not None:
+            hint = alias_value
+        elif get_origin(hint) is Annotated:
+            hint = get_args(hint)[0]
+        else:
+            break
+    if get_origin(hint) not in (Union, types.UnionType):
+        return [annotation]
+    return [
+        member
+        for arg in get_args(hint)
+        if arg is not type(None)
+        for member in _stored_members(arg)
+    ]
+
+
+def _member_name(member: Any) -> str:
+    if member is type(None):
+        return "None"
+    return getattr(member, "__name__", None) or repr(member)
+
+
+def _stored_logical_type(owner: str, annotation: Any) -> str:
+    """Return the logical type of the column that stores ``annotation``.
+
+    A union's members are each typed as a column of their own. One stored as
+    JSON makes the whole column JSON, whichever member comes first; members
+    stored alike share that type.
+
+    Raises:
+        TypeError: Two members are stored as different column types.
+    """
+    members = _stored_members(annotation)
+    if len(members) > 1:
+        kinds = [_logical_type(_stored_type(member)[1]) for member in members]
+        if "json" in kinds:
+            return "json"
+        other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
+        if other is not None:
+            written = " | ".join(
+                _member_name(arg)
+                for arg in get_args(_scalar_part_of_annotation(annotation))
+            )
+            raise TypeError(
+                f"{owner} is declared {written}, and {_member_name(members[0])} "
+                f"and {_member_name(members[other])} are stored as different "
+                "column types. Declare the column as one of them, or as a type "
+                "stored as JSON (a Pydantic model, a list or a dict)."
+            )
+    return _logical_type(_stored_type(annotation)[1])
 
 
 def _logical_type(col_info: dict[str, Any]) -> str:
@@ -652,18 +713,21 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         # The type facts come from the annotation, the type the field stores;
         # ``prop`` says what the field accepts.
         stored_annotation = field_info.annotation if field_info is not None else ann
-        adapter, type_prop = (
-            _stored_type(stored_annotation)
-            if stored_annotation is not None
-            else (None, prop)
-        )
+        if stored_annotation is not None:
+            adapter, type_prop = _stored_type(stored_annotation)
+            logical_type = _stored_logical_type(
+                f"{model_cls.__name__}.{field_name}", stored_annotation
+            )
+        else:
+            adapter, type_prop = None, prop
+            logical_type = _logical_type(prop)
 
         # The field options come from the field alone, never the JSON schema.
         declared = declared_fields.get(field_name, _NO_FIELD_OPTIONS)
 
         is_pk = bool(declared.primary_key)
         autoincrement = _derive_autoincrement(
-            declared.autoincrement, is_pk, _property_is_integer(type_prop)
+            declared.autoincrement, is_pk, logical_type == "integer"
         )
 
         fk_ref = foreign_key_ref(declared)
@@ -694,23 +758,10 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         db_check = bool(declared.db_check)
 
         secret_cls = secret_class_from_annotation(ann)
-        if annotation_is_decimal(ann):
-            fmt = "decimal"
-        elif secret_cls is SecretBytes:
-            # Pydantic schemas both secrets as ``format: password``; the
-            # column stores what the secret wraps, and SecretBytes wraps bytes.
-            fmt = "binary"
-        else:
-            fmt = type_prop.get("format")
-        effective_prop = (
-            {**type_prop, "format": fmt}
-            if fmt != type_prop.get("format")
-            else type_prop
-        )
 
         json_adapter = (
             adapter
-            if _logical_type(effective_prop) == "json"
+            if logical_type == "json"
             and secret_cls is None
             and stored_annotation is not None
             and _json_needs_validation(stored_annotation)
@@ -731,7 +782,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
 
         specs[field_name] = ColumnSpec(
             name=field_name,
-            logical_type=_logical_type(effective_prop),
+            logical_type=logical_type,
             nullable=nullable,
             primary_key=is_pk,
             autoincrement=autoincrement,
@@ -745,7 +796,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
                 if secret_cls is not None
                 else _column_default(prop, field_info, ann)
             ),
-            format=fmt,
+            format=type_prop.get("format"),
             python_type=python_type,
             enum_values=tuple(enum_values) if isinstance(enum_values, list) else None,
             enum_type_name=enum_type_name,

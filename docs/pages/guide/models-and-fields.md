@@ -122,6 +122,8 @@ Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads bac
 --8<-- "docs/examples/models_and_fields.py:json-round-trip"
 ```
 
+A union with a JSON-family member, such as `int | Dimensions` or `list[str] | str`, is one JSON column too, whichever member comes first, and each value reads back as the type it was saved as. A union of types stored as different columns, such as `float | int` or `str | int`, raises `TypeError` when the class is defined: declare one of the types. `X | None` is the nullable column of `X`.
+
 `jsonb` is binary storage that PostgreSQL can index and compare, and it is the type PostgreSQL recommends. It does not keep the text you wrote: keys come back sorted, a duplicate key keeps its last value, and whitespace is dropped. Python's `==` ignores dict key order, so the assertions above hold. If you iterate the keys and need their insertion order, or need the stored text byte for byte, declare `db_type="json"` on that field. `db_type="jsonb"` on a field outside the JSON family, such as an `int`, raises `TypeError` when the class is defined.
 
 On SQLite both tokens store plain JSON text, so switching between them changes nothing there. On PostgreSQL the switch is a declaration edit: with [`migrate_updates`](schema/auto-migrate.md) on, the pass runs one `ALTER TABLE ... TYPE ... USING ...` and existing values survive the cast. A [migration](schema/migrations.md) and the [Alembic bridge](schema/alembic.md) write the same statement.
