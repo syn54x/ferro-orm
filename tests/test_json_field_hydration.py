@@ -19,7 +19,7 @@ import pytest
 from pydantic import BaseModel
 
 import ferro
-from ferro import FerroField, Model
+from ferro import FerroField, Field, Model
 from ferro.models import _hydrated_returning
 from ferro.raw import execute
 
@@ -66,6 +66,36 @@ class JNative(Model):
 class JLiteral(Model):
     id: Annotated[int | None, FerroField(primary_key=True)] = None
     tones: list[Literal[Tone.WARM]] = []
+
+
+class JCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    lives: int = 9
+
+
+class JDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    good: bool = True
+
+
+class JOwner(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | JDog = Field(discriminator="kind")
+
+
+class JOwnerAnnotated(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: Annotated[JCat | JDog, Field(discriminator="kind")]
+
+
+class JOwnerNullable(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | JDog | None = Field(default=None, discriminator="kind")
+
+
+class JOwnerNested(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: Annotated[JCat | JDog, Field(discriminator="kind")] | None = None
 
 
 STAMP = datetime(2026, 3, 1, 15, 0, tzinfo=UTC)
@@ -214,3 +244,35 @@ async def test_literal_of_an_enum_member_hydrates_as_the_member(db_url):
         fetched = await JLiteral.get(1)
     assert fetched.tones == [Tone.WARM]
     assert type(fetched.tones[0]) is Tone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [JOwner, JOwnerAnnotated, JOwnerNullable, JOwnerNested],
+    ids=["assignment", "annotated", "nullable", "nested-in-optional"],
+)
+async def test_a_discriminated_union_column_hydrates_as_the_saved_class(db_url, model):
+    assert model.__ferro_columns__["pet"].logical_type == "json"
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=JDog()).save()
+        await model(id=2, pet=JCat(lives=3)).save()
+    async with ferro.engines.session():
+        dog_owner = await model.get(1)
+        cat_owner = await model.get(2)
+    assert type(dog_owner.pet) is JDog
+    assert dog_owner.pet == JDog()
+    assert type(cat_owner.pet) is JCat
+    assert cat_owner.pet == JCat(lives=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [JOwnerNullable, JOwnerNested])
+async def test_a_nullable_discriminated_union_column_reads_back_none(db_url, model):
+    assert model.__ferro_columns__["pet"].nullable
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=None).save()
+    async with ferro.engines.session():
+        assert (await model.get(1)).pet is None

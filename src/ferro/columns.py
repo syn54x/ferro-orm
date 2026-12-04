@@ -355,25 +355,48 @@ def _resolve_ref(schema: dict[str, Any], col_info: dict[str, Any]) -> dict[str, 
 
 
 def _resolve_nested_refs(
-    schema: dict[str, Any], col_info: dict[str, Any]
+    schema: dict[str, Any], col_info: dict[str, Any], depth: int = 2
 ) -> dict[str, Any]:
-    """Resolve local refs in one-level nested ``anyOf`` entries."""
-    any_of = col_info.get("anyOf")
-    if not isinstance(any_of, list):
-        return col_info
-    resolved_any_of: list[Any] = []
-    changed = False
-    for candidate in any_of:
-        if not isinstance(candidate, dict):
-            resolved_any_of.append(candidate)
+    """Resolve local refs among the members of an ``anyOf`` or ``oneOf``.
+
+    Pydantic writes a plain union as ``anyOf`` and a discriminated one as
+    ``oneOf``, and nests the second in the first when the union is nullable,
+    so the members are read ``depth`` levels down.
+    """
+    resolved = col_info
+    for key in ("anyOf", "oneOf"):
+        members = col_info.get(key)
+        if not isinstance(members, list):
             continue
-        resolved_candidate = _resolve_ref(schema, candidate)
-        if resolved_candidate is not candidate:
-            changed = True
-        resolved_any_of.append(resolved_candidate)
-    if not changed:
-        return col_info
-    return {**col_info, "anyOf": resolved_any_of}
+        resolved = {
+            **resolved,
+            key: [
+                _resolve_union_member(schema, member, depth)
+                if isinstance(member, dict)
+                else member
+                for member in members
+            ],
+        }
+    return resolved
+
+
+def _resolve_union_member(
+    schema: dict[str, Any], member: dict[str, Any], depth: int
+) -> dict[str, Any]:
+    member = _resolve_ref(schema, member)
+    return _resolve_nested_refs(schema, member, depth - 1) if depth > 1 else member
+
+
+def _union_members(col_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """The members of a schema's ``anyOf`` or ``oneOf``, a nested union's inlined."""
+    members: list[dict[str, Any]] = []
+    for key in ("anyOf", "oneOf"):
+        for member in col_info.get(key) or ():
+            if not isinstance(member, dict):
+                continue
+            nested = _union_members(member) if member.get("type") is None else []
+            members.extend(nested or [member])
+    return members
 
 
 def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
@@ -471,22 +494,18 @@ def _column_default(prop: dict[str, Any], field_info: Any, annotation: Any) -> A
 
 
 def _effective_type_and_format(col_info: dict[str, Any]) -> tuple[Any, Any]:
-    """Resolve concrete type/format from direct fields or ``anyOf`` unions."""
+    """Resolve concrete type/format from direct fields or a union's members."""
     field_type = col_info.get("type")
     field_format = col_info.get("format")
     if field_type is not None:
         return field_type, field_format
-    any_of = col_info.get("anyOf")
-    if isinstance(any_of, list):
-        for candidate in any_of:
-            if not isinstance(candidate, dict):
-                continue
-            candidate_type = candidate.get("type")
-            if candidate_type is None or candidate_type == "null":
-                continue
-            # A top-level format on a union is Ferro's own override (decimal,
-            # SecretBytes → binary), so it outranks the member's.
-            return candidate_type, field_format or candidate.get("format")
+    for candidate in _union_members(col_info):
+        candidate_type = candidate.get("type")
+        if candidate_type is None or candidate_type == "null":
+            continue
+        # A top-level format on a union is Ferro's own override (decimal,
+        # SecretBytes → binary), so it outranks the member's.
+        return candidate_type, field_format or candidate.get("format")
     return field_type, field_format
 
 
