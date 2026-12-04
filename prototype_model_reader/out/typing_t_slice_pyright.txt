@@ -14,5 +14,6 @@ pyright 1.1.414
     Attribute "avatar" is unknown (reportAttributeAccessIssue)
   /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:35:9 - error: Cannot access attribute "nope" for class "ModelReader"
     Attribute "nope" is unknown (reportAttributeAccessIssue)
-5 errors, 0 warnings, 5 informations
+  /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/typing/t_slice.py:39:13 - information: Type of "Article.avatar" is "bytes"
+5 errors, 0 warnings, 6 informations
 exit=1

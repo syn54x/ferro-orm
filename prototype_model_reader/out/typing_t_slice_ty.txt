@@ -9,5 +9,6 @@ t_slice.py:33:17: info[revealed-type] Revealed type: `ModelReader`
 t_slice.py:34:17: error[missing-attribute] Object of type `ModelReader` has no attribute `avatar`
 t_slice.py:34:17: info[revealed-type] Revealed type: `Unknown`
 t_slice.py:35:5: error[missing-attribute] Object of type `ModelReader` has no attribute `nope`
-Found 10 diagnostics
+t_slice.py:39:13: info[revealed-type] Revealed type: `bytes`
+Found 11 diagnostics
 exit=1

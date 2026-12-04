@@ -1,8 +1,8 @@
 3.14.5 pydantic 2.12.5 /Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/src/ferro/__init__.py
 FERRO_POSTGRES_URL set: False
-avatar AttributeError avatar
-title AttributeError title
-id AttributeError id
+avatar Article.avatar
+title Article.title
+id Article.id
 FieldInfo(annotation=bytes, required=True, metadata=[EncodedBytes(encoder=<class 'pydantic.types.Base64Encoder'>)])
 <class 'pydantic.fields.FieldInfo'>
 fastapi 0.165.1

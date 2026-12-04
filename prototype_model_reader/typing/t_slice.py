@@ -33,3 +33,7 @@ async def loose(pk: int):
     reveal_type(row)  # S7
     reveal_type(row.avatar)  # S8
     row.nope  # S9
+
+
+ViaAttr = Article.slice(Article.avatar)  # S10: the class-attribute spelling
+reveal_type(Article.avatar)  # S11
