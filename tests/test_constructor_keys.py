@@ -160,14 +160,20 @@ async def test_every_constructing_class_method_refuses_the_relation(db_url):
         assert await m.Player.select().count() == 1
 
 
-def test_model_validate_refuses_the_relation():
+def test_model_validate_refuses_the_relation_as_an_extra_input():
     m = _declare()
     team = m.Team(id=1, name="Rustaceans")
 
-    with pytest.raises(TypeError) as refused:
+    with pytest.raises(ValidationError) as refused:
         m.Player.model_validate({"handle": "ferris", "team": team})
 
-    assert str(refused.value) == REFUSAL
+    # `team_id` is missing too: the relation never fills its key column.
+    extra = [
+        error["loc"]
+        for error in refused.value.errors()
+        if error["type"] == "extra_forbidden"
+    ]
+    assert extra == [("team",)]
 
 
 @pytest.mark.asyncio

@@ -20,7 +20,8 @@ if TYPE_CHECKING:
     from .rowsecurity import RowSecurity
     from .session import Session
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, GetCoreSchemaHandler
+from pydantic_core import CoreSchema, PydanticCustomError, core_schema
 
 from ._bind_payload import (
     apply_save_exclude,
@@ -46,7 +47,7 @@ from ._core import (
 )
 from . import _unloaded
 from ._key import CheckerGeneric, K, _Keyed, _Pk
-from .base import ManyToManyRelation, ReverseRelation
+from .base import FerroField, ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
 from .metaclass import (
     ModelMetaclass,
@@ -124,6 +125,32 @@ def _refuse_relation_keywords(model_cls: type, names: Any) -> None:
     if not model_cls.model_fields[spec.fk_column].is_required():
         refusal += f", or set {instance}.{name} = {name} on the instance"
     raise TypeError(refusal)
+
+
+def _wrapped(schema: Any, kind: str) -> Any:
+    """The `kind` schema under the validators wrapping `schema`, or `None`."""
+    while schema is not None and schema["type"] != kind:
+        schema = schema.get("schema")
+    return schema
+
+
+def _refuse_generated_input(model_cls: type, name: str, field: Any) -> None:
+    """Make a validated body that sets generated field `name` an error at its key.
+
+    The refusal runs inside the field's default, so a body without the key
+    still takes the default, and the JSON schema reads the inner schema.
+    """
+
+    def refuse(value: Any) -> Any:
+        raise PydanticCustomError(
+            "generated_column",
+            f"{generated_refusal(model_cls, name)}; drop {name} from the input",
+        )
+
+    holder = field["schema"] if field["schema"]["type"] == "default" else field
+    holder["schema"] = core_schema.no_info_before_validator_function(
+        refuse, holder["schema"]
+    )
 
 
 def _field_eq(field_name: str, value: Any) -> Predicate[Any]:
@@ -441,6 +468,35 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         extra="forbid",
     )
     """Pydantic settings shared by every model; a subclass may extend them."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: Any, handler: GetCoreSchemaHandler, /
+    ) -> CoreSchema:
+        # `Model.__init__` refuses keywords and calls Pydantic's, so
+        # validation can skip it. Through it, pydantic-core would hand JSON
+        # to `__init__` as Python values, where a strict `datetime` refuses
+        # its JSON string. A subclass's own `__init__` still runs.
+        schema = handler(source)
+        # A complete class's schema is already this one; `Model` itself is
+        # unbound while its own class statement runs.
+        if cls.__pydantic_complete__ or (
+            cls.__init__ is not globals().get("Model", cls).__init__
+        ):
+            return schema
+        model = _wrapped(handler.resolve_ref_schema(schema), "model")
+        if model is None:
+            return schema
+        model["custom_init"] = False
+        # `__ferro_generated__` is published later, by the schema compile.
+        fields = _wrapped(model["schema"], "model-fields")["fields"]
+        for name, info in cls.__pydantic_fields__.items():
+            if any(
+                isinstance(meta, FerroField) and meta.generated is not None
+                for meta in info.metadata
+            ):
+                _refuse_generated_input(cls, name, fields[name])
+        return schema
 
     def __init__(self, **data: Any):
         """Build an instance in memory, without saving it.
