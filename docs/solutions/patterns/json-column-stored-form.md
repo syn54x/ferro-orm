@@ -7,7 +7,8 @@ related_files:
   - src/ferro/_bind_payload.py
   - src/ferro/columns.py
   - src/ferro/metaclass.py
-related_issues: [1064]
+  - src/ferro/serializers.py
+related_issues: [1064, 1067]
 captured: 2026-12-04
 ---
 
@@ -52,11 +53,19 @@ for the model's own columns. The other direction cannot work:
   validates with `by_alias=True, by_name=True`, so a document under field
   names loads, and so does one stored under aliases before this rule.
 
+Both writers pass the save marker `SAVING` as the dump's context, which
+`ferro.serializers` reads to leave a serializer declared `skip_on_save=True`
+out of the stored form. A write whose stored form would not read back equal
+to the value held is refused by `refuse_changed_stored_form`
+(`src/ferro/_bind_payload.py`, AGENTS.md I-19).
+
 ## When to apply
 
 - A new writer of a JSON document (a new write path, a default, a backfill)
   calls `stored_json` or `stored_fields`.
 - A new reader calls `read_stored_json`.
+- A new write path that sets a JSON column also calls
+  `refuse_changed_stored_form` with the value held and the value stored.
 - A second `model_dump` or `to_json` of a nested model for storage, or a
   second `validate_python` of a stored document, is the mistake to avoid. The
   `to_json` in `_canonical_wire_value` is the scalar cascade of AGENTS.md I-13

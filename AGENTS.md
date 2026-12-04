@@ -1071,6 +1071,68 @@ Pinned in
 
 ---
 
+## I-19: A nested value is stored as held, or the write is refused
+
+A lamp holds its card in a JSON column, and the card masks its number
+wherever it is shown:
+
+```python
+class Card(BaseModel):
+    number: str
+
+    @pydantic.field_serializer("number")
+    def mask(self, v):
+        return "****" + v[-4:]
+
+class Lamp(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    card: Card
+
+await Lamp(id=1, card=Card(number="4111111111111111")).save()
+# DataError: Lamp.card would not read back as it was saved: the stored JSON
+# holds number='****1111' and the instance holds number='4111111111111111'.
+# If a serializer changes the value, import it from ferro in place of
+# pydantic and pass skip_on_save=True. The nested model must read back what
+# it dumps.
+```
+
+A write stores a JSON column as Pydantic's dump of the value and a fetch
+validates that dump, so the mask would be what the row holds, with no error.
+So every write that sets a JSON column with a hydration converter is refused
+with that `DataError`, before the statement is sent, when its stored form
+would not read back equal to the value held. One function decides it,
+`refuse_changed_stored_form` in `src/ferro/_bind_payload.py`, which reads the
+stored value back through the column's hydration converter and compares.
+Today it is called by:
+
+- `save()` as insert, update and upsert, through `stored_as_held`, for the
+  columns the statement sets (a column `only=` or `exclude=` leaves out is
+  not checked);
+- `bulk_create()`, through `stored_as_held`, for every row before the first
+  statement;
+- the `SET` literals of a query `update()`, keyword and recipe, in
+  `_literal_assignment` (`src/ferro/query/wire.py`).
+
+The stored form has one owner, `src/ferro/_stored_json.py`: `stored_fields`
+and `stored_json` are the only dumps of a JSON column's value for storage,
+keyed by field name, and both pass the save marker `SAVING` as the dump's
+context. A serializer leaves the stored form only through Ferro's wrapper
+with `skip_on_save=True` (`ferro.field_serializer`, `ferro.model_serializer`,
+`ferro.PlainSerializer`, `ferro.WrapSerializer`); `_saving` in
+`src/ferro/serializers.py` is the one function that reads the marker, by
+identity.
+
+A new write path that sets a JSON column dumps through `stored_json` or
+`stored_fields` and calls `refuse_changed_stored_form`. A second comparison
+of a held value with its stored form, a warning in place of the `DataError`,
+a second dump of a nested value for storage or a second reader of the save
+marker is an I-19 violation. A nested secret and a nested `exclude=True`
+field have no stored form and are refused, each naming its fix. Pinned by
+`tests/test_stored_form.py` (`test_every_write_refuses_a_changed_nested_value`,
+`test_one_module_owns_the_save_marker`).
+
+---
+
 ## Agent skills
 
 ### Issue tracker

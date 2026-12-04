@@ -39,6 +39,12 @@ from .exceptions import (
     UniqueViolationError,
 )
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
+from .serializers import (
+    PlainSerializer,
+    WrapSerializer,
+    field_serializer,
+    model_serializer,
+)
 from .models import Model, ModelConnection, evict_instance, transaction
 from .pass_report import (
     ExecutedStatement,
@@ -638,6 +644,10 @@ __all__ = [
     "Field",
     "Check",
     "fn",
+    "field_serializer",
+    "model_serializer",
+    "PlainSerializer",
+    "WrapSerializer",
     "RowSecurity",
     "RowPolicy",
     "ManyToMany",

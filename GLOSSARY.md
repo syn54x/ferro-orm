@@ -44,6 +44,10 @@ _Avoid_: Fallback type, emulation, downgrade
 A field whose values Ferro stores as JSON documents: `dict`, `list` (any element type, including nested models), or a nested Pydantic model. Only json-family fields may opt into JSON storage tokens such as `jsonb`.
 _Avoid_: Object field, blob field, document column
 
+**Stored form**:
+What a write puts in a JSON column for a nested value: Pydantic's JSON dump of it, made with Ferro's save marker set, so a serializer declared `skip_on_save=True` is left out. A write is refused when the stored form does not read back equal to the value held.
+_Avoid_: Serialized form, JSON dump, wire form
+
 **Column spec**:
 The single authoritative record of one column's facts — identity, type, and constraints — derived exactly once from the field declaration. Provisional at class-body time; authoritative once relationship resolution completes.
 _Avoid_: Column metadata, enriched schema property, field dict

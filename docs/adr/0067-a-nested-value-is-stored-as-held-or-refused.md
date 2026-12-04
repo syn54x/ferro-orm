@@ -1,0 +1,53 @@
+# A nested value is stored as held, or the write is refused
+
+```python
+from pydantic import BaseModel
+from ferro import Field, Model, field_serializer   # the serializer comes from ferro
+
+
+class Card(BaseModel):
+    number: str
+
+    @field_serializer("number", skip_on_save=True)
+    def mask(self, v):
+        return "****" + v[-4:]
+
+
+class Lamp(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    card: Card
+
+
+lamp = Lamp(id=1, card=Card(number="4111111111111111"))
+lamp.model_dump()["card"]          # {'number': '****1111'}: output is still masked
+await lamp.save()                  # the row holds {"number": "4111111111111111"}
+(await Lamp.get(1)).card.number    # '4111111111111111', in a later session
+```
+
+A JSON column's stored form is the dump a write makes of the value: Pydantic's JSON dump, keyed by field name, made with Ferro's save marker as its context. A fetch reads it back by validating it. A write whose dump does not read back equal to the value held is refused with a `DataError` before any statement is sent, so a row never holds a value the instance did not. A serializer leaves the stored form in one way only: it is declared through Ferro's wrapper (`ferro.field_serializer`, `ferro.model_serializer`, `ferro.PlainSerializer`, `ferro.WrapSerializer`) with `skip_on_save=True`. The wrapper is Pydantic's own plus that keyword, and the function under it is written as for Pydantic. On a save the function is not called and the value is serialized as its declared type would be with no serializer on it; every other dump still calls it.
+
+The same `Card` with the serializer imported from `pydantic` is refused at the write:
+
+```text
+DataError: Lamp.card would not read back as it was saved: the stored JSON holds number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. The nested model must read back what it dumps.
+```
+
+Before this, the row held `{"number": "****1111"}` and nothing raised: the real number was gone once the instance was.
+
+Decided 2026-12-04 (Taylor): "Refuse at save is a reasonable first solution, but maybe isn't the best. Can Ferro provide an interface or some other means of allowing the user to skip a serializer during save?" and, on the shape of that interface, "The user basically gets to write their pydantic validators / serializers normally".
+
+Rejected alternatives:
+
+- **A `ferro.saving(info)` helper the user calls inside a normal Pydantic serializer.** The user has to change how the function is written, and every serializer grows a branch.
+- **Ferro's own serializer-free walk of nested values.** It stores faithfully, but it is a second serialization engine beside Pydantic's: unions, dataclasses, `NamedTuple`, `RootModel` and every type whose only JSON form is a serializer would each need a rule.
+- **Refusing at class definition every nested model with a serializer.** It costs nothing at runtime, but it refuses serializers that read back, such as one that writes a `Decimal` as text.
+
+Consequences:
+
+- One function, `refuse_changed_stored_form` in `src/ferro/_bind_payload.py`, makes the check, and every write that sets a JSON column with a hydration converter calls it: `save()` as insert, update and upsert, `bulk_create()` (every row before the first statement) and the `SET` literals of a query `update()` in both forms. A column a `save(only=...)` does not set is not checked.
+- A value that is already plain JSON data (a `dict` given to `update()`) equals its dump and passes without a read-back.
+- A nested `SecretStr` or `SecretBytes` (stored as its mask) and a nested `Field(exclude=True)` field holding a non-default value have no stored form and are refused, each with its own fix.
+- The save marker is one object, `SAVING` in `src/ferro/_stored_json.py`, which that module's two writers pass as the dump's context. `src/ferro/serializers.py` holds the one function that reads it, by identity, so no context a user passes is taken for a save.
+- The cost, measured: about 7 µs per save for one nested-model column, and nothing for a model without one.
+- A serializer on the Ferro model's own column still runs on a save unless it is declared `skip_on_save=True`; top-level columns are not read back.
+- A fetch re-runs a nested model's validators. That is the other half of the pair and is decided with the validator wrappers.

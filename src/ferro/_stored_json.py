@@ -4,26 +4,37 @@ A nested value is stored under its field names, whatever aliases it declares,
 and read back under field names or aliases. Every writer of a JSON document
 calls `stored_json` or `stored_fields`, and every reader `read_stored_json`,
 so the two cannot drift. Imports nothing from `ferro`.
+
+A writer dumps with the save marker `SAVING` as Pydantic's serialization
+context, which `ferro.serializers` reads to leave a serializer declared
+`skip_on_save=True` out of the stored form.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_json
 
+# What a dump for storage carries as its context, known by identity. An empty
+# read-only mapping, so a serializer that reads `info.context` as a dict works.
+SAVING: Any = MappingProxyType({})
+
 
 def stored_json(value: Any) -> Any:
     """Return the JSON-native value to store for `value`, keyed by field name."""
-    return json.loads(to_json(value, by_alias=False))
+    return json.loads(to_json(value, by_alias=False, context=SAVING))
 
 
 def stored_fields(instance: BaseModel, *, exclude: set[str]) -> dict[str, Any]:
     """Return the dump `save()` binds for `instance`, keyed by field name."""
-    return instance.model_dump(mode="json", by_alias=False, exclude=exclude)
+    return instance.model_dump(
+        mode="json", by_alias=False, exclude=exclude, context=SAVING
+    )
 
 
 def read_stored_json(adapter: TypeAdapter[Any]) -> Callable[[Any], Any]:

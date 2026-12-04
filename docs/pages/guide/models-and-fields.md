@@ -131,6 +131,61 @@ A filter compares a JSON column as a whole value. The query builder has no conta
 !!! note "Changed in 0.15"
     Before 0.15, a `dict` or `list` field without `db_type` created a plain `json` column on PostgreSQL. Read [Upgrading to 0.15](../upgrading.md#upgrading-to-015) before you connect such a database with `migrate_updates`.
 
+#### Serializers on a nested model
+
+A write stores a nested model as Pydantic dumps it, and a fetch validates that document, so the row has to hold what the instance holds. A serializer written for showing a value, such as one that masks a card number, would otherwise put the mask in the row. Import the serializer from `ferro` in place of `pydantic` and pass `skip_on_save=True`, and Ferro leaves it out of what it stores:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/nested_serializers.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/nested_serializers_annotated.py:models"
+    ```
+
+Every other dump still masks the number:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:round-trip"
+```
+
+<!-- prints: nested_serializers.py:round-trip -->
+```text
+{'number': '****1111'}
+```
+
+The row holds `{"number": "4111111111111111"}`, stored as a `str` field with no serializer would be, and a fetch returns it:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:fetched"
+```
+
+<!-- prints: nested_serializers.py:fetched -->
+```text
+4111111111111111
+```
+
+`ferro` exports [`field_serializer`](../api/fields.md#ferro.field_serializer), [`model_serializer`](../api/fields.md#ferro.model_serializer), [`PlainSerializer`](../api/fields.md#ferro.PlainSerializer) and [`WrapSerializer`](../api/fields.md#ferro.WrapSerializer). Each takes what Pydantic's takes plus `skip_on_save`, and the function under it is written as for Pydantic. It works inside a `list` or a `dict` of nested models, and on a field of the Ferro model itself.
+
+Without `skip_on_save=True`, a write that would store a changed value is refused before any statement is sent. The same card with `pydantic.field_serializer`:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:refused"
+```
+
+<!-- prints: nested_serializers.py:refused -->
+```text
+DataError: Shelf.card would not read back as it was saved: the stored JSON holds number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. The nested model must read back what it dumps.
+```
+
+`save()`, `bulk_create()` and `update()` all make the check. A serializer whose output reads back equal, such as one that writes a `Decimal` as text, needs no keyword.
+
+Two declarations have no stored form, and a write that would lose their value is refused the same way. A nested field declared `Field(exclude=True)` is left out of the document: take `exclude=True` off the stored model and leave the field out of your response model. A `SecretStr` or `SecretBytes` inside a nested model dumps as its mask: declare the secret as a column of its own on the Ferro model, where the real value is stored, or type the nested field `str`.
+
 ## Primary keys
 
 ### Auto-increment
