@@ -400,7 +400,7 @@ def stored_as_held(instance: Any, payload: dict[str, Any]) -> dict[str, Any]:
             instance holds it.
     """
     model_cls = type(instance)
-    for name, (kind, _) in model_cls._hydration_converters.items():
+    for name, (kind, _) in getattr(model_cls, "_hydration_converters", {}).items():
         if kind == "json" and name in payload:
             refuse_changed_stored_form(
                 model_cls, name, getattr(instance, name, None), payload[name]
