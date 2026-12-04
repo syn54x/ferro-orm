@@ -12,6 +12,7 @@ import json
 import types
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 from typing import (
     Annotated,
     Any,
@@ -375,6 +376,31 @@ def _resolve_nested_refs(
     return {**col_info, "anyOf": resolved_any_of}
 
 
+def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
+    adapter = TypeAdapter(annotation)
+    schema = adapter.json_schema()
+    return adapter, _resolve_nested_refs(schema, _resolve_ref(schema, schema))
+
+
+_cached_stored_type = lru_cache(maxsize=None)(_build_stored_type)
+
+
+def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
+    """Return the adapter and JSON schema of the type a field stores.
+
+    ``annotation`` is the field's own annotation, which holds no validator,
+    serializer or ``Json`` marker: Pydantic keeps those in the field's
+    metadata. So the schema, its local refs inlined, says what the column
+    holds, where the model's schema says what the field accepts (validation
+    side) or prints (serialization side). Both are shared by every field
+    with the same annotation and must not be mutated.
+    """
+    try:
+        return _cached_stored_type(annotation)
+    except TypeError:  # an annotation with unhashable ``Annotated`` metadata
+        return _build_stored_type(annotation)
+
+
 def secret_class_from_annotation(
     hint: Any,
 ) -> type[SecretStr] | type[SecretBytes] | None:
@@ -548,9 +574,14 @@ def foreign_key_ref(options: FerroField) -> ForeignKeyRef | None:
 def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     """Build one `ColumnSpec` per schema property, in model-field order.
 
-    Reads Pydantic's `model_json_schema()` exactly once, the only place in
-    Ferro that consumes it. Callers store the result on
-    `cls.__ferro_columns__` and must replace it, never mutate it.
+    A column's type (its logical type and format) is read from the field's
+    own annotation, the type the field stores. A validator's
+    `json_schema_input_type`, a serializer and `Json[...]` never change it.
+
+    Which fields are columns, and each one's default and enum values, are
+    read from Pydantic's `model_json_schema()`, by field name. It is read
+    exactly once, here and nowhere else in Ferro. Callers store the result
+    on `cls.__ferro_columns__` and must replace it, never mutate it.
 
     Args:
         model_cls: The model class.
@@ -599,12 +630,21 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             ann = field_info.annotation if field_info is not None else None
         python_type = _scalar_part_of_annotation(ann) if ann is not None else None
 
+        # The type facts come from the annotation, the type the field stores;
+        # ``prop`` says what the field accepts.
+        stored_annotation = field_info.annotation if field_info is not None else ann
+        adapter, type_prop = (
+            _stored_type(stored_annotation)
+            if stored_annotation is not None
+            else (None, prop)
+        )
+
         # The field options come from the field alone, never the JSON schema.
         declared = declared_fields.get(field_name, _NO_FIELD_OPTIONS)
 
         is_pk = bool(declared.primary_key)
         autoincrement = _derive_autoincrement(
-            declared.autoincrement, is_pk, _property_is_integer(prop)
+            declared.autoincrement, is_pk, _property_is_integer(type_prop)
         )
 
         fk_ref = foreign_key_ref(declared)
@@ -642,16 +682,19 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             # column stores what the secret wraps, and SecretBytes wraps bytes.
             fmt = "binary"
         else:
-            fmt = prop.get("format")
-        effective_prop = {**prop, "format": fmt} if fmt != prop.get("format") else prop
+            fmt = type_prop.get("format")
+        effective_prop = (
+            {**type_prop, "format": fmt}
+            if fmt != type_prop.get("format")
+            else type_prop
+        )
 
-        json_annotation = field_info.annotation if field_info is not None else ann
         json_adapter = (
-            TypeAdapter(json_annotation)
+            adapter
             if _logical_type(effective_prop) == "json"
             and secret_cls is None
-            and json_annotation is not None
-            and _json_needs_validation(json_annotation)
+            and stored_annotation is not None
+            and _json_needs_validation(stored_annotation)
             else None
         )
 

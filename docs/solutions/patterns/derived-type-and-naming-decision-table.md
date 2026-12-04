@@ -33,6 +33,43 @@ artifact names are built only by the `ferro-ddl-lowering` helpers, exposed to
 Python over `_core` FFI. Parity tests demote to regression sentinels over the
 shared code — nothing re-implements the rules.
 
+## Where the logical type comes from
+
+`logical_type` and `format` are read from the field's own annotation, the type
+the field stores, and never from the model's JSON schema. Two fields that store
+a `list[str]` are the same JSON column, whatever their validators accept:
+
+```python
+def split(value):
+    return value.split(",") if isinstance(value, str) else value
+
+
+class Typed(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    tags: Annotated[
+        list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+    ] = []
+```
+
+`Typed.tags` is `json` (`jsonb` on Postgres) and hydrates as a list. Neither
+side of the model's schema can say that:
+
+- The validation side (`model_json_schema()`) says what the field accepts.
+  With `json_schema_input_type=str | list[str]` that is a string or an array,
+  and with `Json[list[str]]` it is a string, so the column was text and the
+  value came back as the str `'["x"]'` (#1062).
+- The serialization side (`model_json_schema(mode="serialization")`) says what
+  the field prints. A `field_serializer` or `PlainSerializer` would change the
+  column, a `Decimal` column would be text, and a `@computed_field` would
+  become a column.
+
+`build_column_specs` therefore takes the type facts from
+`TypeAdapter(field_info.annotation).json_schema()` (`_stored_type` in
+`src/ferro/columns.py`): Pydantic keeps validators, serializers and the `Json`
+marker in the field's metadata, outside the annotation. The model's schema
+still decides which fields are columns, and gives each its default and enum
+values.
+
 ## The derived-type decision table
 
 `db_type` (explicit) always wins, via `db_type_token_to_canonical`. Otherwise
