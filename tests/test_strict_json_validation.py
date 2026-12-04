@@ -129,9 +129,7 @@ def test_a_generated_column_in_a_validated_body_is_refused_naming_the_fix():
     Transaction = _declare_transaction()
 
     for validate in (
-        lambda: Transaction.model_validate_json(
-            '{"amount_minor": -5, "direction": 1}'
-        ),
+        lambda: Transaction.model_validate_json('{"amount_minor": -5, "direction": 1}'),
         lambda: Transaction.model_validate({"amount_minor": -5, "direction": 1}),
     ):
         with pytest.raises(ValidationError) as refused:
