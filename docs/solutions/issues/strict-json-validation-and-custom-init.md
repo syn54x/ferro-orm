@@ -36,7 +36,7 @@ Pydantic sets `custom_init=True` on the core schema of any model whose `__init__
 
 The constructor still runs `Model.__init__`, so `Player(team=team)` keeps its `TypeError`. On the validate path the three refusals move:
 
-- A generated column gets a before validator on its inner schema, inside its default wrapper. A body that sets it is a `ValidationError` of type `generated_column` at that key, ending `; drop <name> from the input`. A body without the key still takes the default, and the JSON schema reads the inner schema, so it does not change. The hook reads `generated` from each field's `FerroField` metadata, because `__ferro_generated__` is published later, by the schema compile.
+- A generated column gets a before validator on its inner schema, inside its default wrapper. A body that sets it is a `ValidationError` of type `generated_column` at that key, ending `; drop <name> from the input`. A body without the key still takes the default, and the JSON schema reads the inner schema, so it does not change. The default schema carries `validate_default=False`, because under `validate_default=True` Pydantic would run the placeholder `None` through the refusal for a body that never set the key. The refusal also reaches `model_validate(obj, from_attributes=True)`: an object with an attribute named after the generated column is refused. The hook reads `generated` from each field's `FerroField` metadata, because `__ferro_generated__` is published later, by the schema compile.
 - A retired field's name or a relation's name is Pydantic's own `extra_forbidden` (`Extra inputs are not permitted`), which no longer names the fix.
 
 ## Why a relation or retired name reads `extra_forbidden`
