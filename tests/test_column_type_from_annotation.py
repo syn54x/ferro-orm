@@ -12,11 +12,15 @@ from typing import Annotated, Any
 import pytest
 from pydantic import (
     BeforeValidator,
+    GetPydanticSchema,
     Json,
+    PlainSerializer,
     PlainValidator,
+    WithJsonSchema,
     WrapValidator,
     field_validator,
 )
+from pydantic_core import core_schema
 
 import ferro
 from ferro import Field, Model
@@ -87,6 +91,40 @@ class CtNullable(Model):
     ] = None
 
 
+class CtNested(Model):
+    """The validator sits inside the union, where Pydantic leaves it."""
+
+    id: int | None = Field(default=None, primary_key=True)
+    tags: (
+        Annotated[
+            list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+        ]
+        | None
+    ) = None
+
+
+class Cents:
+    """A class Pydantic has no schema for: its metadata is its definition."""
+
+    def __init__(self, amount: int) -> None:
+        self.amount = amount
+
+
+CentsColumn = Annotated[
+    Cents,
+    PlainValidator(lambda v: v if isinstance(v, Cents) else Cents(v)),
+    PlainSerializer(lambda cents: cents.amount, return_type=int),
+    WithJsonSchema({"type": "integer"}),
+]
+
+
+class CtWallet(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    balance: CentsColumn
+    reserve: CentsColumn | None = None
+    label: Annotated[Any, GetPydanticSchema(lambda _, __: core_schema.str_schema())]
+
+
 OTHERS = [CtBefore, CtPlain, CtWrap, CtDecorated, CtJson, CtPlainNoInput]
 ALL = [CtControl, *OTHERS]
 
@@ -137,6 +175,32 @@ async def test_a_nullable_list_field_round_trips_none_and_a_list(db_url):
     async with ferro.engines.session():
         assert (await CtNullable.get(1)).tags is None
         assert (await CtNullable.get(2)).tags == ["x"]
+
+
+@pytest.mark.asyncio
+async def test_a_validator_inside_a_union_does_not_change_the_column(db_url):
+    spec = CtNested.__ferro_columns__["tags"]
+    assert (spec.logical_type, spec.nullable) == ("json", True)
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await CtNested(id=1, tags="x,y").save()
+    async with ferro.engines.session():
+        assert (await CtNested.get(1)).tags == ["x", "y"]
+
+
+@pytest.mark.asyncio
+async def test_a_type_defined_by_its_metadata_keeps_the_schema_it_declares(db_url):
+    """An annotation with no type of its own leaves the column to the field's
+    schema, the only place that type is written."""
+    columns = CtWallet.__ferro_columns__
+    assert columns["balance"].logical_type == "integer"
+    assert columns["reserve"].logical_type == "integer"
+    assert columns["label"].logical_type == "string"
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await CtWallet(id=1, balance=Cents(250), label="main").save()
+        [row] = await fetch_all('SELECT "balance", "reserve", "label" FROM "ctwallet"')
+    assert (row["balance"], row["reserve"], row["label"]) == (250, None, "main")
 
 
 @pytest.mark.asyncio

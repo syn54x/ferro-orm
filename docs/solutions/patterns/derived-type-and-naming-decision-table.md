@@ -70,6 +70,25 @@ marker in the field's metadata, outside the annotation. The model's schema
 still decides which fields are columns, and gives each its default and enum
 values.
 
+Two cases follow from "the type the field stores":
+
+- **A union is typed from all of its members** (`_stored_logical_type`, #1076).
+  Each member that is not `None` gets the logical type it would have as a
+  column of its own. One `json` member makes the column `json`, whichever
+  member comes first (`int | Cat` and `Cat | int` are the same column);
+  members stored alike share their type; members stored as different column
+  types (`float | int`, `str | int`) raise `TypeError` at class definition,
+  naming the two types and the fix. A member written `Annotated[T, ...]` is
+  typed as `T`, as a field is, so a validator inside a union changes nothing
+  either.
+- **An annotation with no type of its own leaves the column to the field's
+  schema.** `Any`, and a class Pydantic has no schema for, say nothing; when
+  such a field has a column at all, its metadata is the type's definition
+  (`WithJsonSchema({"type": "integer"})`, `GetPydanticSchema(...)`), and the
+  model's schema is the only place that is written. A field whose annotation
+  and schema are both silent (`payload: Any`) keeps the
+  `unknown logical_type` refusal.
+
 ## The derived-type decision table
 
 `db_type` (explicit) always wins, via `db_type_token_to_canonical`. Otherwise

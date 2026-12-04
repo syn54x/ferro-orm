@@ -24,7 +24,13 @@ from typing import (
     get_type_hints,
 )
 
-from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
+from pydantic import (
+    BaseModel,
+    PydanticUserError,
+    SecretBytes,
+    SecretStr,
+    TypeAdapter,
+)
 from pydantic_core import PydanticUndefined, to_json
 
 from ._annotation_utils import (
@@ -442,9 +448,10 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
     annotation and must not be mutated.
     """
     try:
-        return _cached_stored_type(annotation)
-    except TypeError:  # an annotation with unhashable ``Annotated`` metadata
+        hash(annotation)
+    except TypeError:  # unhashable ``Annotated`` metadata
         return _build_stored_type(annotation)
+    return _cached_stored_type(annotation)
 
 
 def _union_args(annotation: Any) -> tuple[Any, ...]:
@@ -489,22 +496,40 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
 
     Raises:
         TypeError: Two members are stored as different column types.
+        PydanticUserError: Pydantic has no schema for a member.
     """
     members = _stored_members(annotation)
-    if len(members) > 1:
-        kinds = [_logical_type(_stored_type(member)[1]) for member in members]
-        if "json" in kinds:
-            return "json"
-        other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
-        if other is not None:
-            written = " | ".join(map(_member_name, _union_args(annotation)))
-            raise TypeError(
-                f"{owner} is declared {written}, and {_member_name(members[0])} "
-                f"and {_member_name(members[other])} are stored as different "
-                "column types. Declare the column as one of them, or as a type "
-                "stored as JSON (a Pydantic model, a list or a dict)."
-            )
-    return _logical_type(_stored_type(annotation)[1])
+    kinds = [_member_logical_type(member) for member in members]
+    if "json" in kinds:
+        return "json"
+    other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
+    if other is not None:
+        written = " | ".join(map(_member_name, _union_args(annotation)))
+        raise TypeError(
+            f"{owner} is declared {written}, and {_member_name(members[0])} "
+            f"and {_member_name(members[other])} are stored as different "
+            "column types. Declare the column as one of them, or as a type "
+            "stored as JSON (a Pydantic model, a list or a dict)."
+        )
+    return kinds[0]
+
+
+def _member_logical_type(member: Any) -> str:
+    """Return the logical type one member of a union has as a column of its own.
+
+    The type under ``Annotated`` decides when it has a type of its own, as a
+    field's annotation does over the field's metadata: a validator beside it
+    says what the member accepts. Metadata that defines the type (a schema
+    for a class Pydantic has none for) is read when the bare type is silent.
+    """
+    if get_origin(member) is Annotated:
+        try:
+            bare = _member_logical_type(get_args(member)[0])
+        except PydanticUserError:
+            bare = "unknown"
+        if bare != "unknown":
+            return bare
+    return _logical_type(_stored_type(member)[1])
 
 
 def _logical_type(col_info: dict[str, Any]) -> str:
@@ -721,14 +746,20 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         # The type facts come from the annotation, the type the field stores;
         # ``prop`` says what the field accepts.
         stored_annotation = field_info.annotation if field_info is not None else ann
+        adapter, type_prop, logical_type = None, prop, "unknown"
         if stored_annotation is not None:
-            adapter, type_prop = _stored_type(stored_annotation)
-            logical_type = _stored_logical_type(
-                f"{model_cls.__name__}.{field_name}", stored_annotation
-            )
-        else:
-            adapter, type_prop = None, prop
-            logical_type = _logical_type(prop)
+            try:
+                adapter, type_prop = _stored_type(stored_annotation)
+                logical_type = _stored_logical_type(
+                    f"{model_cls.__name__}.{field_name}", stored_annotation
+                )
+            except PydanticUserError:
+                pass  # a class Pydantic has no schema for
+        if logical_type == "unknown":
+            # The annotation has no type of its own (``Any``, or a class its
+            # metadata defines), so the field's schema is the only place the
+            # type is written.
+            type_prop, logical_type = prop, _logical_type(prop)
 
         # The field options come from the field alone, never the JSON schema.
         declared = declared_fields.get(field_name, _NO_FIELD_OPTIONS)
@@ -768,7 +799,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         secret_cls = secret_class_from_annotation(ann)
 
         json_adapter = (
-            adapter
+            adapter or TypeAdapter(stored_annotation)
             if logical_type == "json"
             and secret_cls is None
             and stored_annotation is not None

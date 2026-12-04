@@ -566,6 +566,8 @@ A negative price raises Pydantic's `ValidationError` before Ferro writes the row
 
 The error names the field and the rule it broke. `@field_validator`, `@model_validator` and `model_config` settings such as `validate_assignment=True` work as they do in Pydantic.
 
+### Field aliases
+
 A Pydantic alias names a field's input, and never its column. `Subscriber.email_address` takes its value from the key `emailAddress`:
 
 === "Assignment"
