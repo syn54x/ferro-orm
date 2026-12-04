@@ -284,7 +284,9 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
 
 _SERIALIZER_FIX = (
     "If a serializer changes the value, import it from ferro in place of "
-    "pydantic and pass skip_on_save=True."
+    "pydantic and pass skip_on_save=True. If a validator changes or rejects "
+    "the value it is given, import it from ferro in place of pydantic and "
+    "pass skip_on_load=True."
 )
 
 
@@ -376,7 +378,7 @@ def refuse_changed_stored_form(
         )
     else:
         what = (
-            f"the stored JSON holds {name}{theirs!r} and the instance holds "
+            f"the stored JSON reads back as {name}{theirs!r} and the instance holds "
             f"{name}{ours!r}."
         )
     raise DataError(f"{refusal}{what} {_SERIALIZER_FIX} {must}")

@@ -45,7 +45,7 @@ A field whose values Ferro stores as JSON documents: `dict`, `list` (any element
 _Avoid_: Object field, blob field, document column
 
 **Stored form**:
-What a write puts in a JSON column for a nested value: Pydantic's JSON dump of it, made with Ferro's save marker set, so a serializer declared `skip_on_save=True` is left out. A write is refused when the stored form does not read back equal to the value held.
+What a write puts in a JSON column for a nested value: Pydantic's JSON dump of it, made with Ferro's save marker set, so a serializer declared `skip_on_save=True` is left out. A write is refused when the stored form does not read back equal to the value held. A fetch reads it back by validating it with Ferro's load marker set, so a validator declared `skip_on_load=True` is left out.
 _Avoid_: Serialized form, JSON dump, wire form
 
 **Column spec**:

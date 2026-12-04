@@ -8,7 +8,8 @@ related_files:
   - src/ferro/columns.py
   - src/ferro/metaclass.py
   - src/ferro/serializers.py
-related_issues: [1064, 1067]
+  - src/ferro/validators.py
+related_issues: [1064, 1067, 1077]
 captured: 2026-12-04
 ---
 
@@ -58,6 +59,11 @@ Both writers pass the save marker `SAVING` as the dump's context, which
 out of the stored form. A write whose stored form would not read back equal
 to the value held is refused by `refuse_changed_stored_form`
 (`src/ferro/_bind_payload.py`, AGENTS.md I-19).
+
+`read_stored_json` passes the load marker `LOADING` as the validation's
+context, which `ferro.validators` reads to leave a validator declared
+`skip_on_load=True` out of a load. The read-back of a write goes through the
+same reader, so a fetch and the refusal cannot disagree.
 
 ## When to apply
 

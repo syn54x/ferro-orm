@@ -19,6 +19,10 @@ from ._stored_json import SAVING
 
 WhenUsed = Literal["always", "unless-none", "json", "json-unless-none"]
 
+# Pydantic's decorators are overloaded on the function's shape, which a wrapper
+# built at runtime cannot state; called untyped.
+_pydantic: Any = pydantic
+
 
 def _saving(info: SerializationInfo) -> bool:
     """Say whether `info` belongs to a dump Ferro is making for storage."""
@@ -109,7 +113,7 @@ def field_serializer(
         assert Card(number="4111111111111111").model_dump() == {"number": "****1111"}
         ```
     """
-    decorate = pydantic.field_serializer(
+    decorate = _pydantic.field_serializer(
         *fields,
         mode=mode,
         return_type=return_type,
@@ -137,7 +141,7 @@ def field_serializer(
                 arguments.append(info)
             return raw(*arguments)
 
-        return pydantic.field_serializer(
+        return _pydantic.field_serializer(
             *fields,
             mode="wrap",
             return_type=return_type,
@@ -198,7 +202,7 @@ def model_serializer(
         ```
     """
     if not skip_on_save:
-        decorate = pydantic.model_serializer(
+        decorate = _pydantic.model_serializer(
             mode=mode, when_used=when_used, return_type=return_type
         )
         return decorate if function is None else decorate(function)
@@ -217,7 +221,7 @@ def model_serializer(
                 arguments.append(info)
             return method(*arguments)
 
-        return pydantic.model_serializer(
+        return _pydantic.model_serializer(
             mode="wrap", when_used=when_used, return_type=return_type
         )(serialize)
 
@@ -270,7 +274,7 @@ def PlainSerializer(  # noqa: N802
         ```
     """
     if not skip_on_save:
-        return pydantic.PlainSerializer(func, return_type, when_used)
+        return _pydantic.PlainSerializer(func, return_type, when_used)
     takes_info = positional_count(func) > 1
 
     def serialize(value: Any, handler: Any, info: SerializationInfo):
@@ -278,7 +282,7 @@ def PlainSerializer(  # noqa: N802
             return handler(value)
         return func(value, info) if takes_info else func(value)
 
-    return pydantic.WrapSerializer(serialize, return_type, when_used)
+    return _pydantic.WrapSerializer(serialize, return_type, when_used)
 
 
 def WrapSerializer(  # noqa: N802
@@ -329,7 +333,7 @@ def WrapSerializer(  # noqa: N802
         ```
     """
     if not skip_on_save:
-        return pydantic.WrapSerializer(func, return_type, when_used)
+        return _pydantic.WrapSerializer(func, return_type, when_used)
     takes_info = positional_count(func) > 2
 
     def serialize(value: Any, handler: Any, info: SerializationInfo):
@@ -337,4 +341,4 @@ def WrapSerializer(  # noqa: N802
             return handler(value)
         return func(value, handler, info) if takes_info else func(value, handler)
 
-    return pydantic.WrapSerializer(serialize, return_type, when_used)
+    return _pydantic.WrapSerializer(serialize, return_type, when_used)

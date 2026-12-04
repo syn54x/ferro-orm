@@ -29,7 +29,7 @@ A JSON column's stored form is the dump a write makes of the value: Pydantic's J
 The same `Card` with the serializer imported from `pydantic` is refused at the write:
 
 ```text
-DataError: Lamp.card would not read back as it was saved: the stored JSON holds number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. The nested model must read back what it dumps.
+DataError: Lamp.card would not read back as it was saved: the stored JSON reads back as number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
 ```
 
 Before this, the row held `{"number": "****1111"}` and nothing raised: the real number was gone once the instance was.
@@ -50,4 +50,53 @@ Consequences:
 - The save marker is one object, `SAVING` in `src/ferro/_stored_json.py`, which that module's two writers pass as the dump's context. `src/ferro/serializers.py` holds the one function that reads it, by identity, so no context a user passes is taken for a save.
 - The cost, measured: about 7 µs per save for one nested-model column, and nothing for a model without one.
 - A serializer on the Ferro model's own column still runs on a save unless it is declared `skip_on_save=True`; top-level columns are not read back.
-- A fetch re-runs a nested model's validators. That is the other half of the pair and is decided with the validator wrappers.
+- A fetch re-runs a nested model's validators. That is the other half of the pair, decided in the amendment below.
+
+## Amended 2026-12-04: a validator is skipped on a load by skip_on_load=True
+
+```python
+import hashlib
+
+from pydantic import BaseModel
+from ferro import Field, Model, field_validator   # the validator comes from ferro
+
+
+class Account(BaseModel):
+    pin: str
+
+    @field_validator("pin", skip_on_load=True)
+    @classmethod
+    def hash_pin(cls, v):
+        return hashlib.sha1(v.encode()).hexdigest()[:8]
+
+
+class Wallet(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    account: Account
+
+
+wallet = Wallet(id=1, account=Account(pin="1234"))
+wallet.account.pin                      # '7110eda4': the validator ran once, at construction
+await wallet.save()                     # the row holds {"pin": "7110eda4"}
+(await Wallet.get(1)).account.pin       # '7110eda4' in a later session; before this, '090b247f'
+Account.model_validate({"pin": "1234"}) # still hashes: only Ferro's fetch skips it
+```
+
+A fetch validates the stored document with Ferro's load marker as the validation's context. A validator leaves a load in one way only: it is declared through Ferro's wrapper (`ferro.field_validator`, `ferro.model_validator`, `ferro.BeforeValidator`, `ferro.AfterValidator`, `ferro.PlainValidator`, `ferro.WrapValidator`) with `skip_on_load=True`. On a load an `after` or `before` validator is passed over, a `wrap` validator's handler runs alone, and a `plain` validator gives way to the declared type's own validation. Every other validation still calls the function.
+
+Decided 2026-12-04 (Taylor): "Yes, skip_on_load" and "The user basically gets to write their pydantic validators / serializers normally".
+
+Rejected alternatives:
+
+- **Refusing at class definition every nested model with a validator.** Most validators are safe to run twice (a strip, a lower-casing, a range check), and nothing in a declaration says which are not.
+- **Building a nested model without validating.** Validation is what turns stored JSON into the declared types: a `datetime` from its text, a nested model from its `dict`.
+- **A helper the user calls inside a normal Pydantic validator.** The user has to change how the function is written.
+
+Consequences:
+
+- A validator without the keyword runs on every fetch, as before. A write whose value it would change or reject on the way back is refused by the read-back above, and the refusal names `skip_on_load=True`.
+- `read_stored_json` in `src/ferro/_stored_json.py` is the one reader of a stored document and the one place that passes the load marker, `LOADING`. The read-back of a write goes through the same reader, so a validator skipped on a fetch is skipped there too. `src/ferro/validators.py` holds the one function that reads the marker, by identity.
+- A row saved from an instance that was fetched before this change may already hold a value validated twice (the hash of a hash). Ferro can neither detect nor repair it.
+- On the Ferro model's own fields a fetch runs no validator at all, so the keyword is accepted there and changes nothing.
+- The cost, measured: passing the context adds nothing to a validate (650 ns against 652 ns). A wrapper without the keyword is Pydantic's own.
+- Pydantic itself runs a model's `after` validator again when an instance is passed to another model's constructor. That is outside a load and outside this rule.

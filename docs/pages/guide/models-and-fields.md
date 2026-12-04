@@ -179,12 +179,82 @@ Without `skip_on_save=True`, a write that would store a changed value is refused
 
 <!-- prints: nested_serializers.py:refused -->
 ```text
-DataError: Shelf.card would not read back as it was saved: the stored JSON holds number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. The nested model must read back what it dumps.
+DataError: Shelf.card would not read back as it was saved: the stored JSON reads back as number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
 ```
 
 `save()`, `bulk_create()` and `update()` all make the check. A serializer whose output reads back equal, such as one that writes a `Decimal` as text, needs no keyword.
 
 Two declarations have no stored form, and a write that would lose their value is refused the same way. A nested field declared `Field(exclude=True)` is left out of the document: take `exclude=True` off the stored model and leave the field out of your response model. A `SecretStr` or `SecretBytes` inside a nested model dumps as its mask: declare the secret as a column of its own on the Ferro model, where the real value is stored, or type the nested field `str`.
+
+#### Validators on a nested model
+
+A fetch builds a nested model by validating the stored document, so the model's validators run again on a value they have already processed. Most validators are safe to run twice: a strip, a lower-casing, a range check. One that is not, such as a validator that hashes a pin, is imported from `ferro` in place of `pydantic` and passed `skip_on_load=True`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/nested_validators.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/nested_validators_annotated.py:models"
+    ```
+
+The validator runs once, when the account is built:
+
+```python
+--8<-- "docs/examples/nested_validators.py:round-trip"
+```
+
+<!-- prints: nested_validators.py:round-trip -->
+```text
+7110eda4
+```
+
+A fetch leaves it out, so the pin comes back as it was saved. `Account(pin=...)`, `Account.model_validate(...)` and a request body still run it:
+
+```python
+--8<-- "docs/examples/nested_validators.py:fetched"
+```
+
+<!-- prints: nested_validators.py:fetched -->
+```text
+7110eda4
+```
+
+`ferro` exports six validators. Each takes what Pydantic's takes plus `skip_on_load`, and the function under it is written as for Pydantic:
+
+| Wrapper | Spelling | On a load |
+| --- | --- | --- |
+| [`field_validator`](../api/fields.md#ferro.field_validator) | `@field_validator("pin", skip_on_load=True)` over a `@classmethod`, in any `mode` | `after` and `before` are passed over, `wrap` runs its handler alone, `plain` lets the declared type validate |
+| [`model_validator`](../api/fields.md#ferro.model_validator) | `@model_validator(mode="after", skip_on_load=True)` | `after` and `before` are passed over, `wrap` runs its handler alone |
+| [`BeforeValidator`](../api/fields.md#ferro.BeforeValidator) | `Annotated[str, BeforeValidator(fn, skip_on_load=True)]` | the stored value goes to the declared type unchanged |
+| [`AfterValidator`](../api/fields.md#ferro.AfterValidator) | `Annotated[str, AfterValidator(fn, skip_on_load=True)]` | the value is kept as the declared type validated it |
+| [`PlainValidator`](../api/fields.md#ferro.PlainValidator) | `Annotated[int, PlainValidator(fn, skip_on_load=True)]` | the declared type validates |
+| [`WrapValidator`](../api/fields.md#ferro.WrapValidator) | `Annotated[str, WrapValidator(fn, skip_on_load=True)]` | the handler runs alone |
+
+One nested model can use all six:
+
+```python
+--8<-- "docs/examples/nested_validators.py:six-wrappers"
+```
+
+It works inside a `list` or a `dict` of nested models, in `Account | None` and in a model nested in another. On the Ferro model's own fields a fetch runs no validator, so the keyword changes nothing there.
+
+Without `skip_on_load=True` the validator runs on every fetch. A write whose value it would change or reject on the way back is refused before any statement is sent. The same account with `pydantic.field_validator`:
+
+```python
+--8<-- "docs/examples/nested_validators.py:refused"
+```
+
+<!-- prints: nested_validators.py:refused -->
+```text
+DataError: OldWallet.account would not read back as it was saved: the stored JSON reads back as pin='090b247f' and the instance holds pin='7110eda4'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
+```
+
+A row saved by a release without `skip_on_load`, from an instance that had been fetched, may already hold a value validated twice, such as the hash of a hash. Ferro can neither detect nor repair such a row.
 
 ## Primary keys
 

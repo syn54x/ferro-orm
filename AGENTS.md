@@ -1090,9 +1090,11 @@ class Lamp(Model):
 
 await Lamp(id=1, card=Card(number="4111111111111111")).save()
 # DataError: Lamp.card would not read back as it was saved: the stored JSON
-# holds number='****1111' and the instance holds number='4111111111111111'.
-# If a serializer changes the value, import it from ferro in place of
-# pydantic and pass skip_on_save=True. The nested model must read back what
+# reads back as number='****1111' and the instance holds
+# number='4111111111111111'. If a serializer changes the value, import it
+# from ferro in place of pydantic and pass skip_on_save=True. If a validator
+# changes or rejects the value it is given, import it from ferro in place of
+# pydantic and pass skip_on_load=True. The nested model must read back what
 # it dumps.
 ```
 
@@ -1121,6 +1123,34 @@ with `skip_on_save=True` (`ferro.field_serializer`, `ferro.model_serializer`,
 `ferro.PlainSerializer`, `ferro.WrapSerializer`); `_saving` in
 `src/ferro/serializers.py` is the one function that reads the marker, by
 identity.
+
+The read is the other half of the pair. A fetch validates the stored
+document, which runs the nested model's validators again:
+
+```python
+class Account(BaseModel):
+    pin: str
+
+    @ferro.field_validator("pin", skip_on_load=True)   # hashes its input
+    @classmethod
+    def hash_pin(cls, v): ...
+
+(await Wallet.get(1)).account.pin   # '7110eda4', the hash saved; with pydantic's own, the save is refused
+```
+
+`read_stored_json` in `src/ferro/_stored_json.py` is the one reader of a
+stored document, and the one place that passes the load marker `LOADING` as
+the validation's context. It is each JSON column's hydration converter, so a
+fetch and the read-back of `refuse_changed_stored_form` read the same way. A
+validator leaves a load only through Ferro's wrapper with `skip_on_load=True`
+(`ferro.field_validator`, `ferro.model_validator`, `ferro.BeforeValidator`,
+`ferro.AfterValidator`, `ferro.PlainValidator`, `ferro.WrapValidator`);
+`_loading` in `src/ferro/validators.py` is the one function that reads the
+marker, by identity. A second reader of a stored document, a second reader of
+the load marker or a fetch that validates a stored document without it is an
+I-19 violation. Pinned by `tests/test_load_validators.py`
+(`test_every_validator_form_is_skipped_on_load`,
+`test_one_module_owns_the_load_marker`).
 
 A new write path that sets a JSON column dumps through `stored_json` or
 `stored_fields` and calls `refuse_changed_stored_form`. A second comparison
