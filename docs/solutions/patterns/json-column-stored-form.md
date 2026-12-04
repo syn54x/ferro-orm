@@ -58,7 +58,9 @@ Both writers pass the save marker `SAVING` as the dump's context, which
 `ferro.serializers` reads to leave a serializer declared `skip_on_save=True`
 out of the stored form. A write whose stored form would not read back equal
 to the value held is refused by `refuse_changed_stored_form`
-(`src/ferro/_bind_payload.py`, AGENTS.md I-19).
+(`src/ferro/_bind_payload.py`, AGENTS.md I-19). Equal is as the column's type
+reads it (`_same`): a model by its fields and extras, never its private
+attributes, and a list given for a `set` or `tuple` column by its items.
 
 `read_stored_json` passes the load marker `LOADING` as the validation's
 context, which `ferro.validators` reads to leave a validator declared

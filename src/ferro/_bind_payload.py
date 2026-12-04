@@ -290,6 +290,37 @@ _SERIALIZER_FIX = (
 )
 
 
+def _same(held: Any, back: Any) -> bool:
+    """Say whether `back` holds what `held` does, as the column's type reads it.
+
+    A model is its fields and extras, since no dump carries a private
+    attribute. A list and a tuple hold the same items in the same order, and
+    a set holds the items of any of the three: a value given in another
+    container than the column declares reads back in the declared one.
+    """
+    if isinstance(held, BaseModel):
+        return (
+            type(held) is type(back)
+            and all(
+                _same(getattr(held, name, None), getattr(back, name, None))
+                for name in type(held).model_fields
+            )
+            and _same(held.__pydantic_extra__ or {}, back.__pydantic_extra__ or {})
+        )
+    if isinstance(back, (set, frozenset)) and isinstance(held, (list, tuple)):
+        try:
+            return set(held) == back
+        except TypeError:
+            return False
+    if isinstance(held, (list, tuple)) and isinstance(back, (list, tuple)):
+        return len(held) == len(back) and all(map(_same, held, back))
+    if isinstance(held, Mapping) and isinstance(back, Mapping):
+        return held.keys() == back.keys() and all(
+            _same(value, back[key]) for key, value in held.items()
+        )
+    return held == back
+
+
 def _first_difference(
     held: Any, back: Any, path: str = "", field: Any = None
 ) -> tuple[str, Any, Any, Any]:
@@ -302,7 +333,7 @@ def _first_difference(
     if isinstance(held, BaseModel) and type(held) is type(back):
         for name, info in type(held).model_fields.items():
             ours, theirs = getattr(held, name, None), getattr(back, name, None)
-            if ours != theirs:
+            if not _same(ours, theirs):
                 step = f"{path}.{name}" if path else name
                 return _first_difference(ours, theirs, step, info)
     elif (
@@ -311,15 +342,21 @@ def _first_difference(
         and len(held) == len(back)
     ):
         for index, (ours, theirs) in enumerate(zip(held, back)):
-            if ours != theirs:
+            if not _same(ours, theirs):
                 return _first_difference(ours, theirs, f"{path}[{index}]", field)
     elif isinstance(held, Mapping) and isinstance(back, Mapping):
         for key in held.keys() & back.keys():
-            if held[key] != back[key]:
+            if not _same(held[key], back[key]):
                 return _first_difference(
                     held[key], back[key], f"{path}[{key!r}]", field
                 )
     return path, held, back, field
+
+
+def _a(value: Any) -> str:
+    """Name the type of `value` with its article: `a str`, `an int`."""
+    name = type(value).__name__
+    return f"{'an' if name[0] in 'aeiou' else 'a'} {name}"
 
 
 def refuse_changed_stored_form(
@@ -341,7 +378,7 @@ def refuse_changed_stored_form(
 
     Raises:
         DataError: `stored`, read back through the column's hydration
-            converter, is not equal to `held`, or does not validate.
+            converter, does not hold what `held` does, or cannot be read.
     """
     converter = getattr(model_cls, "_hydration_converters", {}).get(column)
     if converter is None or converter[0] != "json" or stored == held:
@@ -358,7 +395,12 @@ def refuse_changed_stored_form(
             f"{f' at {at}' if at else ''} ({first['msg']}). "
             f"{_SERIALIZER_FIX} {must}"
         ) from None
-    if back == held:
+    except Exception as error:  # a validator that raises on its own output
+        raise DataError(
+            f"{refusal}reading the stored JSON back raised "
+            f"{type(error).__name__} ({error}). {_SERIALIZER_FIX} {must}"
+        ) from None
+    if _same(held, back):
         return
     path, ours, theirs, field = _first_difference(held, back)
     name = f"{path}=" if path else ""
@@ -381,6 +423,13 @@ def refuse_changed_stored_form(
             f"the stored JSON reads back as {name}{theirs!r} and the instance holds "
             f"{name}{ours!r}."
         )
+        if type(ours) is not type(theirs) and not isinstance(
+            ours, (BaseModel, type(None))
+        ):
+            what += (
+                f" If the value was given as {_a(ours)} where the field "
+                f"declares {_a(theirs)}, give it as {_a(theirs)}."
+            )
     raise DataError(f"{refusal}{what} {_SERIALIZER_FIX} {must}")
 
 

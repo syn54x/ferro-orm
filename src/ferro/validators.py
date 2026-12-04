@@ -16,7 +16,7 @@ from pydantic import ValidationInfo
 from pydantic_core import PydanticUndefined
 
 from ._stored_json import LOADING
-from .serializers import positional_count
+from .serializers import _positional_count
 
 # Pydantic's decorators are overloaded on the function's shape, which a wrapper
 # built at runtime cannot state; called untyped.
@@ -61,7 +61,7 @@ def _skipping(function: Any, mode: str, *, handled: bool) -> Any:
     raw, takes_class = _class_function(function)
     own = 1 if takes_class else 0
     wrapped = mode == "wrap"
-    takes_info = positional_count(raw) - own > (2 if wrapped else 1)
+    takes_info = _positional_count(raw) - own > (2 if wrapped else 1)
 
     def run(cls: Any, value: Any, handler: Any, info: ValidationInfo) -> Any:
         arguments = [cls] if takes_class else []
@@ -207,7 +207,7 @@ def model_validator(
         )
 
     def wrap(method: Any) -> Any:
-        takes_info = positional_count(method) > 1
+        takes_info = _positional_count(method) > 1
 
         def validate(self: Any, info: ValidationInfo) -> Any:
             if _loading(info):
@@ -254,7 +254,7 @@ def AfterValidator(  # noqa: N802
     """
     if not skip_on_load:
         return _pydantic.AfterValidator(func)
-    takes_info = positional_count(func) > 1
+    takes_info = _positional_count(func) > 1
 
     def validate(value: Any, info: ValidationInfo) -> Any:
         if _loading(info):
@@ -303,7 +303,7 @@ def BeforeValidator(  # noqa: N802
     """
     if not skip_on_load:
         return _pydantic.BeforeValidator(func, json_schema_input_type)
-    takes_info = positional_count(func) > 1
+    takes_info = _positional_count(func) > 1
 
     def validate(value: Any, info: ValidationInfo) -> Any:
         if _loading(info):
@@ -353,7 +353,7 @@ def PlainValidator(  # noqa: N802
     """
     if not skip_on_load:
         return _pydantic.PlainValidator(func, json_schema_input_type)
-    takes_info = positional_count(func) > 1
+    takes_info = _positional_count(func) > 1
 
     def validate(value: Any, handler: Any, info: ValidationInfo) -> Any:
         if _loading(info):
@@ -406,7 +406,7 @@ def WrapValidator(  # noqa: N802
     """
     if not skip_on_load:
         return _pydantic.WrapValidator(func, json_schema_input_type)
-    takes_info = positional_count(func) > 2
+    takes_info = _positional_count(func) > 2
 
     def validate(value: Any, handler: Any, info: ValidationInfo) -> Any:
         if _loading(info):

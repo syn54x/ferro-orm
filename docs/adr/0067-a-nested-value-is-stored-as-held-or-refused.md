@@ -46,6 +46,8 @@ Consequences:
 
 - One function, `refuse_changed_stored_form` in `src/ferro/_bind_payload.py`, makes the check, and every write that sets a JSON column with a hydration converter calls it: `save()` as insert, update and upsert, `bulk_create()` (every row before the first statement) and the `SET` literals of a query `update()` in both forms. A column a `save(only=...)` does not set is not checked.
 - A value that is already plain JSON data (a `dict` given to `update()`) equals its dump and passes without a read-back.
+- The read-back is compared with the value held as the column's type reads it, never by running a validator on the value held. A nested model is its fields and extras, since no dump carries a private attribute. A list and a tuple hold the same items in order, and a set holds the items of either, so `update(ids=[one])` on a `set[UUID]` column is stored. An item given as another type than the field declares (`'2026-01-01'` in a `tuple[date, date]`) is refused, naming the declared type.
+- A read-back that raises anything but a validation error (a validator that fails on its own output) is refused the same way, naming the column and the exception.
 - A nested `SecretStr` or `SecretBytes` (stored as its mask) and a nested `Field(exclude=True)` field holding a non-default value have no stored form and are refused, each with its own fix.
 - The save marker is one object, `SAVING` in `src/ferro/_stored_json.py`, which that module's two writers pass as the dump's context. `src/ferro/serializers.py` holds the one function that reads it, by identity, so no context a user passes is taken for a save.
 - The cost, measured: about 7 µs per save for one nested-model column, and nothing for a model without one.

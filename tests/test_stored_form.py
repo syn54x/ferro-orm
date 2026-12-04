@@ -8,13 +8,14 @@ only through Ferro's wrapper with `skip_on_save=True`.
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import UUID
 
 import pydantic
 import pytest
-from pydantic import BaseModel, SecretStr, SerializationInfo
+from pydantic import BaseModel, PrivateAttr, SecretStr, SerializationInfo
 
 import ferro
 from ferro import Field, Model
@@ -409,6 +410,91 @@ async def test_skip_on_save_works_on_a_ferro_models_own_field(db_url):
         await own.save()
         assert await _rows(SfOwn) == [{"id": 1, "number": NUMBER}]
     assert own.model_dump() == {"id": 1, "number": "****1111"}
+
+
+class SfSeenCard(BaseModel):
+    number: str
+    _seen: float = PrivateAttr(default=0.0)
+
+
+class SfBrittle(BaseModel):
+    number: str
+
+    @pydantic.field_validator("number", mode="before")
+    @classmethod
+    def first_of_pair(cls, number: Any) -> str:
+        return number["first"] if isinstance(number, dict) else number[10]
+
+
+class SfShelf(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    ids: set[UUID] = set()
+    pair: tuple[date, date] | None = None
+    names: list[str] = []
+    card: SfSeenCard | None = None
+    brittle: SfBrittle | None = None
+
+
+ONE = UUID("00000000-0000-0000-0000-000000000001")
+DAYS = [date(2026, 1, 1), date(2026, 1, 2)]
+
+
+@pytest.mark.asyncio
+async def test_a_value_in_another_container_than_declared_is_stored(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        shelf = await SfShelf.create(id=1)
+        shelf.ids, shelf.pair, shelf.names = [ONE], DAYS, ("a", "b")  # ty: ignore[invalid-assignment]
+        await shelf.save()
+        await SfShelf.where(lambda sf_shelf: sf_shelf.id == 1).update(
+            ids=[ONE], pair=DAYS, names=("a", "b")
+        )
+    async with ferro.engines.session():
+        fetched = await SfShelf.get(1)
+        assert (fetched.ids, fetched.pair, fetched.names) == (
+            {ONE},
+            tuple(DAYS),
+            ["a", "b"],
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_private_attribute_is_no_part_of_the_stored_form(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    card = SfSeenCard(number="1")
+    card._seen = 3.5
+    async with ferro.engines.session():
+        await SfShelf(id=1, card=card).save()
+    async with ferro.engines.session():
+        assert (await SfShelf.get(1)).card == SfSeenCard(number="1")
+
+
+@pytest.mark.asyncio
+async def test_a_value_given_as_another_type_names_the_declared_type(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        shelf = await SfShelf.create(id=1)
+        shelf.pair = ("2026-01-01", date(2026, 1, 2))  # ty: ignore[invalid-assignment]
+        with pytest.raises(ferro.DataError) as raised:
+            await shelf.save()
+    assert (
+        "reads back as [0]=datetime.date(2026, 1, 1) and the instance holds "
+        "[0]='2026-01-01'. If the value was given as a str where the field "
+        "declares a date, give it as a date." in str(raised.value)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_read_back_that_raises_is_refused_naming_the_column(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(ferro.DataError) as raised:
+            await SfShelf(id=1, brittle=SfBrittle(number={"first": "1"})).save()  # ty: ignore[invalid-argument-type]
+    assert str(raised.value).startswith(
+        "SfShelf.brittle would not read back as it was saved: reading the "
+        "stored JSON back raised IndexError (string index out of range). "
+        "If a serializer"
+    )
 
 
 def test_one_module_owns_the_save_marker():

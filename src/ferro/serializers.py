@@ -29,7 +29,7 @@ def _saving(info: SerializationInfo) -> bool:
     return info.context is SAVING
 
 
-def positional_count(function: Callable[..., Any]) -> int:
+def _positional_count(function: Callable[..., Any]) -> int:
     """Count the positional parameters `function` requires, as Pydantic does.
 
     Pydantic decides whether to pass `info` from this count; a callable
@@ -126,7 +126,7 @@ def field_serializer(
     def wrap(function: Any) -> Any:
         raw, is_method = _unbound(function)
         own = 1 if is_method else 0
-        given = positional_count(raw) - own
+        given = _positional_count(raw) - own
         handled = mode == "wrap"
         takes_info = given > (2 if handled else 1)
 
@@ -209,7 +209,7 @@ def model_serializer(
 
     def wrap(method: Any) -> Any:
         handled = mode == "wrap"
-        takes_info = positional_count(method) > (2 if handled else 1)
+        takes_info = _positional_count(method) > (2 if handled else 1)
 
         def serialize(self: Any, handler: Any, info: SerializationInfo):
             if _saving(info):
@@ -275,7 +275,7 @@ def PlainSerializer(  # noqa: N802
     """
     if not skip_on_save:
         return _pydantic.PlainSerializer(func, return_type, when_used)
-    takes_info = positional_count(func) > 1
+    takes_info = _positional_count(func) > 1
 
     def serialize(value: Any, handler: Any, info: SerializationInfo):
         if _saving(info):
@@ -334,7 +334,7 @@ def WrapSerializer(  # noqa: N802
     """
     if not skip_on_save:
         return _pydantic.WrapSerializer(func, return_type, when_used)
-    takes_info = positional_count(func) > 2
+    takes_info = _positional_count(func) > 2
 
     def serialize(value: Any, handler: Any, info: SerializationInfo):
         if _saving(info):
