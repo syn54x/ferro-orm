@@ -88,6 +88,18 @@ Through `0.30`, a model that nested an unloaded instance (a forward relation not
 
 Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
 
+### A nested value is stored as held, or the write is refused
+
+Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.
+
+If the error names a serializer, import it from `ferro` in place of `pydantic` and pass `skip_on_save=True`; [Serializers on a nested model](guide/models-and-fields.md#serializers-on-a-nested-model) shows one. If it names a validator, pass `skip_on_load=True` to the one from `ferro`: a fetch re-validates the stored document, and a validator that changes its input, such as one that hashes a pin, would otherwise run twice. [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) lists the six wrappers.
+
+Rows already stored are not rewritten. A row that holds a masked value, or a value validated twice, holds it still.
+
+### A nested model is stored under its field names
+
+`update()` and a `default_factory` default stored a nested model under its aliases, where `save()` stored it under its field names. Every write now stores field names. A fetch reads both, so rows stored under aliases still load, and a row `save()` wrote for a nested model with an alias, which `0.30` could not fetch, loads too. A raw SQL query that reads an alias key out of the document needs the field name for rows written from now on.
+
 ## After 0.29 {#after-029}
 
 ### Dependency floors
