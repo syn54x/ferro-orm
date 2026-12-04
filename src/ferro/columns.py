@@ -413,9 +413,13 @@ def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any
     prop = _resolve_nested_refs(schema, _resolve_ref(schema, schema))
     if annotation_is_decimal(annotation):
         fmt = "decimal"
-    elif secret_class_from_annotation(annotation) is SecretBytes:
-        # Pydantic schemas both secrets as ``format: password``; the
-        # column stores what the secret wraps, and SecretBytes wraps bytes.
+    elif (
+        secret_class_from_annotation(annotation) is SecretBytes
+        or _strip_optional_and_annotated(annotation) is bytes
+    ):
+        # The schema's format is what the field accepts or shows (``password``
+        # for a secret, ``base64`` for ``Base64Bytes``); the column stores the
+        # bytes the field holds.
         fmt = "binary"
     else:
         return adapter, prop
@@ -433,7 +437,8 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
     metadata. So the schema, its local refs inlined, says what the column
     holds, where the model's schema says what the field accepts (validation
     side) or prints (serialization side). Its ``format`` is Ferro's own where
-    the schema's is not the storage (``Decimal``, ``SecretBytes``). Both are
+    the schema's is not the storage (``Decimal``, ``SecretBytes``, ``bytes``
+    behind ``EncodedBytes``). Both are
     shared by every field with the same annotation and must not be mutated.
     """
     try:

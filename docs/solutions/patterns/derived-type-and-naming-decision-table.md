@@ -91,6 +91,12 @@ values.
 | `("string", _)`                 | `Varchar(None)`   | `varchar`          | `varchar`            |
 | unknown                         | error at the FFI boundary — never a silent varchar fallback |
 
+A field's JSON schema says what the field accepts, which is not always what it
+holds. `Base64Bytes` accepts a base64 string (`format: base64`) and holds
+`bytes`. `build_column_specs` therefore sets the format to `binary` for any
+field whose annotation, stripped of `Annotated` and `| None`, is `bytes`, as it
+does for `SecretBytes`, before the table above is read (#1065).
+
 The SQLite declared spellings are **SQLAlchemy's** (FF-B B5): sea-query's
 `*_text` defaults (`timestamp_with_timezone_text`, `uuid_text`, `json_text`,
 `date_text`, `time_text`, `real` for decimal) reflected as bare `TEXT`/`REAL`

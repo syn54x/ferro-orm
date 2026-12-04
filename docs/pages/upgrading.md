@@ -88,6 +88,22 @@ Through `0.30`, a model that nested an unloaded instance (a forward relation not
 
 Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
 
+### A field that holds bytes is stored as bytes
+
+A `Base64Bytes` or `Base64UrlBytes` field, and any other `Annotated[bytes, EncodedBytes(...)]` field, is now a `bytea` column on Postgres and a `BLOB` column on SQLite, as a plain `bytes` field is. Through `0.30` it was a `varchar` column, and on Postgres the value came back as its hex text: `'\\x6869'` for `b"hi"`.
+
+On Postgres, the next write or fetch of such a field raises a `DataError` that names the field and the fix. Change the column with a migration (`ferro migrate new` writes it) or with `connect(migrate_updates=True)`. The change reads the stored hex text back into the bytes it spells, so existing rows come back right. SQLite stored the bytes as written, so no value changes and nothing is refused there. Its column is still declared `varchar`, which SQLite cannot change in place: `connect(auto_migrate=True, migrate_updates=True)` and `ferro.migrate()` warn about it on each run and say how to rebuild the table.
+
+### A column's type follows what the field stores
+
+A column is now typed from the field's own annotation. Through `0.30` it was typed from what the field's validators accept, and a union took the type of its first member. Three kinds of declaration change:
+
+- A `list`, `dict` or model field whose validator declares `json_schema_input_type`, and a `Json[...]` field, is a JSON column (`jsonb` on Postgres). It was a text column, and the value came back as its JSON text.
+- A union with a JSON-family member after a scalar, such as `int | Dimensions` or `str | list[str]`, is a JSON column. It was the column of its first member.
+- A union of types stored as different columns, such as `float | int` or `str | int`, raises `TypeError` when the class is defined. Declare one of the types, or a type stored as JSON.
+
+For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From an `integer` column on Postgres the change fails with `cannot cast type integer to jsonb`; run `ALTER TABLE "<table>" ALTER COLUMN "<column>" TYPE jsonb USING to_jsonb("<column>")` yourself first.
+
 ## After 0.29 {#after-029}
 
 ### Dependency floors
