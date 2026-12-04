@@ -21,15 +21,20 @@ class Account(Model):
     def shout(self, value: str) -> str:
         return f"{value} ({self.first})"  # reads self
 
-    @computed_field
-    @property
-    def full(self) -> str:
-        return f"{self.first} {self.last}"
-
     @model_validator(mode="after")
     def check(self):
         RUNS["model_validator"] += 1
         return self
+
+
+class Computed(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    first: str = "a"
+
+    @computed_field
+    @property
+    def full(self) -> str:
+        return self.first * 2
 
 
 class Whole(Model):
@@ -65,7 +70,7 @@ async def main():
     attempt("SecretStr column: Account.slice('id', 'token')", lambda: Account.slice("id", "token"))
     attempt("@field_serializer on the model, reads self: Account.slice('id', 'name')",
             lambda: Account.slice("id", "name"))
-    attempt("@computed_field: Account.slice('id', 'full')", lambda: Account.slice("id", "full"))
+    attempt("@computed_field: Computed.slice('id', 'full')", lambda: Computed.slice("id", "full"))
     attempt("@model_serializer: Whole.slice('id')", lambda: Whole.slice("id"))
     attempt("unknown column: Account.slice('id', 'nmae')", lambda: Account.slice("id", "nmae"))
     attempt("nothing listed: Account.slice()", lambda: Account.slice())
@@ -87,8 +92,7 @@ async def main():
     async with ferro.engines.session():
         row = await aattempt("Plain.get(pk)", lambda: Plain.get(pk))
         print("   dump:", row.model_dump(mode="json"), "| model_validator runs on fetch:", RUNS["model_validator"])
-        print("   has computed 'full':", "full" in row.model_dump(), "| full row has it:",
-              "full" in (await Account.get(pk)).model_dump())
+        await aattempt("a model with a @computed_field: await Computed(first=\"a\").save()", lambda: Computed(first="a").save())
 
     print("\n== writes on a slice row")
     Read = Article.slice(lambda article: (article.id, article.title, article.views))
@@ -111,10 +115,10 @@ async def main():
     print("\n== identity map: a slice row beside the full row of the same key")
     async with ferro.engines.session() as session:
         full = await Article.get(apk)
-        n1 = identity_map_len(session.id) if hasattr(session, "id") else "?"
+        n1 = identity_map_len(session.session_id)
         one = await Read.get(apk)
         two = await Read.get(apk)
-        n2 = identity_map_len(session.id) if hasattr(session, "id") else "?"
+        n2 = identity_map_len(session.session_id)
         print("   identity map entries after full fetch:", n1, "| after two slice fetches:", n2)
         print("   slice row is full row:", one is full, "| two slice fetches same object:", one is two,
               "| equal:", one == two)

@@ -7,7 +7,7 @@ import httpx
 from fastapi import FastAPI
 from litestar import Litestar, get
 from pydantic import Base64Bytes
-from shared import RUNS, Article, Author, article, connect
+from shared import PG, RUNS, Article, Author, article, connect
 
 import ferro
 from ferro import ModelReader
@@ -15,7 +15,7 @@ from ferro.raw import execute
 
 AuthorRead = Author.slice(lambda author: (author.id, author.name))
 ArticleRead = Article.slice(
-    lambda article: (article.id, article.title, article.kind, article.avatar, article.card, article.shout),
+    *[c for c in ("id", "title", "kind", "avatar", "card", "shout") if not (PG and c == "avatar")],  # 1065 on Postgres
     author=AuthorRead,
 )
 
@@ -25,7 +25,8 @@ class ArticleCard(ModelReader, of=Article):
 
     id: int | None
     title: str
-    avatar: Base64Bytes
+    if not PG:  # 1065: a fetched Base64Bytes cannot be dumped on Postgres
+        avatar: Base64Bytes
 
 
 api = FastAPI()

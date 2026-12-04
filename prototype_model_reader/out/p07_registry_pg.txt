@@ -1,0 +1,10 @@
+== backend: postgres
+before readers: {'models': ['shared.Article', 'shared.Author'], 'modelset_hash': 'b2fe0e69bb56e08db10982f76cee9d5af8617bf8f3fb98f611328a12a68319cc', 'modelset_sha': 'ffa0be21c650fc98'}
+after readers : {'models': ['shared.Article', 'shared.Author'], 'modelset_hash': 'b2fe0e69bb56e08db10982f76cee9d5af8617bf8f3fb98f611328a12a68319cc', 'modelset_sha': 'ffa0be21c650fc98'}
+registry and declared modelset unchanged: True
+reader in REGISTRY.models(): False
+reader has a table/identity of its own: [False, False]
+ferro.migrate(destructive=True) on the database the models built:
+   report: PassReport(statements=(), warnings=())
+readers still read: [] []
+exit=0

@@ -1,0 +1,42 @@
+== backend: sqlite
+
+== forward relation, slice()
+   statements sent: 1
+   sql: SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."card" AS "card", "article"."author_id" AS "author__", "j1_author"."id" AS "author__id", "j1_author"."name" AS "author__name" FROM "article" LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id" WHERE "article"."id" > ? ORDER BY "id" ASC NULLS LAST params=(0,) 0.1ms
+   row: ArticleSlice(id=1, title='one', card=Card(number='****1111', password=''), author=AuthorSlice(id=1, name='Ada'))
+   dump: {'id': 1, 'title': 'one', 'card': {'number': '****1111'}, 'author': {'id': 1, 'name': 'Ada'}}
+   row: ArticleSlice(id=2, title='two', card=Card(number='****1111', password=''), author=None)
+   dump: {'id': 2, 'title': 'two', 'card': {'number': '****1111'}, 'author': None}
+   nested type: AuthorSlice | missing related row: None
+
+== forward relation, declared class
+   statements sent: 1
+   sql: SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."author_id" AS "author__", "j1_author"."id" AS "author__id", "j1_author"."name" AS "author__name" FROM "article" LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id" WHERE "article"."id" > ? ORDER BY "id" ASC NULLS LAST params=(0,) 0.0ms
+   row: ArticleCard(id=1, title='one', author=AuthorCard(id=1, name='Ada'))
+   dump: {'id': 1, 'title': 'one', 'author': {'id': 1, 'name': 'Ada'}}
+   row: ArticleCard(id=2, title='two', author=None)
+   dump: {'id': 2, 'title': 'two', 'author': None}
+   nested type: AuthorCard | missing related row: None
+
+== the same by hand from full rows: include() then a composed dump
+   equal to slice dump: True {'id': 1, 'title': 'one', 'card': {'number': '****1111'}, 'author': {'id': 1, 'name': 'Ada'}}
+   equal to slice dump: True {'id': 2, 'title': 'two', 'card': {'number': '****1111'}, 'author': None}
+
+== JSON schema of the nested slice
+   {'$defs': {'AuthorSlice': {'properties': {'id': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'default': None, 'title': 'Id'}, 'name': {'title': 'Name', 'type': 'string'}}, 'required': ['name'], 'title': 'AuthorSlice', 'type': 'object'}, 'Card': {'properties': {'number': {'title': 'Number', 'type': 'string'}, 'password': {'default': '', 'title': 'Password', 'type': 'string'}}, 'required': ['number'], 'title': 'Card', 'type': 'object'}}, 'properties': {'id': {'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'default': None, 'title': 'Id'}, 'title': {'maxLength': 5, 'title': 'Title', 'type': 'string'}, 'card': {'$ref': '#/$defs/Card'}, 'author': {'anyOf': [{'$ref': '#/$defs/AuthorSlice'}, {'type': 'null'}]}}, 'required': ['title', 'card', 'author'], 'title': 'ArticleSlice', 'type': 'object'}
+
+== declared class: a nested reader of the wrong model, and a non-optional one
+author: ArticleCard | None
+   -> TypeError: Bad.author: Article.author is a relation to Author, so the field must be a reader of Author. Write `author: <a ModelReader with of=Author> | None`.
+author: AuthorCard  (author_id is nullable)
+   -> TypeError: Bad.author: Article.author_id is nullable, so the related row can be missing. Write `author: AuthorCard | None`.
+
+== reverse list
+Author.slice('id', 'name', articles=ArticleRead)
+   -> TypeError: AuthorSlice: articles= takes a reader of the model Author.articles points at.
+declared: articles: list[ArticleCard]
+   -> TypeError: AuthorWithArticles.articles: Author.articles is a list of related rows, which one query cannot load beside its owner. Leave it out and fetch the rows with their own reader.
+   by hand, a second query through the child's reader:
+   statements sent: 2
+   {'id': 1, 'name': 'Ada', 'articles': [{'id': 1, 'title': 'one'}]}
+exit=0

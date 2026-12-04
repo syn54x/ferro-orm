@@ -1,0 +1,33 @@
+/private/tmp/claude-501/-Users-taylor-github-syn54x-ferro-orm--claude-worktrees-chief-of-staff-9806f8/df9e5052-dfed-4bbe-b7f0-26c2f75ac023/scratchpad/spike_one_validator/site/litestar/handlers/base.py:577: LitestarDeprecationWarning: [paths='/articles/{pk:int}', handler='ls_one'] path parameter 'pk' declared using deprecated inferred style. Use 'FromPath[<type>]' or 'Annotated[<type>, PathParameter(...)]' instead
+  return KwargsModel.create_for_signature_model(
+/private/tmp/claude-501/-Users-taylor-github-syn54x-ferro-orm--claude-worktrees-chief-of-staff-9806f8/df9e5052-dfed-4bbe-b7f0-26c2f75ac023/scratchpad/spike_one_validator/site/litestar/handlers/base.py:577: LitestarDeprecationWarning: [paths='/cards/{pk:int}', handler='ls_card'] path parameter 'pk' declared using deprecated inferred style. Use 'FromPath[<type>]' or 'Annotated[<type>, PathParameter(...)]' instead
+  return KwargsModel.create_for_signature_model(
+INFO - 2026-12-04 10:32:22,810 - httpx - _client - HTTP Request: GET http://t/articles/1 "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,811 - httpx - _client - HTTP Request: GET http://t/articles "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,812 - httpx - _client - HTTP Request: GET http://t/cards/1 "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,816 - httpx - _client - HTTP Request: GET http://t/openapi.json "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,818 - httpx - _client - HTTP Request: GET http://t/articles/1 "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,819 - httpx - _client - HTTP Request: GET http://t/articles "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,820 - httpx - _client - HTTP Request: GET http://t/cards/1 "HTTP/1.1 200 OK"
+INFO - 2026-12-04 10:32:22,822 - httpx - _client - HTTP Request: GET http://t/schema/openapi.json "HTTP/1.1 200 OK"
+== backend: postgres
+direct dump of the slice row: {'id': 1, 'title': 'much longer than five', 'kind': 'essay', 'card': {'number': '****1111'}, 'shout': 'hey!', 'author': {'id': 1, 'name': 'Ada'}}
+
+== FastAPI
+   declared class as the return annotation: 200 {"id":1,"title":"much longer than five"}
+   one : 200 {"id":1,"title":"much longer than five","kind":"essay","card":{"number":"****1111"},"shout":"hey!","author":{"id":1,"name":"Ada"}}
+   one equals direct dump: True
+   list: 200 rows: 2
+   list equals direct dumps: True
+   AfterValidator runs during both requests: 0 | shout sent: hey! | stored title longer than max_length=5 sent: much longer than five
+   OpenAPI schemas: {"ArticleCard": {"id": [[{"type": "integer"}, {"type": "null"}], null], "title": ["string", 5]}, "ArticleSlice": {"id": [[{"type": "integer"}, {"type": "null"}], null], "title": ["string", 5], "kind": ["#/components/schemas/Kind", null], "card": ["#/components/schemas/Card", null], "shout": ["string", null], "author": [[{"$ref": "#/components/schemas/AuthorSlice"}, {"type": "null"}], null]}, "AuthorSlice": {"id": [[{"type": "integer"}, {"type": "null"}], null], "name": ["string", null]}, "Card": {"number": ["string", null]}, "HTTPValidationError": {"detail": ["array", null]}, "ValidationError": {"loc": ["array", null], "msg": ["string", null], "type": ["string", null], "input": [null, null], "ctx": ["object", null]}}
+
+== Litestar
+   declared class as the return annotation: 200 {"id":1,"title":"much longer than five"}
+   one : 200 {"id":1,"title":"much longer than five","kind":"essay","card":{"number":"****1111"},"shout":"hey!","author":{"id":1,"name":"Ada"}}
+   one equals direct dump: True
+   list: 200 rows: 2
+   list equals direct dumps: True
+   AfterValidator runs during both requests: 0 | shout sent: hey! | stored title longer than max_length=5 sent: much longer than five
+   OpenAPI schemas: {"ArticleCard": {"id": [[{"type": "integer"}, {"type": "null"}], null], "title": ["string", 5]}, "ArticleSlice": {"id": [[{"type": "integer"}, {"type": "null"}], null], "title": ["string", 5], "kind": ["#/components/schemas/Kind", null], "card": ["#/components/schemas/Card", null], "shout": ["string", null], "author": [[{"$ref": "#/components/schemas/AuthorSlice"}, {"type": "null"}], null]}, "AuthorSlice": {"id": [[{"type": "integer"}, {"type": "null"}], null], "name": ["string", null]}, "Card": {"number": ["string", null], "password": ["string", null]}}
+exit=0

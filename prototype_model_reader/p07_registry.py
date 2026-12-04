@@ -45,7 +45,6 @@ async def main():
 
     report = await ferro.migrate(destructive=True)
     print("ferro.migrate(destructive=True) on the database the models built:")
-    print("   schema statements:", list(getattr(report, "schema", report)))
     print("   report:", report)
     async with ferro.engines.session():
         print("readers still read:", await ArticleCard.all(), await ArticleRead.all())

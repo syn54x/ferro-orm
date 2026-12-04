@@ -127,6 +127,11 @@ class ReaderMetaclass(type(BaseModel)):
     ):
         if of is None:
             # `ModelReader` itself, `Model`, and every model.
+            if mcs is ReaderMetaclass and bases != (BaseModel,):
+                raise TypeError(
+                    f"{name} reads no table. Write "
+                    f"`class {name}(ModelReader, of=<Model>)`."
+                )
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         if not hasattr(of, "__ferro_columns__") or not hasattr(of, "__ferro_identity__"):
             raise TypeError(

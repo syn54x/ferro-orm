@@ -1,0 +1,106 @@
+== declaration time
+SecretStr column: Account.slice('id', 'token')
+   -> TypeError: AccountSlice.token: Account.token is a secret, and a reader's rows are made to be sent. Leave 'token' out of AccountSlice.
+@field_serializer on the model, reads self: Account.slice('id', 'name')
+   -> TypeError: AccountSlice.name: Account serializes 'name' with the method shout(), which a reader does not carry. Move it into the column's type, `name: Annotated[..., PlainSerializer(...)]`, or leave 'name' out of AccountSlice.
+@computed_field: Computed.slice('id', 'full')
+   -> TypeError: ComputedSlice: Computed has no column 'full'. Its columns are id, first.
+@model_serializer: Whole.slice('id')
+   -> TypeError: WholeSlice: Whole has a @model_serializer, which reads the whole row, so a reader over some of its columns cannot dump as Whole does. Dump the full row with `row.model_dump(include={...})` instead.
+unknown column: Account.slice('id', 'nmae')
+   -> TypeError: AccountSlice: Account has no column 'nmae'. Its columns are id, name, token, first, last.
+nothing listed: Account.slice()
+   -> TypeError: AccountSlice lists no column of Account; list at least one.
+class with no of=: class Loose(ModelReader): x: int
+   -> TypeError: Loose reads no table. Write `class Loose(ModelReader, of=<Model>)`.
+model validator and computed field on the model, columns they do not touch: Account.slice('first', 'last')  (no primary key listed)
+   -> OK <class '__main__.AccountSlice'>
+
+== no primary key listed
+Plain.get(pk)
+   -> OK AccountSlice(first='a', last='b')
+   dump: {'first': 'a', 'last': 'b'} | model_validator runs on fetch: 0
+a model with a @computed_field: await Computed(first="a").save()
+   -> OperationalError: Save failed: error returned from database: column "full" of relation "computed" does not exist
+
+== writes on a slice row
+   hasattr(row, 'save'): False
+   hasattr(row, 'delete'): False
+   hasattr(row, 'patch'): False
+   hasattr(row, 'refresh'): False
+   hasattr(row, 'load'): False
+   hasattr(row, 'pk'): False
+await row.save()
+   -> AttributeError: 'ArticleSlice' object has no attribute 'save'
+row.patch({'views': 1})
+   -> AttributeError: 'ArticleSlice' object has no attribute 'patch'
+row.views = 99 (assignment)
+   -> OK 99
+Read(id=1, title='x', views=1)  (constructing one by hand validates)
+   -> ValidationError: 1 validation error for ArticleSlice
+title
+  String should have at most 5 characters [type=string_too_long, input_value='much too long', input_type=str]
+    For further information visit https://errors.pydantic.dev/2.12/v/string_too_long
+Read.create / Read.select / Read.using present?
+   -> OK [False, False, False, False, False]
+Read.where(...).update(views=0)
+   -> ValueError: update() is not supported on a projected query: a projection is a read shape. Build the mutation from the model instead (e.g. Model.where(...).update(...)).
+Read.where(...).delete()
+   -> ValueError: delete() is not supported on a projected query: a projection is a read shape. Build the mutation from the model instead (e.g. Model.where(...).delete()).
+
+== identity map: a slice row beside the full row of the same key
+   identity map entries after full fetch: 1 | after two slice fetches: 1
+   slice row is full row: False | two slice fetches same object: False | equal: True
+   full fetched again is same object: True
+Traceback (most recent call last):
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a224bd4d7ee60eda0/.venv/lib/python3.14/site-packages/pydantic/types.py", line 2564, in encode
+    return self.encoder.encode(value)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a224bd4d7ee60eda0/.venv/lib/python3.14/site-packages/pydantic/types.py", line 2419, in encode
+    return base64.b64encode(value)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "/Users/taylor/.local/share/uv/python/cpython-3.14.5-macos-aarch64-none/lib/python3.14/base64.py", line 55, in b64encode
+    encoded = binascii.b2a_base64(s, newline=False)
+TypeError: a bytes-like object is required, not 'str'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/p05_refusals.py", line 134, in <module>
+    asyncio.run(main())
+    ~~~~~~~~~~~^^^^^^^^
+  File "/Users/taylor/.local/share/uv/python/cpython-3.14.5-macos-aarch64-none/lib/python3.14/asyncio/runners.py", line 204, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "/Users/taylor/.local/share/uv/python/cpython-3.14.5-macos-aarch64-none/lib/python3.14/asyncio/runners.py", line 127, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/Users/taylor/.local/share/uv/python/cpython-3.14.5-macos-aarch64-none/lib/python3.14/asyncio/base_events.py", line 719, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/prototype_model_reader/p05_refusals.py", line 127, in main
+    await full.save()
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/src/ferro/models.py", line 797, in save
+    payload = save_bind_payload(self)
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/src/ferro/_bind_payload.py", line 267, in save_bind_payload
+    payload: dict[str, Any] = instance.model_dump(
+                              ~~~~~~~~~~~~~~~~~~~^
+        mode="json", exclude=set(raw) | set(generated)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a994f432a802d5278/src/ferro/models.py", line 629, in model_dump
+    return super().model_dump(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/Users/taylor/github/syn54x/ferro-orm/.claude/worktrees/agent-a224bd4d7ee60eda0/.venv/lib/python3.14/site-packages/pydantic/main.py", line 464, in model_dump
+    return self.__pydantic_serializer__.to_python(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        self,
+        ^^^^^
+    ...<12 lines>...
+        serialize_as_any=serialize_as_any,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+pydantic_core._pydantic_core.PydanticSerializationError: Error calling function `encode`: TypeError: a bytes-like object is required, not 'str'
+exit=1
