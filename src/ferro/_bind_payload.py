@@ -19,6 +19,7 @@ from typing import Any, Mapping
 from pydantic import SecretBytes, SecretStr, TypeAdapter
 from pydantic_core import to_json
 
+from ._stored_json import stored_fields, stored_json
 from .columns import retired_clause
 
 # Dumps any value the way pydantic's inference does, keeping datetime objects.
@@ -266,8 +267,8 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
     generated = getattr(type(instance), "__ferro_generated__", {})
     # A computed field is Python's, not a column: excluded, its property unread.
     computed = type(instance).model_computed_fields
-    payload: dict[str, Any] = instance.model_dump(
-        mode="json", exclude=set(raw) | set(generated) | set(computed)
+    payload = stored_fields(
+        instance, exclude=set(raw) | set(generated) | set(computed)
     )
     ordered: dict[str, Any] = {}
     for name in type(instance).model_fields:
@@ -447,7 +448,7 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in scalars.items()
         if not isinstance(value, (bytes, bytearray))
     }
-    canonical = json.loads(to_json(non_bytes)) if non_bytes else {}
+    canonical = stored_json(non_bytes) if non_bytes else {}
     payload: dict[str, Any] = {}
     for key, value in scalars.items():
         payload[key] = (

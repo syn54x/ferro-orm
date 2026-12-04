@@ -116,7 +116,7 @@ A `dict`, a `list` or a nested Pydantic model is stored as one JSON document. `P
     --8<-- "docs/examples/models_and_fields_annotated.py:json"
     ```
 
-Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads back equal to the one saved. A nested model, a `set`, a `tuple`, a `datetime` or a `UUID` inside the document reads back as the type you declared, validated the way the constructor validates it, so `stored.dimensions` is a `Dimensions`, not a `dict`:
+Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads back equal to the one saved. A nested model, a `set`, a `tuple`, a `datetime` or a `UUID` inside the document reads back as the type you declared, validated the way the constructor validates it, so `stored.dimensions` is a `Dimensions`, not a `dict`. A nested model is stored under its field names, whatever aliases it declares:
 
 ```python
 --8<-- "docs/examples/models_and_fields.py:json-round-trip"
