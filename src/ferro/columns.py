@@ -8,7 +8,6 @@ class-body time (provisional) and replaced during relationship resolution
 
 from __future__ import annotations
 
-import json
 import types
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -24,8 +23,9 @@ from typing import (
 )
 
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter
-from pydantic_core import PydanticUndefined, to_json
+from pydantic_core import PydanticUndefined
 
+from ._stored_json import stored_json
 from ._annotation_utils import (
     annotation_allows_none,
     annotation_is_decimal,
@@ -439,7 +439,7 @@ def _column_default(prop: dict[str, Any], field_info: Any, annotation: Any) -> A
     if not isinstance(value, (dict, list, BaseModel)):
         return None
     try:
-        return json.loads(to_json(value))
+        return stored_json(value)
     except Exception:
         return None
 

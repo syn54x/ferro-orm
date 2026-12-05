@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping
 from .. import _bind_payload
 from .._bind_payload import (
     canonicalize_wire_scalar,
+    refuse_changed_stored_form,
     update_bind_payload,
 )
 from ..state import resolve_compile_connection_name
@@ -716,13 +717,21 @@ def _guarded_literal_assignment(
     from ..metaclass import refuse_retired_label_write
 
     refuse_retired_label_write(model_cls, column, value)
-    return _literal_assignment(column, value)
+    return _literal_assignment(column, value, model_cls)
 
 
-def _literal_assignment(column: str, value: Any) -> SetAssignment:
-    """Canonicalize one literal (including bytes) into a SET assignment."""
+def _literal_assignment(
+    column: str, value: Any, model_cls: type | None = None
+) -> SetAssignment:
+    """Canonicalize one literal (including bytes) into a SET assignment.
+
+    With `model_cls`, the literal is a column's whole new value, refused
+    when its stored JSON would not read back as the value given.
+    """
     payload = update_bind_payload({column: value})
     canon = payload[column]
+    if model_cls is not None:
+        refuse_changed_stored_form(model_cls, column, value, canon)
     if isinstance(canon, bytes):
         query_value = QueryValue(kind="bytes", value=list(canon))
     else:

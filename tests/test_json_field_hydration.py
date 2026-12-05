@@ -8,6 +8,7 @@ validated through the field's Pydantic type adapter, the validation
 zero-copy path and has no converter.
 """
 
+import json
 import warnings
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,7 +17,8 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, ConfigDict
+from pydantic import Field as PydanticField
 
 import ferro
 from ferro import FerroField, Model
@@ -214,3 +216,195 @@ async def test_literal_of_an_enum_member_hydrates_as_the_member(db_url):
         fetched = await JLiteral.get(1)
     assert fetched.tones == [Tone.WARM]
     assert type(fetched.tones[0]) is Tone
+
+
+# --- A nested model with aliases: stored by field name, read both ways (#1064)
+
+
+class AliasShade(BaseModel):
+    max_width: int = PydanticField(alias="maxWidth")
+
+
+class ValidationAliasShade(BaseModel):
+    max_width: int = PydanticField(validation_alias="maxWidth")
+
+
+class ChoicesShade(BaseModel):
+    max_width: int = PydanticField(validation_alias=AliasChoices("maxWidth", "mw"))
+
+
+class ByNameShade(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    max_width: int = PydanticField(alias="maxWidth")
+
+
+class SerializationAliasShade(BaseModel):
+    max_width: int = PydanticField(serialization_alias="maxWidth")
+
+
+class ByAliasShade(BaseModel):
+    model_config = ConfigDict(serialize_by_alias=True)
+    max_width: int = PydanticField(alias="maxWidth")
+
+
+class AliasHolder(BaseModel):
+    shade: AliasShade
+
+
+class AliasLit(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: AliasShade
+
+
+class AliasLitValidation(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: ValidationAliasShade
+
+
+class AliasLitChoices(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: ChoicesShade
+
+
+class AliasLitList(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: list[AliasShade]
+
+
+class AliasLitHolder(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: AliasHolder
+
+
+class AliasLitOptional(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: AliasShade | None = None
+
+
+class AliasLitByName(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: ByNameShade
+
+
+class AliasLitSerialization(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: SerializationAliasShade
+
+
+class AliasLitByAlias(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: ByAliasShade
+
+
+class AliasLitDefault(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    shade: AliasShade = PydanticField(default_factory=lambda: AliasShade(maxWidth=3))
+
+
+async def _stored_shade(model: type[Model]) -> Any:
+    table = model.__name__.lower()
+    rows = await ferro.fetch_all(f'SELECT shade FROM "{table}" WHERE id = 1')
+    document = rows[0]["shade"]
+    return json.loads(document) if isinstance(document, str) else document
+
+
+async def _save_then_get(model: type[Model], shade: Any) -> tuple[Any, Any]:
+    async with ferro.engines.session():
+        await model(id=1, shade=shade).save()
+    async with ferro.engines.session():
+        return shade, (await model.get(1)).shade
+
+
+@pytest.mark.parametrize(
+    ("model", "shade"),
+    [
+        (AliasLit, AliasShade(maxWidth=3)),
+        (AliasLitValidation, ValidationAliasShade(maxWidth=3)),
+        (AliasLitChoices, ChoicesShade(mw=3)),
+        (AliasLitList, [AliasShade(maxWidth=3), AliasShade(maxWidth=4)]),
+        (AliasLitHolder, AliasHolder(shade=AliasShade(maxWidth=3))),
+        (AliasLitOptional, AliasShade(maxWidth=3)),
+    ],
+    ids=["alias", "validation_alias", "AliasChoices", "list", "nested", "optional"],
+)
+@pytest.mark.asyncio
+async def test_a_nested_model_with_an_alias_is_fetched_as_saved(db_url, model, shade):
+    await ferro.connect(db_url, auto_migrate=True)
+    saved, fetched = await _save_then_get(model, shade)
+    assert fetched == saved
+    assert type(fetched) is type(saved)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        lambda: AliasLit.where(lambda alias_lit: alias_lit.id == 1).update(
+            shade=AliasShade(maxWidth=9)
+        ),
+        lambda: AliasLit.where(lambda alias_lit: alias_lit.id == 1).update(
+            lambda alias_lit: {"shade": AliasShade(maxWidth=9)}
+        ),
+    ],
+    ids=["keyword", "recipe"],
+)
+@pytest.mark.asyncio
+async def test_update_stores_an_alias_model_under_field_names(db_url, update):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await AliasLit(id=1, shade=AliasShade(maxWidth=3)).save()
+        await update()
+        assert await _stored_shade(AliasLit) == {"max_width": 9}
+    async with ferro.engines.session():
+        assert (await AliasLit.get(1)).shade == AliasShade(maxWidth=9)
+
+
+@pytest.mark.asyncio
+async def test_serialize_by_alias_does_not_reach_the_stored_document(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await AliasLitByAlias(id=1, shade=ByAliasShade(maxWidth=3)).save()
+        assert await _stored_shade(AliasLitByAlias) == {"max_width": 3}
+
+
+@pytest.mark.asyncio
+async def test_a_document_stored_under_an_alias_still_loads(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await AliasLit(id=1, shade=AliasShade(maxWidth=1)).save()
+        await execute("UPDATE aliaslit SET shade = '{\"maxWidth\": 3}' WHERE id = 1")
+    async with ferro.engines.session():
+        assert (await AliasLit.get(1)).shade == AliasShade(maxWidth=3)
+
+
+@pytest.mark.parametrize(
+    ("model", "shade"),
+    [
+        (AliasLitByName, ByNameShade(max_width=3)),
+        (AliasLitSerialization, SerializationAliasShade(max_width=3)),
+    ],
+    ids=["populate_by_name", "serialization_alias"],
+)
+@pytest.mark.asyncio
+async def test_populate_by_name_and_a_serialization_alias_round_trip(
+    db_url, model, shade
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    saved, fetched = await _save_then_get(model, shade)
+    assert fetched == saved
+
+
+def test_a_default_factory_alias_model_defaults_under_field_names():
+    assert AliasLitDefault.__ferro_columns__["shade"].default == {"max_width": 3}
+
+
+@pytest.mark.asyncio
+async def test_a_document_with_neither_name_nor_alias_fails_to_hydrate(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await AliasLit(id=1, shade=AliasShade(maxWidth=1)).save()
+        await execute("UPDATE aliaslit SET shade = '{\"other\": 1}' WHERE id = 1")
+    async with ferro.engines.session():
+        with pytest.raises(
+            ValueError, match=r"Failed to hydrate json field AliasLit\.shade"
+        ):
+            await AliasLit.get(1)

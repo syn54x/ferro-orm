@@ -30,6 +30,7 @@ from pydantic_core import PydanticCustomError, PydanticUndefined
 
 from ._core import prune_stale_relations
 from ._key import _Keyed, key_type_text
+from ._stored_json import read_stored_json
 from ._annotation_utils import (
     annotation_allows_none,
     is_closed_domain_annotation,
@@ -888,7 +889,7 @@ class ModelMetaclass(type(BaseModel)):
             elif spec.secret_class is not None:
                 converters[field_name] = ("secret", SecretHydrator(spec.secret_class))
             elif spec.json_adapter is not None:
-                converters[field_name] = ("json", spec.json_adapter.validate_python)
+                converters[field_name] = ("json", read_stored_json(spec.json_adapter))
         cls._hydration_converters = converters
 
     @staticmethod
