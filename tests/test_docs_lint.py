@@ -2,11 +2,11 @@
 
 ``python -m tests._docs_checks docs/pages docs/examples src/ferro GLOSSARY.md
 docs/adr README.md AGENTS.md`` must find nothing: no query lambda with a
-one-letter parameter, no error check that cannot fail, no retired relation
-term, no awaited relation and no model that declares a column after a
-relation or runs its relations into its columns, on any docs page, in any
-example script, in any docstring, in the glossary, in a current ADR, in the
-README or in AGENTS.md.
+one-letter parameter, no query method called on a model class, no error
+check that cannot fail, no retired relation term, no awaited relation and no
+model that declares a column after a relation or runs its relations into its
+columns, on any docs page, in any example script, in any docstring, in the
+glossary, in a current ADR, in the README or in AGENTS.md.
 ``tests/test_docs_checks.py`` covers each check case by case.
 """
 

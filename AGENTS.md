@@ -708,7 +708,7 @@ lowercase singular:
 
 ```python
 adults = await User.where(lambda user: user.age >= 18).all()
-recent = await Post.order_by(lambda post: post.published_at, "desc").all()
+recent = await Post.select().order_by(lambda post: post.published_at, "desc").all()
 ```
 
 Lambdas are the only predicate form. `where()` raises `TypeError` on anything
@@ -737,8 +737,10 @@ Rules:
   `tests/test_lambda_parameter_in_errors.py`.
 - **The lint** `uv run --no-sync python -m tests._docs_checks PATH...` lists
   every lambda passed to a query method whose parameter is one character,
-  as `path:line: message`, and exits 1. It reads Python files, Python fences
-  in Markdown and docstrings. `tests/test_docs_lint.py` runs it over
+  as `path:line: message`, and exits 1. It also lists a query method called
+  on the model class, such as `order_by` called on `Post` itself, which
+  raises; a model starts a query with `where` or `select`. It reads Python
+  files, Python fences in Markdown and docstrings. `tests/test_docs_lint.py` runs it over
   `docs/pages`, `docs/examples` and `src/ferro`, so a violation fails the
   suite; run it yourself over every docs page, example and docstring you
   touch.
@@ -820,7 +822,8 @@ key:
 pinned_at = datetime(2026, 3, 1, 15, 0, tzinfo=UTC)
 await Message(id=2, pinned_at=pinned_at, **other_fields).save()
 page = await (
-    Message.order_by(lambda message: message.pinned_at)
+    Message.select()
+    .order_by(lambda message: message.pinned_at)
     .order_by(lambda message: message.id)
     .after((pinned_at, 2))
     .all()

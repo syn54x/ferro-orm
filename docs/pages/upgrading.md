@@ -100,6 +100,16 @@ Rows already stored are not rewritten. A row that holds a masked value, or a val
 
 `update()` and a `default_factory` default stored a nested model under its aliases, where `save()` stored it under its field names. Every write now stores field names. A fetch reads both, so rows stored under aliases still load, and a row `save()` wrote for a nested model with an alias, which `0.30` could not fetch, loads too. A raw SQL query that reads an alias key out of the document needs the field name for rows written from now on.
 
+### A validated body refuses a relation name as Pydantic does {#strict-json}
+
+Through `0.30`, `model_validate` and `model_validate_json` ran the model's constructor, so a body that named a relation, a retired field or a generated column raised `TypeError`. They now raise `ValidationError`, as they do for any other bad input, so a route that validates a request body answers with a 422. A relation or retired field name is Pydantic's `extra_forbidden` error at that key, and a generated column is a `generated_column` error whose message ends `drop <name> from the input`. If your code caught `TypeError` around `model_validate`, catch `ValidationError` instead.
+
+Validating from an object's attributes refuses a generated column too. Through `0.30`, `model_validate(obj, from_attributes=True)` took the value of an object attribute named after a generated column. It now raises the same `generated_column` error, because the database computes that column and a validated body may not set it. If you validate from another object, such as a DTO or a row from another library, leave the generated column off it or exclude it before you validate.
+
+The constructor is unchanged: `Player(team=team)`, `create()`, `upsert()` and `get_or_create()` still raise the `TypeError` that names the fix.
+
+A field declared `strict=True` now validates from JSON. Before, `model_validate_json` refused the JSON string for a strict `datetime`, `date`, `timedelta`, `UUID`, `bytes`, enum, `Decimal`, `tuple` or `set` field, and every field of a model with `model_config = ConfigDict(strict=True)`; a plain Pydantic model accepted it, and now a Ferro model does too.
+
 ## After 0.29 {#after-029}
 
 ### Dependency floors
