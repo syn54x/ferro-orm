@@ -88,11 +88,34 @@ Through `0.30`, a model that nested an unloaded instance (a forward relation not
 
 Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
 
-### A field that holds bytes is stored as bytes
+### An encoded field is stored as its encoded text
 
-A `Base64Bytes` or `Base64UrlBytes` field, and any other `Annotated[bytes, EncodedBytes(...)]` field, is now a `bytea` column on Postgres and a `BLOB` column on SQLite, as a plain `bytes` field is. Through `0.30` it was a `varchar` column, and on Postgres the value came back as its hex text: `'\\x6869'` for `b"hi"`.
+A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`.
 
-On Postgres, the next write or fetch of such a field raises a `DataError` that names the field and the fix. Change the column with a migration (`ferro migrate new` writes it) or with `connect(migrate_updates=True)`. The change reads the stored hex text back into the bytes it spells, so existing rows come back right. SQLite stored the bytes as written, so no value changes and nothing is refused there. Its column is still declared `varchar`, which SQLite cannot change in place: `connect(auto_migrate=True, migrate_updates=True)` and `ferro.migrate()` warn about it on each run and say how to rebuild the table.
+Through `0.30` the column was text too, but two things were wrong. A bytes field was written raw, so Postgres kept the hex text of the bytes (`'\x6869'` for `b"hi"`) and SQLite the bytes themselves. A `Base64Str` field was written encoded and fetched without decoding, so it came back as `'aGk='` where the built instance held `'hi'`.
+
+No column changes type. Rows of a `Base64Str` field already hold the encoded text and need nothing. Rows of a bytes field written through `0.30` do not hold it, and a fetch of one raises `ValueError: Failed to hydrate encoded field ...`. Rewrite them once. On Postgres, for a `Base64Bytes` column `body` of table `note`:
+
+```sql
+UPDATE "note"
+SET "body" = translate(encode(decode(substr("body", 3), 'hex'), 'base64'), E'\n', '')
+WHERE "body" LIKE '\\x%';
+```
+
+For `Base64UrlBytes`, wrap the new value in one more `translate(..., '+/', '-_')`. On SQLite, which has no base64 function, read the stored bytes and write the text back with `ferro.raw`:
+
+```python {test=compile reason="rewrites rows written by an earlier release"}
+import base64
+
+from ferro.raw import execute, fetch_all
+
+rows = await fetch_all(
+    """SELECT "id", "body" FROM "note" WHERE typeof("body") = 'blob'"""
+)
+for row in rows:
+    text = base64.b64encode(row["body"]).decode()
+    await execute('UPDATE "note" SET "body" = ? WHERE "id" = ?', text, row["id"])
+```
 
 ### A column's type follows what the field stores
 

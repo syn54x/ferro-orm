@@ -23,6 +23,7 @@ import sqlalchemy as sa
 from pydantic import (
     Base64Bytes,
     Base64Encoder,
+    Base64Str,
     Base64UrlBytes,
     BaseModel,
     EncodedBytes,
@@ -254,24 +255,29 @@ _DERIVED_CASES = [
         {"postgres": "BYTEA", "sqlite": "BLOB"},
         id="derived-optional-secret-bytes",
     ),
-    # A field that holds bytes is stored as bytes, whatever it accepts (#1065).
+    # An encoded field is stored as the text its encoder writes (#1065).
     pytest.param(
-        Base64Bytes, {"postgres": "BYTEA", "sqlite": "BLOB"}, id="derived-base64-bytes"
+        Base64Bytes,
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
+        id="derived-base64-bytes",
     ),
     pytest.param(
         Base64UrlBytes,
-        {"postgres": "BYTEA", "sqlite": "BLOB"},
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
         id="derived-base64url-bytes",
     ),
     pytest.param(
         Annotated[bytes, EncodedBytes(encoder=Base64Encoder)],
-        {"postgres": "BYTEA", "sqlite": "BLOB"},
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
         id="derived-encoded-bytes",
     ),
     pytest.param(
         Base64Bytes | None,
-        {"postgres": "BYTEA", "sqlite": "BLOB"},
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
         id="derived-optional-base64-bytes",
+    ),
+    pytest.param(
+        Base64Str, {"postgres": "VARCHAR", "sqlite": "VARCHAR"}, id="derived-base64-str"
     ),
     # Default flip (ADR-0005): derived json-family storage is JSONB on
     # Postgres; SQLite lowers to JSON either way.

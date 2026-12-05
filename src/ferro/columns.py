@@ -26,6 +26,8 @@ from typing import (
 
 from pydantic import (
     BaseModel,
+    EncodedBytes,
+    EncodedStr,
     Json,
     PydanticUserError,
     SecretBytes,
@@ -237,6 +239,10 @@ class ColumnSpec:
         default=None, compare=False, repr=False
     )
     """The Pydantic type adapter a JSON column's decoded value is validated through on hydration, or `None` when the annotation is native to JSON (or the column is not JSON)."""
+    encoded_adapter: TypeAdapter[Any] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """The Pydantic type adapter that decodes the stored text of a field declared with `EncodedBytes` or `EncodedStr` (`Base64Bytes`, `Base64Str`), or `None` for any other column."""
     db_type: str | None = None
     """The column's SQL type token, or `None` for the derived type."""
     db_type_explicit: bool = False
@@ -420,13 +426,9 @@ def _build_stored_type(annotation: Any) -> dict[str, Any]:
     prop = _resolve_nested_refs(schema, _resolve_ref(schema, schema))
     if annotation_is_decimal(annotation):
         fmt = "decimal"
-    elif (
-        secret_class_from_annotation(annotation) is SecretBytes
-        or _strip_optional_and_annotated(annotation) is bytes
-    ):
-        # The schema's format is what the field accepts or shows (``password``
-        # for a secret, ``base64`` for ``Base64Bytes``); the column stores the
-        # bytes the field holds.
+    elif secret_class_from_annotation(annotation) is SecretBytes:
+        # Pydantic schemas both secrets as ``format: password``; the
+        # column stores what the secret wraps, and SecretBytes wraps bytes.
         fmt = "binary"
     else:
         return prop
@@ -436,6 +438,9 @@ def _build_stored_type(annotation: Any) -> dict[str, Any]:
 # Annotations that compare equal (``Lo | Hi`` and ``Hi | Lo``) share an entry:
 # the schema is read for the column's type only, never to validate a value.
 _cached_stored_type = lru_cache(maxsize=1024)(_build_stored_type)
+
+
+_ENCODERS = (EncodedBytes, EncodedStr)
 
 
 def _says_what_a_field_accepts(metadata: Any) -> bool:
@@ -469,7 +474,28 @@ def _stored_form(annotation: Any, metadata: tuple[Any, ...] = ()) -> Any:
     kept = tuple(m for m in (*inner, *metadata) if not _says_what_a_field_accepts(m))
     if not metadata and members is base and len(kept) == len(inner):
         return annotation  # as written: nothing to drop
-    return Annotated[(members, *kept)] if kept else members  # ty: ignore[invalid-type-form]
+    return Annotated[(members, *kept)] if kept else members
+
+
+def _encoded_adapter(annotation: Any, metadata: Any) -> TypeAdapter[Any] | None:
+    """Return the adapter that decodes an encoded field's stored text, or ``None``.
+
+    A field declared with ``EncodedBytes`` or ``EncodedStr`` (``Base64Bytes``,
+    ``Base64Str``, a custom encoder) dumps its encoded text and holds the
+    decoded value. The column stores the dump, so a fetch decodes it. The
+    adapter carries the encoder and none of the field's other metadata: a
+    fetch reads a stored value, which no validator or constraint runs on.
+    """
+    encoders = tuple(m for m in metadata if isinstance(m, _ENCODERS))
+    form = _stored_form(annotation)
+    if not encoders and not any(
+        isinstance(m, _ENCODERS)
+        for member in _stored_members(form)
+        if get_origin(member) is Annotated
+        for m in get_args(member)[1:]
+    ):
+        return None
+    return TypeAdapter(Annotated[(form, *encoders)] if encoders else form)
 
 
 def _stored_type(annotation: Any) -> dict[str, Any]:
@@ -480,8 +506,7 @@ def _stored_type(annotation: Any) -> dict[str, Any]:
     column holds, where the model's schema says what the field accepts
     (validation side) or prints (serialization side). Its ``format`` is
     Ferro's own where
-    the schema's is not the storage (``Decimal``, ``SecretBytes``, ``bytes``
-    behind ``EncodedBytes``). It is shared by every field with the same
+    the schema's is not the storage (``Decimal``, ``SecretBytes``). It is shared by every field with the same
     annotation and must not be mutated.
     """
     try:
@@ -873,6 +898,11 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             enum_class=enum_cls,
             secret_class=secret_cls,
             json_adapter=json_adapter,
+            encoded_adapter=(
+                _encoded_adapter(field_info.annotation, field_info.metadata)
+                if field_info is not None and logical_type == "string"
+                else None
+            ),
             db_type=db_type,
             db_type_explicit=bool(db_type),
             db_check=db_check,

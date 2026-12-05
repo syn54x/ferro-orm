@@ -119,11 +119,15 @@ Two cases follow from "the type the field stores":
 | `("string", _)`                 | `Varchar(None)`   | `varchar`          | `varchar`            |
 | unknown                         | error at the FFI boundary — never a silent varchar fallback |
 
-A field's JSON schema says what the field accepts, which is not always what it
-holds. `Base64Bytes` accepts a base64 string (`format: base64`) and holds
-`bytes`. `build_column_specs` therefore sets the format to `binary` for any
-field whose annotation, stripped of `Annotated` and `| None`, is `bytes`, as it
-does for `SecretBytes`, before the table above is read (#1065).
+An **encoded field** (`Base64Bytes`, `Base64Str`, any `EncodedBytes` or
+`EncodedStr`) is a `("string", _)` column: it stores the text Pydantic dumps,
+the encoder's output, and never the decoded value the field holds (#1065). A
+write binds the dump (`_raw_bound_fields` leaves such a field to it, where a
+plain `bytes` field binds raw), and a fetch decodes through the `encoded`
+hydration converter (`ColumnSpec.encoded_adapter`, `read_encoded_text`), which
+refuses a stored value that is not text or does not decode: through `0.30` a
+bytes value was bound raw. A filter or `update()` literal is the stored text
+and is bound as given.
 
 The SQLite declared spellings are **SQLAlchemy's** (FF-B B5): sea-query's
 `*_text` defaults (`timestamp_with_timezone_text`, `uuid_text`, `json_text`,

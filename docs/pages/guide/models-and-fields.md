@@ -258,6 +258,12 @@ DataError: OldWallet.account would not read back as it was saved: pin in the sto
 
 A row saved by a release without `skip_on_load`, from an instance that had been fetched, may already hold a value validated twice, such as the hash of a hash. Ferro can neither detect nor repair such a row.
 
+### Encoded fields
+
+A field typed `Base64Bytes`, `Base64Str` or their URL-safe twins, or annotated with Pydantic's `EncodedBytes` or `EncodedStr`, is a text column. Ferro stores what Pydantic dumps, the encoded text, and decodes it on fetch. A `Base64Bytes` field built from `"aGk="` holds `b"hi"`, stores `aGk=` and fetches as `b"hi"` again.
+
+A filter or `update()` literal is compared with the stored text, so give it encoded, as you give the constructor its argument. For a model `Note` with `body: Base64Bytes`, `Note.where(lambda note: note.body == "aGk=")` finds the note above, and `note.body == b"hi"` does not.
+
 ## Primary keys
 
 ### Auto-increment

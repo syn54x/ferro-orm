@@ -1,15 +1,28 @@
-"""Every JSON-stored field shape, in both declaration styles, reads back as built.
+"""Every field shape a fetch converts, in both declaration styles, reads back as built.
 
 One table of shapes times one round trip (connect, save, fetch) on both
-databases. The column's type and the adapter a fetch validates through are
-both read from the field's stored form (`_stored_form` in
-`src/ferro/columns.py`), so a shape added here is held on both at once (I-2).
+databases: the JSON-stored shapes, and the encoded ones (`Base64Bytes`,
+`Base64Str`), stored as their encoder's text and filtered by it. The column's
+type and the adapter a fetch validates through are both read from the field's
+stored form (`_stored_form` in `src/ferro/columns.py`), so a shape added here
+is held on both at once (I-2).
 """
 
 from typing import Annotated, Any, Literal
 
 import pytest
-from pydantic import BaseModel, BeforeValidator, Json
+from pydantic import (
+    Base64Bytes,
+    Base64Str,
+    Base64UrlBytes,
+    Base64UrlStr,
+    BaseModel,
+    BeforeValidator,
+    EncodedBytes,
+    EncodedStr,
+    EncoderProtocol,
+    Json,
+)
 
 import ferro
 from ferro import Field, Model
@@ -88,6 +101,35 @@ SHAPES: dict[str, tuple[Any, dict[str, Any], list[Any]]] = {
 }
 
 
+class MxReversed(EncoderProtocol):
+    @classmethod
+    def decode(cls, data: bytes) -> bytes:
+        return data[::-1]
+
+    @classmethod
+    def encode(cls, value: bytes) -> bytes:
+        return value[::-1]
+
+    @classmethod
+    def get_json_format(cls) -> str:
+        return "reversed"
+
+
+NULLABLE = {"default": None}
+
+# name -> (annotation, Field() options, the stored texts to build with)
+ENCODED: dict[str, tuple[Any, dict[str, Any], list[Any]]] = {
+    "base64-bytes": (Base64Bytes, {}, ["aGk="]),
+    "base64url-bytes": (Base64UrlBytes, {}, ["aGk="]),
+    "encoded-bytes": (Annotated[bytes, EncodedBytes(encoder=MxReversed)], {}, ["ih"]),
+    "nullable-base64-bytes": (Base64Bytes | None, NULLABLE, ["aGk=", None]),
+    "base64-str": (Base64Str, {}, ["aGk="]),
+    "base64url-str": (Base64UrlStr, {}, ["aGk="]),
+    "encoded-str": (Annotated[str, EncodedStr(encoder=MxReversed)], {}, ["ih"]),
+    "nullable-base64-str": (Base64Str | None, NULLABLE, ["aGk=", None]),
+}
+
+
 def declare(index: int, style: str, annotation: Any, options: dict[str, Any]):
     name = f"Mx{index}{style.title()}"
     if style == "assignment":
@@ -114,6 +156,19 @@ MODELS = {
     for style in ("assignment", "annotated")
 }
 
+ENCODED_MODELS = {
+    (shape, style): declare(100 + index, style, annotation, options)
+    for index, (shape, (annotation, options, _)) in enumerate(ENCODED.items())
+    for style in ("assignment", "annotated")
+}
+
+ENCODED_CASES = [
+    pytest.param(ENCODED_MODELS[shape, style], text, id=f"{shape}-{style}-{position}")
+    for shape, (_, _, texts) in ENCODED.items()
+    for style in ("assignment", "annotated")
+    for position, text in enumerate(texts)
+]
+
 CASES = [
     pytest.param(MODELS[shape, style], value, id=f"{shape}-{style}-{position}")
     for shape, (_, _, values) in SHAPES.items()
@@ -139,3 +194,23 @@ async def test_a_json_stored_field_reads_back_as_built(db_url, model, value):
     assert fetched.value == built.value
     assert type(fetched.value) is type(built.value)
     assert fetched == built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "text"), ENCODED_CASES)
+async def test_an_encoded_field_reads_back_as_built_and_filters_by_its_text(
+    db_url, model, text
+):
+    assert model.__ferro_columns__["value"].logical_type == "string"
+    await ferro.connect(db_url, auto_migrate=True)
+    built = model(value=text)
+    assert built.value != text or text is None  # it holds the decoded value
+    async with ferro.engines.session():
+        await built.save()
+    async with ferro.engines.session():
+        fetched = await model.get(built.id)
+        found = await model.where(lambda row: row.value == text).all()
+    assert fetched.value == built.value
+    assert type(fetched.value) is type(built.value)
+    assert fetched == built
+    assert found == [built]
