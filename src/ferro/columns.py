@@ -12,7 +12,8 @@ import json
 import types
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, reduce
+from operator import or_
 from typing import (
     Annotated,
     Any,
@@ -453,13 +454,22 @@ def _stored_form(annotation: Any, metadata: tuple[Any, ...] = ()) -> Any:
     declared schema) describes the stored value, in a union's members too.
     ``metadata`` is what Pydantic moved off the annotation into the field.
     """
+    base, inner = annotation, ()
     if get_origin(annotation) is Annotated:
         base, *inner = get_args(annotation)
-        return _stored_form(base, (*inner, *metadata))
-    if get_origin(annotation) in (Union, types.UnionType):
-        annotation = Union[tuple(_stored_form(arg) for arg in get_args(annotation))]
-    kept = tuple(m for m in metadata if not _says_what_a_field_accepts(m))
-    return Annotated[(annotation, *kept)] if kept else annotation  # ty: ignore[invalid-type-form]
+    members = base
+    if get_origin(base) in (Union, types.UnionType):
+        written = get_args(base)
+        parts = tuple(_stored_form(arg) for arg in written)
+        if any(part is not arg for part, arg in zip(parts, written)):
+            # ``|`` and never ``Union[...]``, which Python 3.13 caches on
+            # members that compare equal: ``list[Lo | Hi] == list[Hi | Lo]``,
+            # and a fetch validates in the order written.
+            members = reduce(or_, parts)
+    kept = tuple(m for m in (*inner, *metadata) if not _says_what_a_field_accepts(m))
+    if not metadata and members is base and len(kept) == len(inner):
+        return annotation  # as written: nothing to drop
+    return Annotated[(members, *kept)] if kept else members  # ty: ignore[invalid-type-form]
 
 
 def _stored_type(annotation: Any) -> dict[str, Any]:

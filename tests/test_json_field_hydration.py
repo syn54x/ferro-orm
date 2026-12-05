@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pytest
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, BaseModel, BeforeValidator
 
 import ferro
 from ferro import FerroField, Field, Model
@@ -442,3 +442,39 @@ async def test_a_fetch_runs_no_validator_or_constraint_on_the_stored_value(db_ur
         fetched = await JGrown.get(1)
     assert fetched.pets == [JLo(x=1), JLo(x=0)]
     assert fetched.few == [JLo(x=1), JLo(x=2)]
+
+
+def _same(value):
+    return value
+
+
+def _also_same(value):
+    # A second function: Python itself returns one `Annotated[...]` object for
+    # two written with members and metadata that compare equal.
+    return value
+
+
+class JNullableLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JLo | JHi] | None = None
+    more: Annotated[list[JLo | JHi], BeforeValidator(_same)] | None = None
+
+
+class JNullableHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JHi | JLo] | None = None
+    more: Annotated[list[JHi | JLo], BeforeValidator(_also_same)] | None = None
+
+
+@pytest.mark.asyncio
+async def test_a_nullable_union_list_hydrates_in_its_own_member_order(db_url):
+    """Python 3.13 caches `Union[...]` on members that compare equal, so a
+    union Ferro rebuilt that way took the member order of an earlier model."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JNullableLoFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
+        await JNullableHiFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
+    async with ferro.engines.session():
+        lo, hi = await JNullableLoFirst.get(1), await JNullableHiFirst.get(1)
+    assert (type(lo.pets[0]), type(lo.more[0])) == (JLo, JLo)
+    assert (type(hi.pets[0]), type(hi.more[0])) == (JHi, JHi)
