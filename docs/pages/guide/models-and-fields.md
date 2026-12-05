@@ -179,10 +179,10 @@ Without `skip_on_save=True`, a write that would store a changed value is refused
 
 <!-- prints: nested_serializers.py:refused -->
 ```text
-DataError: Shelf.card would not read back as it was saved: the stored JSON reads back as number='****1111' and the instance holds number='4111111111111111'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
+DataError: Shelf.card would not read back as it was saved: number in the stored JSON does not read back as the value the instance holds. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
 ```
 
-`save()`, `bulk_create()` and `update()` all make the check. A serializer whose output reads back equal, such as one that writes a `Decimal` as text, needs no keyword.
+The error names the field that differs and never its value, so a masked number does not reach a log through it. `save()`, `bulk_create()` and `update()` all make the check. A serializer whose output reads back equal, such as one that writes a `Decimal` as text, needs no keyword.
 
 Two declarations have no stored form, and a write that would lose their value is refused the same way. A nested field declared `Field(exclude=True)` is left out of the document: take `exclude=True` off the stored model and leave the field out of your response model. A `SecretStr` or `SecretBytes` inside a nested model dumps as its mask: declare the secret as a column of its own on the Ferro model, where the real value is stored, or type the nested field `str`.
 
@@ -251,7 +251,7 @@ Without `skip_on_load=True` the validator runs on every fetch. A write whose val
 
 <!-- prints: nested_validators.py:refused -->
 ```text
-DataError: OldWallet.account would not read back as it was saved: the stored JSON reads back as pin='090b247f' and the instance holds pin='7110eda4'. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
+DataError: OldWallet.account would not read back as it was saved: pin in the stored JSON does not read back as the value the instance holds. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
 ```
 
 A row saved by a release without `skip_on_load`, from an instance that had been fetched, may already hold a value validated twice, such as the hash of a hash. Ferro can neither detect nor repair such a row.

@@ -1092,13 +1092,12 @@ class Lamp(Model):
     card: Card
 
 await Lamp(id=1, card=Card(number="4111111111111111")).save()
-# DataError: Lamp.card would not read back as it was saved: the stored JSON
-# reads back as number='****1111' and the instance holds
-# number='4111111111111111'. If a serializer changes the value, import it
-# from ferro in place of pydantic and pass skip_on_save=True. If a validator
-# changes or rejects the value it is given, import it from ferro in place of
-# pydantic and pass skip_on_load=True. The nested model must read back what
-# it dumps.
+# DataError: Lamp.card would not read back as it was saved: number in the
+# stored JSON does not read back as the value the instance holds. If a
+# serializer changes the value, import it from ferro in place of pydantic and
+# pass skip_on_save=True. If a validator changes or rejects the value it is
+# given, import it from ferro in place of pydantic and pass
+# skip_on_load=True. The nested model must read back what it dumps.
 ```
 
 A write stores a JSON column as Pydantic's dump of the value and a fetch
@@ -1108,6 +1107,11 @@ with that `DataError`, before the statement is sent, when its stored form
 would not read back equal to the value held. One function decides it,
 `refuse_changed_stored_form` in `src/ferro/_bind_payload.py`, which reads the
 stored value back through the column's hydration converter and compares.
+The message names the model, the column and the path to the difference, and
+never a value: a field a serializer masks is one its owner marked sensitive,
+and an exception's text reaches logs. A refusal here that prints the held
+value, the read-back or a validator's own message is an I-19 violation
+(`test_no_refusal_prints_a_value`).
 Today it is called by:
 
 - `save()` as insert, update and upsert, through `stored_as_held`, for the

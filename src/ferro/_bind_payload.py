@@ -356,7 +356,7 @@ def _first_difference(
 def _a(value: Any) -> str:
     """Name the type of `value` with its article: `a str`, `an int`."""
     name = type(value).__name__
-    return f"{'an' if name[0] in 'aeiou' else 'a'} {name}"
+    return f"{'an' if name[0].lower() in 'aeiou' else 'a'} {name}"
 
 
 def refuse_changed_stored_form(
@@ -379,6 +379,9 @@ def refuse_changed_stored_form(
     Raises:
         DataError: `stored`, read back through the column's hydration
             converter, does not hold what `held` does, or cannot be read.
+            The message names the model, the column and the path to the
+            difference, and never a value: a field a serializer masks is one
+            its owner marked sensitive, and an error's text reaches logs.
     """
     converter = getattr(model_cls, "_hydration_converters", {}).get(column)
     if converter is None or converter[0] != "json" or stored == held:
@@ -392,18 +395,17 @@ def refuse_changed_stored_form(
         at = ".".join(str(part) for part in first["loc"])
         raise DataError(
             f"{refusal}the stored JSON does not validate"
-            f"{f' at {at}' if at else ''} ({first['msg']}). "
+            f"{f' at {at}' if at else ''} ({first['type']}). "
             f"{_SERIALIZER_FIX} {must}"
         ) from None
     except Exception as error:  # a validator that raises on its own output
         raise DataError(
             f"{refusal}reading the stored JSON back raised "
-            f"{type(error).__name__} ({error}). {_SERIALIZER_FIX} {must}"
+            f"{type(error).__name__}. {_SERIALIZER_FIX} {must}"
         ) from None
     if _same(held, back):
         return
     path, ours, theirs, field = _first_difference(held, back)
-    name = f"{path}=" if path else ""
     if isinstance(ours, (SecretStr, SecretBytes)):
         what = (
             f"the stored JSON holds the mask of the secret {path}, not its value. "
@@ -413,21 +415,21 @@ def refuse_changed_stored_form(
         )
     elif getattr(field, "exclude", None):
         what = (
-            f"{path} is declared exclude=True, so the stored JSON leaves it out "
-            f"and it would read back as {theirs!r}. An excluded field has no "
+            f"{path} is declared exclude=True, so the stored JSON leaves it "
+            "out. An excluded field has no "
             "stored form: take exclude=True off the stored model and leave the "
             "field out of the response model."
         )
     else:
         what = (
-            f"the stored JSON reads back as {name}{theirs!r} and the instance holds "
-            f"{name}{ours!r}."
+            f"{f'{path} in ' if path else ''}the stored JSON does not read back "
+            "as the value the instance holds."
         )
         if type(ours) is not type(theirs) and not isinstance(
             ours, (BaseModel, type(None))
         ):
             what += (
-                f" If the value was given as {_a(ours)} where the field "
+                f" If it was given as {_a(ours)} where the field "
                 f"declares {_a(theirs)}, give it as {_a(theirs)}."
             )
     raise DataError(f"{refusal}{what} {_SERIALIZER_FIX} {must}")

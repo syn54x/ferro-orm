@@ -154,8 +154,10 @@ async def test_a_nested_serializer_that_changes_the_value_refuses_the_save(db_ur
         assert await _rows(SfLamp) == []
     message = str(refused.value)
     assert "SfLamp.card would not read back as it was saved" in message
-    assert "number='****1111'" in message
-    assert f"number='{NUMBER}'" in message
+    assert (
+        "number in the stored JSON does not read back as the value the "
+        "instance holds." in message
+    )
     assert "skip_on_save=True" in message
 
 
@@ -423,7 +425,18 @@ class SfBrittle(BaseModel):
     @pydantic.field_validator("number", mode="before")
     @classmethod
     def first_of_pair(cls, number: Any) -> str:
-        return number["first"] if isinstance(number, dict) else number[10]
+        return number["first"] if isinstance(number, dict) else {}[number]
+
+
+class SfPicky(BaseModel):
+    number: str
+
+    @pydantic.field_validator("number")
+    @classmethod
+    def tag_once(cls, number: str) -> str:
+        if number.startswith("tagged:"):
+            raise ValueError(f"{number} is already tagged")
+        return f"tagged:{number}"
 
 
 class SfShelf(Model):
@@ -433,6 +446,7 @@ class SfShelf(Model):
     names: list[str] = []
     card: SfSeenCard | None = None
     brittle: SfBrittle | None = None
+    picky: SfPicky | None = None
 
 
 ONE = UUID("00000000-0000-0000-0000-000000000001")
@@ -478,9 +492,10 @@ async def test_a_value_given_as_another_type_names_the_declared_type(db_url):
         with pytest.raises(ferro.DataError) as raised:
             await shelf.save()
     assert (
-        "reads back as [0]=datetime.date(2026, 1, 1) and the instance holds "
-        "[0]='2026-01-01'. If the value was given as a str where the field "
-        "declares a date, give it as a date." in str(raised.value)
+        "SfShelf.pair would not read back as it was saved: [0] in the stored "
+        "JSON does not read back as the value the instance holds. If it was "
+        "given as a str where the field declares a date, give it as a date. "
+        "If a serializer" in str(raised.value)
     )
 
 
@@ -489,12 +504,69 @@ async def test_a_read_back_that_raises_is_refused_naming_the_column(db_url):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         with pytest.raises(ferro.DataError) as raised:
-            await SfShelf(id=1, brittle=SfBrittle(number={"first": "1"})).save()  # ty: ignore[invalid-argument-type]
+            await SfShelf(id=1, brittle=SfBrittle(number={"first": NUMBER})).save()  # ty: ignore[invalid-argument-type]
     assert str(raised.value).startswith(
         "SfShelf.brittle would not read back as it was saved: reading the "
-        "stored JSON back raised IndexError (string index out of range). "
-        "If a serializer"
+        "stored JSON back raised KeyError. If a serializer"
     )
+
+
+@pytest.mark.parametrize(
+    ("write", "names"),
+    [
+        (lambda: SfLamp(id=1, card=SfMaskedCard(number=NUMBER)).save(), "number in"),
+        (
+            lambda: SfLamp.where(lambda sf_lamp: sf_lamp.id == 1).update(
+                card=SfMaskedCard(number=NUMBER)
+            ),
+            "number in",
+        ),
+        (
+            lambda: SfVault(
+                id=1, card=SfExcludedCard(number="1", password=NUMBER)
+            ).save(),
+            "password is declared exclude=True",
+        ),
+        (
+            lambda: SfShelf.where(lambda sf_shelf: sf_shelf.id == 1).update(
+                pair=(NUMBER, date(2026, 1, 2))
+            ),
+            "does not validate at 0 (date_from_datetime_parsing)",
+        ),
+        (
+            lambda: SfShelf(id=1, brittle=SfBrittle(number={"first": NUMBER})).save(),  # ty: ignore[invalid-argument-type]
+            "raised KeyError",
+        ),
+        (
+            lambda: SfShelf(id=1, picky=SfPicky(number=NUMBER)).save(),
+            "does not validate at number (value_error)",
+        ),
+        (
+            lambda: SfShelf(
+                id=1, card=SfSeenCard.model_construct(number=float("nan"))
+            ).save(),
+            "does not validate at number (string_type)",
+        ),
+    ],
+    ids=["save", "update", "exclude", "type", "raises", "rejects", "nan"],
+)
+@pytest.mark.asyncio
+async def test_no_refusal_prints_a_value(db_url, write, names):
+    """A masked field is one its owner marked sensitive, and errors reach logs."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(ferro.DataError) as refused:
+            await write()
+    message = str(refused.value)
+    assert names in message
+    for value in (NUMBER, NUMBER[-4:], "nan"):
+        assert value not in message
+
+
+def test_the_type_hint_takes_the_article_of_a_capitalised_name():
+    from ferro._bind_payload import _a
+
+    assert (_a(1), _a(""), _a(Exception())) == ("an int", "a str", "an Exception")
 
 
 def test_one_module_owns_the_save_marker():
