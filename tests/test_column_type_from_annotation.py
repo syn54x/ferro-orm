@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 from pydantic import (
     UUID4,
+    BaseModel,
     BeforeValidator,
     GetPydanticSchema,
     Json,
@@ -106,6 +107,15 @@ class CtNested(Model):
     ) = None
 
 
+class CtShade(BaseModel):
+    width: int
+
+
+class CtJsonNullable(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    shades: Json[list[CtShade]] | None = None
+
+
 class Cents:
     """A class Pydantic has no schema for: its metadata is its definition."""
 
@@ -190,6 +200,18 @@ async def test_a_nullable_list_field_round_trips_none_and_a_list(db_url):
     async with ferro.engines.session():
         assert (await CtNullable.get(1)).tags is None
         assert (await CtNullable.get(2)).tags == ["x"]
+
+
+@pytest.mark.asyncio
+async def test_a_nullable_json_field_of_models_reads_back_the_models(db_url):
+    assert CtJsonNullable.__ferro_columns__["shades"].logical_type == "json"
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await CtJsonNullable(id=1, shades='[{"width": 2}]').save()
+        await CtJsonNullable(id=2).save()
+    async with ferro.engines.session():
+        assert (await CtJsonNullable.get(1)).shades == [CtShade(width=2)]
+        assert (await CtJsonNullable.get(2)).shades is None
 
 
 @pytest.mark.asyncio

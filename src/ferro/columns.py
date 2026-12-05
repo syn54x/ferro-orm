@@ -813,9 +813,12 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
 
         secret_cls = secret_class_from_annotation(ann)
 
-        # The field's own annotation, with none of its metadata: a fetch
-        # reads a stored value, which no validator or constraint runs on.
-        field_annotation = field_info.annotation if field_info is not None else ann
+        # The field's own annotation, with none of the field's metadata and
+        # no validator or ``Json`` inside a union: a fetch reads a stored
+        # value, which no validator or constraint runs on.
+        field_annotation = (
+            _stored_form(field_info.annotation) if field_info is not None else ann
+        )
         json_adapter = (
             TypeAdapter(field_annotation)
             if logical_type == "json"
