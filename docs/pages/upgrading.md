@@ -90,7 +90,7 @@ Code that caught the Pydantic error to detect an unloaded relation no longer see
 
 ### An encoded field is stored as its encoded text
 
-A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`.
+A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`. `update()` stores its literal as given, so it must be the encoded text: one that is not is stored, and the next fetch of the row raises ([issue 1085](https://github.com/syn54x/ferro-orm/issues/1085) tracks validating it).
 
 Through `0.30` the column was text too, but two things were wrong. A bytes field was written raw, so Postgres kept the hex text of the bytes (`'\x6869'` for `b"hi"`) and SQLite the bytes themselves. A `Base64Str` field was written encoded and fetched without decoding, so it came back as `'aGk='` where the built instance held `'hi'`.
 
