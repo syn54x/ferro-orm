@@ -20,7 +20,16 @@ from uuid import UUID
 
 import pytest
 import sqlalchemy as sa
-from pydantic import BaseModel, SecretBytes, SecretStr
+from pydantic import (
+    Base64Bytes,
+    Base64Encoder,
+    Base64Str,
+    Base64UrlBytes,
+    BaseModel,
+    EncodedBytes,
+    SecretBytes,
+    SecretStr,
+)
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.schema import CreateTable
 
@@ -245,6 +254,30 @@ _DERIVED_CASES = [
         SecretBytes | None,
         {"postgres": "BYTEA", "sqlite": "BLOB"},
         id="derived-optional-secret-bytes",
+    ),
+    # An encoded field is stored as the text its encoder writes (#1065).
+    pytest.param(
+        Base64Bytes,
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
+        id="derived-base64-bytes",
+    ),
+    pytest.param(
+        Base64UrlBytes,
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
+        id="derived-base64url-bytes",
+    ),
+    pytest.param(
+        Annotated[bytes, EncodedBytes(encoder=Base64Encoder)],
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
+        id="derived-encoded-bytes",
+    ),
+    pytest.param(
+        Base64Bytes | None,
+        {"postgres": "VARCHAR", "sqlite": "VARCHAR"},
+        id="derived-optional-base64-bytes",
+    ),
+    pytest.param(
+        Base64Str, {"postgres": "VARCHAR", "sqlite": "VARCHAR"}, id="derived-base64-str"
     ),
     # Default flip (ADR-0005): derived json-family storage is JSONB on
     # Postgres; SQLite lowers to JSON either way.

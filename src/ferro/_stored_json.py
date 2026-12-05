@@ -20,7 +20,7 @@ from collections.abc import Callable
 from types import MappingProxyType
 from typing import Any
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import to_json
 
 # What a dump for storage carries as its context, known by identity. An empty
@@ -53,5 +53,33 @@ def read_stored_json(adapter: TypeAdapter[Any]) -> Callable[[Any], Any]:
 
     def read(document: Any) -> Any:
         return validate(document, by_alias=True, by_name=True, context=LOADING)
+
+    return read
+
+
+def read_encoded_text(adapter: TypeAdapter[Any]) -> Callable[[Any], Any]:
+    """Return the function that decodes one stored value of an encoded field.
+
+    A field declared with `EncodedBytes` or `EncodedStr` is stored as the
+    text its encoder writes. Through `0.30` a bytes value was stored raw, so
+    a row from then holds the bytes themselves (their hex text on Postgres):
+    that row is refused, never decoded as if it were the encoder's text.
+    """
+    validate = adapter.validate_python
+    fix = (
+        "The column stores the text the field's encoder writes (base64 for "
+        "Base64Bytes), and this row holds something else: a row saved by "
+        "Ferro 0.30 or earlier holds the raw bytes, or their hex text on "
+        "Postgres. Store the encoded text in the row; the upgrade guide "
+        "gives the statement."
+    )
+
+    def read(stored: Any) -> Any:
+        if not isinstance(stored, str):
+            raise ValueError(f"the stored value is not text. {fix}")
+        try:
+            return validate(stored)
+        except ValidationError:
+            raise ValueError(f"the stored text does not decode. {fix}") from None
 
     return read

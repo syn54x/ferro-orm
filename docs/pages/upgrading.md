@@ -88,6 +88,45 @@ Through `0.30`, a model that nested an unloaded instance (a forward relation not
 
 Code that caught the Pydantic error to detect an unloaded relation no longer sees it. Load the relation with `include()` on the query, or `await instance.relation.load()`, before the dump instead.
 
+### An encoded field is stored as its encoded text
+
+A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`. `update()` stores its literal as given, so it must be the encoded text: one that is not is stored, and the next fetch of the row raises ([issue 1085](https://github.com/syn54x/ferro-orm/issues/1085) tracks validating it).
+
+Through `0.30` the column was text too, but two things were wrong. A bytes field was written raw, so Postgres kept the hex text of the bytes (`'\x6869'` for `b"hi"`) and SQLite the bytes themselves. A `Base64Str` field was written encoded and fetched without decoding, so it came back as `'aGk='` where the built instance held `'hi'`.
+
+No column changes type. Rows of a `Base64Str` field that were saved already hold the encoded text and need nothing. Rows that `migrate_updates` or a migration backfilled when the column was added hold the field's default as declared (`'hi'` for `text: Base64Str = "hi"`), not its encoded text: set them to it, `UPDATE "note" SET "text" = 'aGk=' WHERE "text" = 'hi'`. A column added from now on is backfilled with the encoded text. Rows of a bytes field written through `0.30` do not hold it, and a fetch of one raises `ValueError: Failed to hydrate encoded field ...`. Rewrite them once. On Postgres, for a `Base64Bytes` column `body` of table `note`:
+
+```sql
+UPDATE "note"
+SET "body" = translate(encode(decode(substr("body", 3), 'hex'), 'base64'), E'\n', '')
+WHERE "body" LIKE '\\x%';
+```
+
+For `Base64UrlBytes`, wrap the new value in one more `translate(..., '+/', '-_')`. On SQLite, which has no base64 function, read the stored bytes and write the text back with `ferro.raw`:
+
+```python {test=compile reason="rewrites rows written by an earlier release"}
+import base64
+
+from ferro.raw import execute, fetch_all
+
+rows = await fetch_all(
+    """SELECT "id", "body" FROM "note" WHERE typeof("body") = 'blob'"""
+)
+for row in rows:
+    text = base64.b64encode(row["body"]).decode()
+    await execute('UPDATE "note" SET "body" = ? WHERE "id" = ?', text, row["id"])
+```
+
+### A column's type follows what the field stores
+
+A column is now typed from the field's own annotation. Through `0.30` it was typed from what the field's validators accept, and a union took the type of its first member. Three kinds of declaration change:
+
+- A `list`, `dict` or model field whose validator declares `json_schema_input_type`, and a `Json[...]` field, is a JSON column (`jsonb` on Postgres). It was a text column, and the value came back as its JSON text.
+- A union with a JSON-family member after a scalar, such as `int | Dimensions` or `str | list[str]`, is a JSON column. It was the column of its first member.
+- A union of types stored as different columns, such as `float | int` or `str | int`, raises `TypeError` when the class is defined. Declare one of the types, or a type stored as JSON.
+
+For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From an `integer` column on Postgres the change fails with `cannot cast type integer to jsonb`; run `ALTER TABLE "<table>" ALTER COLUMN "<column>" TYPE jsonb USING to_jsonb("<column>")` yourself first.
+
 ### A nested value is stored as held, or the write is refused
 
 Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.

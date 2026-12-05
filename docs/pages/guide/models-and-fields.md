@@ -122,6 +122,8 @@ Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads bac
 --8<-- "docs/examples/models_and_fields.py:json-round-trip"
 ```
 
+A union with a JSON-family member, such as `int | Dimensions` or `list[str] | str`, is one JSON column too, whichever member comes first, and each value reads back as the type it was saved as. A union of types stored as different columns, such as `float | int` or `str | int`, raises `TypeError` when the class is defined: declare one of the types. `X | None` is the nullable column of `X`.
+
 `jsonb` is binary storage that PostgreSQL can index and compare, and it is the type PostgreSQL recommends. It does not keep the text you wrote: keys come back sorted, a duplicate key keeps its last value, and whitespace is dropped. Python's `==` ignores dict key order, so the assertions above hold. If you iterate the keys and need their insertion order, or need the stored text byte for byte, declare `db_type="json"` on that field. `db_type="jsonb"` on a field outside the JSON family, such as an `int`, raises `TypeError` when the class is defined.
 
 On SQLite both tokens store plain JSON text, so switching between them changes nothing there. On PostgreSQL the switch is a declaration edit: with [`migrate_updates`](schema/auto-migrate.md) on, the pass runs one `ALTER TABLE ... TYPE ... USING ...` and existing values survive the cast. A [migration](schema/migrations.md) and the [Alembic bridge](schema/alembic.md) write the same statement.
@@ -255,6 +257,12 @@ DataError: OldWallet.account would not read back as it was saved: pin in the sto
 ```
 
 A row saved by a release without `skip_on_load`, from an instance that had been fetched, may already hold a value validated twice, such as the hash of a hash. Ferro can neither detect nor repair such a row.
+
+### Encoded fields
+
+A field typed `Base64Bytes`, `Base64Str` or their URL-safe twins, or annotated with Pydantic's `EncodedBytes` or `EncodedStr`, is a text column. Ferro stores what Pydantic dumps, the encoded text, and decodes it on fetch. A `Base64Bytes` field built from `"aGk="` holds `b"hi"`, stores `aGk=` and fetches as `b"hi"` again.
+
+A filter or `update()` literal is compared with the stored text, so give it encoded, as you give the constructor its argument. For a model `Note` with `body: Base64Bytes`, `Note.where(lambda note: note.body == "aGk=")` finds the note above, and `note.body == b"hi"` does not.
 
 ## Primary keys
 
@@ -688,6 +696,36 @@ A negative price raises Pydantic's `ValidationError` before Ferro writes the row
 ```
 
 The error names the field and the rule it broke. `@field_validator`, `@model_validator` and `model_config` settings such as `validate_assignment=True` work as they do in Pydantic.
+
+### Field aliases
+
+A Pydantic alias names a field's input, and never its column. `Subscriber.email_address` takes its value from the key `emailAddress`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields.py:alias"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/models_and_fields_annotated.py:alias"
+    ```
+
+The column is named after the field:
+
+```sql
+--8<-- "docs/examples/models_and_fields.py:alias-ddl"
+```
+
+The alias is the constructor keyword and the key of `model_dump(by_alias=True)`. Queries, like the column, use the field name:
+
+```python
+--8<-- "docs/examples/models_and_fields.py:alias-rows"
+```
+
+The same holds for `Field(validation_alias=...)`, `Field(serialization_alias=...)` and an `alias_generator` in `model_config`.
 
 ## Sharing columns between models
 

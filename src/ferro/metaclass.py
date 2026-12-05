@@ -30,7 +30,7 @@ from pydantic_core import PydanticCustomError, PydanticUndefined
 
 from ._core import prune_stale_relations
 from ._key import _Keyed, key_type_text
-from ._stored_json import read_stored_json
+from ._stored_json import read_encoded_text, read_stored_json
 from ._annotation_utils import (
     annotation_allows_none,
     is_closed_domain_annotation,
@@ -879,7 +879,8 @@ class ModelMetaclass(type(BaseModel)):
         database hands back is converted, value by value, by the one entry
         recorded here: an enum field by its enum class, a secret field by a
         `SecretHydrator`, a JSON field the decoder cannot produce by its type
-        adapter. Each entry is ``(kind, convert)``; ``kind`` names the
+        adapter, an encoded field (`Base64Bytes`) by the adapter that decodes
+        its stored text. Each entry is ``(kind, convert)``; ``kind`` names the
         field in a rejection (``Failed to hydrate enum field ...``).
         """
         converters: dict[str, tuple[str, Callable[[Any], Any]]] = {}
@@ -890,6 +891,11 @@ class ModelMetaclass(type(BaseModel)):
                 converters[field_name] = ("secret", SecretHydrator(spec.secret_class))
             elif spec.json_adapter is not None:
                 converters[field_name] = ("json", read_stored_json(spec.json_adapter))
+            elif spec.encoded_adapter is not None:
+                converters[field_name] = (
+                    "encoded",
+                    read_encoded_text(spec.encoded_adapter),
+                )
         cls._hydration_converters = converters
 
     @staticmethod

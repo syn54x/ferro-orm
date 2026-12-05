@@ -17,11 +17,17 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pytest
-from pydantic import AliasChoices, BaseModel, ConfigDict
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+)
 from pydantic import Field as PydanticField
 
 import ferro
-from ferro import FerroField, Model
+from ferro import DataError, FerroField, Field, Model
 from ferro.models import _hydrated_returning
 from ferro.raw import execute
 
@@ -68,6 +74,56 @@ class JNative(Model):
 class JLiteral(Model):
     id: Annotated[int | None, FerroField(primary_key=True)] = None
     tones: list[Literal[Tone.WARM]] = []
+
+
+class JCat(BaseModel):
+    kind: Literal["cat"] = "cat"
+    lives: int = 9
+
+
+class JDog(BaseModel):
+    kind: Literal["dog"] = "dog"
+    good: bool = True
+
+
+class JOwner(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | JDog = Field(discriminator="kind")
+
+
+class JOwnerAnnotated(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: Annotated[JCat | JDog, Field(discriminator="kind")]
+
+
+class JOwnerNullable(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | JDog | None = Field(default=None, discriminator="kind")
+
+
+class JOwnerNested(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: Annotated[JCat | JDog, Field(discriminator="kind")] | None = None
+
+
+class JPetScalarFirst(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: int | JCat
+
+
+class JPetModelFirst(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: JCat | int
+
+
+class JPetNullable(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    pet: int | JCat | None = None
+
+
+class JNote(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    note: str | list[str]
 
 
 STAMP = datetime(2026, 3, 1, 15, 0, tzinfo=UTC)
@@ -216,6 +272,221 @@ async def test_literal_of_an_enum_member_hydrates_as_the_member(db_url):
         fetched = await JLiteral.get(1)
     assert fetched.tones == [Tone.WARM]
     assert type(fetched.tones[0]) is Tone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [JOwner, JOwnerAnnotated, JOwnerNullable, JOwnerNested],
+    ids=["assignment", "annotated", "nullable", "nested-in-optional"],
+)
+async def test_a_discriminated_union_column_hydrates_as_the_saved_class(db_url, model):
+    assert model.__ferro_columns__["pet"].logical_type == "json"
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=JDog()).save()
+        await model(id=2, pet=JCat(lives=3)).save()
+    async with ferro.engines.session():
+        dog_owner = await model.get(1)
+        cat_owner = await model.get(2)
+    assert type(dog_owner.pet) is JDog
+    assert dog_owner.pet == JDog()
+    assert type(cat_owner.pet) is JCat
+    assert cat_owner.pet == JCat(lives=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [JOwnerNullable, JOwnerNested])
+async def test_a_nullable_discriminated_union_column_reads_back_none(db_url, model):
+    assert model.__ferro_columns__["pet"].nullable
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=None).save()
+    async with ferro.engines.session():
+        assert (await model.get(1)).pet is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [JPetScalarFirst, JPetModelFirst, JPetNullable],
+    ids=["scalar-first", "model-first", "nullable"],
+)
+async def test_a_union_with_a_json_member_is_a_json_column(db_url, model):
+    spec = model.__ferro_columns__["pet"]
+    assert spec.logical_type == "json"
+    assert spec.nullable is (model is JPetNullable)
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await model(id=1, pet=JCat(lives=3)).save()
+        await model(id=2, pet=3).save()
+    async with ferro.engines.session():
+        cat_owner = await model.get(1)
+        number_owner = await model.get(2)
+    assert type(cat_owner.pet) is JCat
+    assert cat_owner.pet == JCat(lives=3)
+    assert type(number_owner.pet) is int
+    assert number_owner.pet == 3
+
+
+@pytest.mark.asyncio
+async def test_a_union_of_a_string_and_a_list_reads_back_each_as_saved(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JNote(id=1, note=["a"]).save()
+        await JNote(id=2, note="abc").save()
+    async with ferro.engines.session():
+        assert (await JNote.get(1)).note == ["a"]
+        assert (await JNote.get(2)).note == "abc"
+
+
+@pytest.mark.parametrize(
+    ("declared", "written", "differing"),
+    [
+        (float | int, "float | int", "float and int"),
+        (int | float, "int | float", "int and float"),
+        (str | int, "str | int", "str and int"),
+        (int | str, "int | str", "int and str"),
+        (bool | int, "bool | int", "bool and int"),
+        (datetime | str, "datetime | str", "datetime and str"),
+        (int | Any, "int | Any", "int and Any"),
+        (str | int | None, "str | int | None", "str and int"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_a_union_of_differently_stored_scalars_is_refused(declared, written, differing):
+    with pytest.raises(TypeError) as refusal:
+        type(Model)(
+            "JReading",
+            (Model,),
+            {
+                "__annotations__": {"id": int | None, "value": declared},
+                "id": Field(default=None, primary_key=True),
+                "__module__": __name__,
+            },
+        )
+    assert str(refusal.value) == (
+        f"JReading.value is declared {written}, and {differing} are stored as "
+        "different column types. Declare the column as one of them, or as a "
+        "type stored as JSON (a Pydantic model, a list or a dict)."
+    )
+
+
+def test_a_union_of_members_stored_alike_is_one_column():
+    class JSameKind(Model):
+        id: Annotated[int | None, FerroField(primary_key=True)] = None
+        level: Literal["low"] | Literal["high"] | None = None
+        name: str | Tone = "x"
+
+    assert JSameKind.__ferro_columns__["level"].logical_type == "string"
+    assert JSameKind.__ferro_columns__["name"].logical_type == "string"
+
+
+class JLo(BaseModel):
+    x: int
+
+
+class JHi(BaseModel):
+    x: int
+
+
+class JLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pet: JLo | JHi
+
+
+class JHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pet: JHi | JLo
+
+
+@pytest.mark.asyncio
+async def test_a_union_column_hydrates_in_its_own_member_order(db_url):
+    """`JLo | JHi == JHi | JLo`, so nothing keyed on the annotation may be
+    shared between the two fields: each reads a row as its first match, and
+    a save that would read back as the other class is refused."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(DataError, match="JLoFirst.pet would not read back"):
+            await JLoFirst(id=1, pet=JHi(x=1)).save()
+        await JHiFirst(id=1, pet=JHi(x=1)).save()
+    async with ferro.engines.session():
+        assert type((await JHiFirst.get(1)).pet) is JHi
+
+
+class JListLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JLo | JHi] = Field(default=[], max_length=3)
+
+
+class JListHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JHi | JLo] = Field(default=[], max_length=3)
+
+
+class JGrown(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: Annotated[list[JLo], AfterValidator(lambda pets: [*pets, JLo(x=0)])] = []
+    few: list[JLo] = Field(default=[], max_length=1)
+
+
+@pytest.mark.asyncio
+async def test_a_constrained_union_list_hydrates_in_its_own_member_order(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(DataError, match="JListLoFirst.pets would not read back"):
+            await JListLoFirst(id=1, pets=[JHi(x=1)]).save()
+        await JListHiFirst(id=1, pets=[JHi(x=1)]).save()
+    async with ferro.engines.session():
+        assert type((await JListHiFirst.get(1)).pets[0]) is JHi
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_runs_no_validator_or_constraint_on_the_stored_value(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JGrown(id=1, pets=[JLo(x=1)]).save()
+        await execute("""UPDATE jgrown SET few = '[{"x": 1}, {"x": 2}]' WHERE id = 1""")
+    async with ferro.engines.session():
+        fetched = await JGrown.get(1)
+    assert fetched.pets == [JLo(x=1), JLo(x=0)]
+    assert fetched.few == [JLo(x=1), JLo(x=2)]
+
+
+def _same(value):
+    return value
+
+
+def _also_same(value):
+    # A second function: Python itself returns one `Annotated[...]` object for
+    # two written with members and metadata that compare equal.
+    return value
+
+
+class JNullableLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JLo | JHi] | None = None
+    more: Annotated[list[JLo | JHi], BeforeValidator(_same)] | None = None
+
+
+class JNullableHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JHi | JLo] | None = None
+    more: Annotated[list[JHi | JLo], BeforeValidator(_also_same)] | None = None
+
+
+@pytest.mark.asyncio
+async def test_a_nullable_union_list_hydrates_in_its_own_member_order(db_url):
+    """Python 3.13 caches `Union[...]` on members that compare equal, so a
+    union Ferro rebuilt that way took the member order of an earlier model."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(DataError, match="JNullableLoFirst.pets would not read"):
+            await JNullableLoFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
+        await JNullableHiFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
+    async with ferro.engines.session():
+        hi = await JNullableHiFirst.get(1)
+    assert (type(hi.pets[0]), type(hi.more[0])) == (JHi, JHi)
 
 
 # --- A nested model with aliases: stored by field name, read both ways (#1064)
