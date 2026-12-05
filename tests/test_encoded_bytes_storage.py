@@ -169,9 +169,11 @@ async def test_an_added_encoded_column_backfills_the_text_its_default_stores(
         id: int | None = Field(default=None, primary_key=True)
         blob: Base64Bytes = b"abcd"
         text: Base64Str = "hi"
+        validated: Base64Bytes = Field(default="YWJjZA==", validate_default=True)
 
     columns = EbMemo.__ferro_columns__
     assert (columns["blob"].default, columns["text"].default) == ("YWJjZA==", "aGk=")
+    assert columns["validated"].default == "YWJjZA=="
     await ferro.connect(db_url)
     key = "serial" if db_backend == "postgres" else "integer"
     async with ferro.engines.session():
@@ -182,3 +184,29 @@ async def test_an_added_encoded_column_backfills_the_text_its_default_stores(
         await EbMemo(id=2).save()
         old, new = await EbMemo.get(1), await EbMemo.get(2)
     assert (old.blob, old.text) == (new.blob, new.text) == (b"abcd", "hi")
+    assert old.validated == new.validated == b"abcd"
+
+
+def test_a_default_validated_by_the_model_config_is_stored_once_encoded(
+    clean_registry,
+):
+    class EbConfigured(Model):
+        model_config = {"validate_default": True}
+
+        id: int | None = Field(default=None, primary_key=True)
+        text: Base64Str = "aGk="
+
+    assert EbConfigured().text == "hi"
+    assert EbConfigured.__ferro_columns__["text"].default == "aGk="
+
+
+def test_a_default_the_field_cannot_hold_is_refused_naming_the_fix(clean_registry):
+    with pytest.raises(
+        Exception,
+        match=r"EbWrong\.blob: the default 'aGk=' is not a value the field holds.*"
+        r"validate_default=True",
+    ):
+
+        class EbWrong(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            blob: Base64Bytes = "aGk="

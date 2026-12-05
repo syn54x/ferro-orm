@@ -498,17 +498,31 @@ def _encoded_adapter(annotation: Any, metadata: Any) -> TypeAdapter[Any] | None:
     return TypeAdapter(Annotated[(form, *encoders)] if encoders else form)
 
 
-def _encoded_default(adapter: TypeAdapter[Any], field_info: Any) -> Any:
+def _encoded_default(
+    owner: str, adapter: TypeAdapter[Any], field_info: Any, validates: bool
+) -> Any:
     """Return an encoded column's schema default: the text a new row stores.
 
-    The model's schema prints the default as the field holds it (``'hi'``),
-    and the column stores the encoder's text (``'aGk='``), which is what a
-    backfill of existing rows must write.
+    The model's schema prints the default as declared, and the column stores
+    the encoder's text of the value a new instance holds: the declared default
+    as it is, or validated first (decoded) when ``validate_default`` is on.
+
+    Raises:
+        TypeError: The default is not a value the field can hold.
     """
     default = field_info.default
     if default is PydanticUndefined or default is None:
         return None
-    return adapter.dump_python(default, mode="json")
+    try:
+        held = adapter.validate_python(default) if validates else default
+        return adapter.dump_python(held, mode="json")
+    except Exception:
+        raise TypeError(
+            f"{owner}: the default {default!r} is not a value the field holds, "
+            "so it has no encoded text to store. Declare the decoded value "
+            '(b"hi" for a Base64Bytes field, "hi" for a Base64Str one), or '
+            "declare the encoded text and pass validate_default=True."
+        ) from None
 
 
 def _stored_type(annotation: Any) -> dict[str, Any]:
@@ -764,6 +778,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             which `Field()` declares instead.
         TypeError: A union field's members are stored as different column
             types, and none of them as JSON.
+        TypeError: An encoded field's default is not a value the field holds.
     """
     # By field name: an alias names the input and the `by_alias` dump, never
     # the column.
@@ -907,7 +922,16 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             default=(
                 None
                 if secret_cls is not None
-                else _encoded_default(encoded_adapter, field_info)
+                else _encoded_default(
+                    f"{model_cls.__name__}.{field_name}",
+                    encoded_adapter,
+                    field_info,
+                    bool(
+                        model_cls.model_config.get("validate_default")
+                        if field_info.validate_default is None
+                        else field_info.validate_default
+                    ),
+                )
                 if encoded_adapter is not None
                 else _column_default(prop, field_info, ann)
             ),
