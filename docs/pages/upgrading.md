@@ -102,7 +102,7 @@ SET "body" = translate(encode(decode(substr("body", 3), 'hex'), 'base64'), E'\n'
 WHERE "body" LIKE '\\x%';
 ```
 
-For `Base64UrlBytes`, wrap the new value in one more `translate(..., '+/', '-_')`. On SQLite, which has no base64 function, read the stored bytes and write the text back with `ferro.raw`:
+For `Base64UrlBytes`, wrap the new value in one more `translate(..., '+/', '-_')`. On SQLite, which has no base64 function, read the stored bytes and write the text back with `ferro.raw` (for `Base64UrlBytes`, use `base64.urlsafe_b64encode`):
 
 ```python {test=compile reason="rewrites rows written by an earlier release"}
 import base64
