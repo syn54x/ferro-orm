@@ -1206,6 +1206,15 @@ def validate_query_column(model_cls: type, name: str) -> str:
             name=name,
             obj=model_cls,
         )
+    if name in getattr(model_cls, "model_computed_fields", {}):
+        raise AttributeError(
+            f"{model_cls.__name__} has no queryable column {name!r}: it is a "
+            "Pydantic computed field, which Python computes on each read and no "
+            "table stores. To filter, sort or select by it in the database, "
+            "declare it as a generated column with Field(generated=...).",
+            name=name,
+            obj=model_cls,
+        )
     # Relation names enrich the did-you-mean pool so a typo close to a
     # relation gets the right hint.
     suggestions = sorted(set(valid) | set(relations))

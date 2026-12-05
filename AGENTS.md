@@ -1074,6 +1074,102 @@ Pinned in
 
 ---
 
+## I-19: A nested value is stored as held, or the write is refused
+
+A lamp holds its card in a JSON column, and the card masks its number
+wherever it is shown:
+
+```python
+class Card(BaseModel):
+    number: str
+
+    @pydantic.field_serializer("number")
+    def mask(self, v):
+        return "****" + v[-4:]
+
+class Lamp(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    card: Card
+
+await Lamp(id=1, card=Card(number="4111111111111111")).save()
+# DataError: Lamp.card would not read back as it was saved: number in the
+# stored JSON does not read back as the value the instance holds. If a
+# serializer changes the value, import it from ferro in place of pydantic and
+# pass skip_on_save=True. If a validator changes or rejects the value it is
+# given, import it from ferro in place of pydantic and pass
+# skip_on_load=True. The nested model must read back what it dumps.
+```
+
+A write stores a JSON column as Pydantic's dump of the value and a fetch
+validates that dump, so the mask would be what the row holds, with no error.
+So every write that sets a JSON column with a hydration converter is refused
+with that `DataError`, before the statement is sent, when its stored form
+would not read back equal to the value held. One function decides it,
+`refuse_changed_stored_form` in `src/ferro/_bind_payload.py`, which reads the
+stored value back through the column's hydration converter and compares.
+The message names the model, the column and the path to the difference, and
+never a value: a field a serializer masks is one its owner marked sensitive,
+and an exception's text reaches logs. A refusal here that prints the held
+value, the read-back or a validator's own message is an I-19 violation
+(`test_no_refusal_prints_a_value`).
+Today it is called by:
+
+- `save()` as insert, update and upsert, through `stored_as_held`, for the
+  columns the statement sets (a column `only=` or `exclude=` leaves out is
+  not checked);
+- `bulk_create()`, through `stored_as_held`, for every row before the first
+  statement;
+- the `SET` literals of a query `update()`, keyword and recipe, in
+  `_literal_assignment` (`src/ferro/query/wire.py`).
+
+The stored form has one owner, `src/ferro/_stored_json.py`: `stored_fields`
+and `stored_json` are the only dumps of a JSON column's value for storage,
+keyed by field name, and both pass the save marker `SAVING` as the dump's
+context. A serializer leaves the stored form only through Ferro's wrapper
+with `skip_on_save=True` (`ferro.field_serializer`, `ferro.model_serializer`,
+`ferro.PlainSerializer`, `ferro.WrapSerializer`); `_saving` in
+`src/ferro/serializers.py` is the one function that reads the marker, by
+identity.
+
+The read is the other half of the pair. A fetch validates the stored
+document, which runs the nested model's validators again:
+
+```python
+class Account(BaseModel):
+    pin: str
+
+    @ferro.field_validator("pin", skip_on_load=True)   # hashes its input
+    @classmethod
+    def hash_pin(cls, v): ...
+
+(await Wallet.get(1)).account.pin   # '7110eda4', the hash saved; with pydantic's own, the save is refused
+```
+
+`read_stored_json` in `src/ferro/_stored_json.py` is the one reader of a
+stored document, and the one place that passes the load marker `LOADING` as
+the validation's context. It is each JSON column's hydration converter, so a
+fetch and the read-back of `refuse_changed_stored_form` read the same way. A
+validator leaves a load only through Ferro's wrapper with `skip_on_load=True`
+(`ferro.field_validator`, `ferro.model_validator`, `ferro.BeforeValidator`,
+`ferro.AfterValidator`, `ferro.PlainValidator`, `ferro.WrapValidator`);
+`_loading` in `src/ferro/validators.py` is the one function that reads the
+marker, by identity. A second reader of a stored document, a second reader of
+the load marker or a fetch that validates a stored document without it is an
+I-19 violation. Pinned by `tests/test_load_validators.py`
+(`test_every_validator_form_is_skipped_on_load`,
+`test_one_module_owns_the_load_marker`).
+
+A new write path that sets a JSON column dumps through `stored_json` or
+`stored_fields` and calls `refuse_changed_stored_form`. A second comparison
+of a held value with its stored form, a warning in place of the `DataError`,
+a second dump of a nested value for storage or a second reader of the save
+marker is an I-19 violation. A nested secret and a nested `exclude=True`
+field have no stored form and are refused, each naming its fix. Pinned by
+`tests/test_stored_form.py` (`test_every_write_refuses_a_changed_nested_value`,
+`test_one_module_owns_the_save_marker`).
+
+---
+
 ## Agent skills
 
 ### Issue tracker

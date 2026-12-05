@@ -16,10 +16,12 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping
 
-from pydantic import SecretBytes, SecretStr, TypeAdapter
+from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter, ValidationError
 from pydantic_core import to_json
 
+from ._stored_json import stored_fields, stored_json
 from .columns import retired_clause
+from .exceptions import DataError
 
 # Dumps any value the way pydantic's inference does, keeping datetime objects.
 _INFERRED: TypeAdapter[Any] = TypeAdapter(Any)
@@ -247,9 +249,9 @@ def _canonical_wire_value(value: Any) -> Any:
 def save_bind_payload(instance: Any) -> dict[str, Any]:
     """Column->value map for ``save``/``bulk_create``, in field order.
 
-    Columns go through pydantic ``model_dump(mode="json")`` (honoring field
-    serializers/aliases), except bytes and secret columns, which are bound
-    raw: bytes verbatim, a secret as ``unwrap_secret`` gives it.
+    Columns go through ``stored_fields`` (pydantic's JSON dump, keyed by field
+    name, with the save marker set), except bytes and secret columns, which
+    are bound raw: bytes verbatim, a secret as ``unwrap_secret`` gives it.
 
     The map is in field declaration order, so a statement lists its columns
     the same way on every call: the dump follows the instance's ``__dict__``,
@@ -264,9 +266,9 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
     raw = _raw_bound_fields(instance)
     # A generated column is the database's to write (ADR-0058): never bound.
     generated = getattr(type(instance), "__ferro_generated__", {})
-    payload: dict[str, Any] = instance.model_dump(
-        mode="json", exclude=set(raw) | set(generated)
-    )
+    # A computed field is Python's, not a column: excluded, its property unread.
+    computed = type(instance).model_computed_fields
+    payload = stored_fields(instance, exclude=set(raw) | set(generated) | set(computed))
     ordered: dict[str, Any] = {}
     for name in type(instance).model_fields:
         if name in generated:
@@ -278,6 +280,183 @@ def save_bind_payload(instance: Any) -> dict[str, Any]:
     for name, value in payload.items():
         ordered.setdefault(name, value)
     return ordered
+
+
+_SERIALIZER_FIX = (
+    "If a serializer changes the value, import it from ferro in place of "
+    "pydantic and pass skip_on_save=True. If a validator changes or rejects "
+    "the value it is given, import it from ferro in place of pydantic and "
+    "pass skip_on_load=True."
+)
+
+
+def _same(held: Any, back: Any) -> bool:
+    """Say whether `back` holds what `held` does, as the column's type reads it.
+
+    A model is its fields and extras, since no dump carries a private
+    attribute. A list and a tuple hold the same items in the same order, and
+    a set holds the items of any of the three: a value given in another
+    container than the column declares reads back in the declared one.
+    """
+    if isinstance(held, BaseModel):
+        return (
+            type(held) is type(back)
+            and all(
+                _same(getattr(held, name, None), getattr(back, name, None))
+                for name in type(held).model_fields
+            )
+            and _same(held.__pydantic_extra__ or {}, back.__pydantic_extra__ or {})
+        )
+    if isinstance(back, (set, frozenset)) and isinstance(held, (list, tuple)):
+        try:
+            return set(held) == back
+        except TypeError:
+            return False
+    if isinstance(held, (list, tuple)) and isinstance(back, (list, tuple)):
+        return len(held) == len(back) and all(map(_same, held, back))
+    if isinstance(held, Mapping) and isinstance(back, Mapping):
+        return held.keys() == back.keys() and all(
+            _same(value, back[key]) for key, value in held.items()
+        )
+    return held == back
+
+
+def _first_difference(
+    held: Any, back: Any, path: str = "", field: Any = None
+) -> tuple[str, Any, Any, Any]:
+    """Find where a value held and its read-back first differ.
+
+    Returns:
+        The path to the difference, the value held there, the value read
+        back there, and the `FieldInfo` of the nested field it is, if any.
+    """
+    if isinstance(held, BaseModel) and type(held) is type(back):
+        for name, info in type(held).model_fields.items():
+            ours, theirs = getattr(held, name, None), getattr(back, name, None)
+            if not _same(ours, theirs):
+                step = f"{path}.{name}" if path else name
+                return _first_difference(ours, theirs, step, info)
+    elif (
+        isinstance(held, (list, tuple))
+        and isinstance(back, (list, tuple))
+        and len(held) == len(back)
+    ):
+        for index, (ours, theirs) in enumerate(zip(held, back)):
+            if not _same(ours, theirs):
+                return _first_difference(ours, theirs, f"{path}[{index}]", field)
+    elif isinstance(held, Mapping) and isinstance(back, Mapping):
+        for key in held.keys() & back.keys():
+            if not _same(held[key], back[key]):
+                return _first_difference(
+                    held[key], back[key], f"{path}[{key!r}]", field
+                )
+    return path, held, back, field
+
+
+def _a(value: Any) -> str:
+    """Name the type of `value` with its article: `a str`, `an int`."""
+    name = type(value).__name__
+    return f"{'an' if name[0].lower() in 'aeiou' else 'a'} {name}"
+
+
+def refuse_changed_stored_form(
+    model_cls: type, column: str, held: Any, stored: Any
+) -> None:
+    """Refuse a write whose stored JSON would not read back as the value held.
+
+    The one check of the pair a JSON column lives by: a write stores
+    Pydantic's dump of the value and a fetch validates that dump, so a
+    serializer's output, a field left out by `exclude=True` or a secret's mask
+    would be what the row holds. Every write that sets a JSON column with a
+    hydration converter calls this before its statement is sent.
+
+    Args:
+        model_cls: The model being written.
+        column: The column being set.
+        held: The value the caller holds for it.
+        stored: The JSON-native value about to be stored for it.
+
+    Raises:
+        DataError: `stored`, read back through the column's hydration
+            converter, does not hold what `held` does, or cannot be read.
+            The message names the model, the column and the path to the
+            difference, and never a value: a field a serializer masks is one
+            its owner marked sensitive, and an error's text reaches logs.
+    """
+    converter = getattr(model_cls, "_hydration_converters", {}).get(column)
+    if converter is None or converter[0] != "json" or stored == held:
+        return
+    refusal = f"{model_cls.__name__}.{column} would not read back as it was saved: "
+    must = "The nested model must read back what it dumps."
+    try:
+        back = converter[1](stored)
+    except ValidationError as error:
+        first = error.errors(include_url=False, include_input=False)[0]
+        at = ".".join(str(part) for part in first["loc"])
+        raise DataError(
+            f"{refusal}the stored JSON does not validate"
+            f"{f' at {at}' if at else ''} ({first['type']}). "
+            f"{_SERIALIZER_FIX} {must}"
+        ) from None
+    except Exception as error:  # a validator that raises on its own output
+        raise DataError(
+            f"{refusal}reading the stored JSON back raised "
+            f"{type(error).__name__}. {_SERIALIZER_FIX} {must}"
+        ) from None
+    if _same(held, back):
+        return
+    path, ours, theirs, field = _first_difference(held, back)
+    if isinstance(ours, (SecretStr, SecretBytes)):
+        what = (
+            f"the stored JSON holds the mask of the secret {path}, not its value. "
+            "A secret inside a stored model has no stored form: declare the "
+            f"secret as a column of its own on {model_cls.__name__}, where the "
+            "real value is stored, or type the nested field str."
+        )
+    elif getattr(field, "exclude", None):
+        what = (
+            f"{path} is declared exclude=True, so the stored JSON leaves it "
+            "out. An excluded field has no "
+            "stored form: take exclude=True off the stored model and leave the "
+            "field out of the response model."
+        )
+    else:
+        what = (
+            f"{f'{path} in ' if path else ''}the stored JSON does not read back "
+            "as the value the instance holds."
+        )
+        if type(ours) is not type(theirs) and not isinstance(
+            ours, (BaseModel, type(None))
+        ):
+            what += (
+                f" If it was given as {_a(ours)} where the field "
+                f"declares {_a(theirs)}, give it as {_a(theirs)}."
+            )
+    raise DataError(f"{refusal}{what} {_SERIALIZER_FIX} {must}")
+
+
+def stored_as_held(instance: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Return `payload`, refusing a JSON column it would store changed.
+
+    Args:
+        instance: The instance being saved.
+        payload: The columns the statement sets, as `save_bind_payload`
+            built them and `only=` / `exclude=` narrowed them.
+
+    Returns:
+        `payload`, unchanged.
+
+    Raises:
+        DataError: A JSON column in `payload` would not read back as the
+            instance holds it.
+    """
+    model_cls = type(instance)
+    for name, (kind, _) in getattr(model_cls, "_hydration_converters", {}).items():
+        if kind == "json" and name in payload:
+            refuse_changed_stored_form(
+                model_cls, name, getattr(instance, name, None), payload[name]
+            )
+    return payload
 
 
 def normalize_save_columns(names: object, *, param: str) -> set[str]:
@@ -435,7 +614,7 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
     """Column->value map for ``Query.update(**fields)``.
 
     Every value goes through ``canonicalize_wire_scalar`` (which unwraps a
-    secret as ``save()`` binds it), then dict-level ``to_json`` (enums still
+    secret as ``save()`` binds it), then ``stored_json`` (enums still
     stringify on this path). Bytes, an unwrapped ``SecretBytes`` included, are
     overlaid raw.
     """
@@ -445,7 +624,7 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in scalars.items()
         if not isinstance(value, (bytes, bytearray))
     }
-    canonical = json.loads(to_json(non_bytes)) if non_bytes else {}
+    canonical = stored_json(non_bytes) if non_bytes else {}
     payload: dict[str, Any] = {}
     for key, value in scalars.items():
         payload[key] = (

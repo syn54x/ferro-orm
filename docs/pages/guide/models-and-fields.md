@@ -116,7 +116,7 @@ A `dict`, a `list` or a nested Pydantic model is stored as one JSON document. `P
     --8<-- "docs/examples/models_and_fields_annotated.py:json"
     ```
 
-Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads back equal to the one saved. A nested model, a `set`, a `tuple`, a `datetime` or a `UUID` inside the document reads back as the type you declared, validated the way the constructor validates it, so `stored.dimensions` is a `Dimensions`, not a `dict`:
+Each column is `jsonb` on PostgreSQL and `JSON` on SQLite, and a value reads back equal to the one saved. A nested model, a `set`, a `tuple`, a `datetime` or a `UUID` inside the document reads back as the type you declared, validated the way the constructor validates it, so `stored.dimensions` is a `Dimensions`, not a `dict`. A nested model is stored under its field names, whatever aliases it declares:
 
 ```python
 --8<-- "docs/examples/models_and_fields.py:json-round-trip"
@@ -132,6 +132,131 @@ A filter compares a JSON column as a whole value. The query builder has no conta
 
 !!! note "Changed in 0.15"
     Before 0.15, a `dict` or `list` field without `db_type` created a plain `json` column on PostgreSQL. Read [Upgrading to 0.15](../upgrading.md#upgrading-to-015) before you connect such a database with `migrate_updates`.
+
+#### Serializers on a nested model
+
+A write stores a nested model as Pydantic dumps it, and a fetch validates that document, so the row has to hold what the instance holds. A serializer written for showing a value, such as one that masks a card number, would otherwise put the mask in the row. Import the serializer from `ferro` in place of `pydantic` and pass `skip_on_save=True`, and Ferro leaves it out of what it stores:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/nested_serializers.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/nested_serializers_annotated.py:models"
+    ```
+
+Every other dump still masks the number:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:round-trip"
+```
+
+<!-- prints: nested_serializers.py:round-trip -->
+```text
+{'number': '****1111'}
+```
+
+The row holds `{"number": "4111111111111111"}`, stored as a `str` field with no serializer would be, and a fetch returns it:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:fetched"
+```
+
+<!-- prints: nested_serializers.py:fetched -->
+```text
+4111111111111111
+```
+
+`ferro` exports [`field_serializer`](../api/fields.md#ferro.field_serializer), [`model_serializer`](../api/fields.md#ferro.model_serializer), [`PlainSerializer`](../api/fields.md#ferro.PlainSerializer) and [`WrapSerializer`](../api/fields.md#ferro.WrapSerializer). Each takes what Pydantic's takes plus `skip_on_save`, and the function under it is written as for Pydantic. It works inside a `list` or a `dict` of nested models, and on a field of the Ferro model itself.
+
+Without `skip_on_save=True`, a write that would store a changed value is refused before any statement is sent. The same card with `pydantic.field_serializer`:
+
+```python
+--8<-- "docs/examples/nested_serializers.py:refused"
+```
+
+<!-- prints: nested_serializers.py:refused -->
+```text
+DataError: Shelf.card would not read back as it was saved: number in the stored JSON does not read back as the value the instance holds. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
+```
+
+The error names the field that differs and never its value, so a masked number does not reach a log through it. `save()`, `bulk_create()` and `update()` all make the check. A serializer whose output reads back equal, such as one that writes a `Decimal` as text, needs no keyword.
+
+Two declarations have no stored form, and a write that would lose their value is refused the same way. A nested field declared `Field(exclude=True)` is left out of the document: take `exclude=True` off the stored model and leave the field out of your response model. A `SecretStr` or `SecretBytes` inside a nested model dumps as its mask: declare the secret as a column of its own on the Ferro model, where the real value is stored, or type the nested field `str`.
+
+#### Validators on a nested model
+
+A fetch builds a nested model by validating the stored document, so the model's validators run again on a value they have already processed. Most validators are safe to run twice: a strip, a lower-casing, a range check. One that is not, such as a validator that hashes a pin, is imported from `ferro` in place of `pydantic` and passed `skip_on_load=True`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/nested_validators.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/nested_validators_annotated.py:models"
+    ```
+
+The validator runs once, when the account is built:
+
+```python
+--8<-- "docs/examples/nested_validators.py:round-trip"
+```
+
+<!-- prints: nested_validators.py:round-trip -->
+```text
+7110eda4
+```
+
+A fetch leaves it out, so the pin comes back as it was saved. `Account(pin=...)`, `Account.model_validate(...)` and a request body still run it:
+
+```python
+--8<-- "docs/examples/nested_validators.py:fetched"
+```
+
+<!-- prints: nested_validators.py:fetched -->
+```text
+7110eda4
+```
+
+`ferro` exports six validators. Each takes what Pydantic's takes plus `skip_on_load`, and the function under it is written as for Pydantic:
+
+| Wrapper | Spelling | On a load |
+| --- | --- | --- |
+| [`field_validator`](../api/fields.md#ferro.field_validator) | `@field_validator("pin", skip_on_load=True)` over a `@classmethod`, in any `mode` | `after` and `before` are passed over, `wrap` runs its handler alone, `plain` lets the declared type validate |
+| [`model_validator`](../api/fields.md#ferro.model_validator) | `@model_validator(mode="after", skip_on_load=True)` | `after` and `before` are passed over, `wrap` runs its handler alone |
+| [`BeforeValidator`](../api/fields.md#ferro.BeforeValidator) | `Annotated[str, BeforeValidator(fn, skip_on_load=True)]` | the stored value goes to the declared type unchanged |
+| [`AfterValidator`](../api/fields.md#ferro.AfterValidator) | `Annotated[str, AfterValidator(fn, skip_on_load=True)]` | the value is kept as the declared type validated it |
+| [`PlainValidator`](../api/fields.md#ferro.PlainValidator) | `Annotated[int, PlainValidator(fn, skip_on_load=True)]` | the declared type validates |
+| [`WrapValidator`](../api/fields.md#ferro.WrapValidator) | `Annotated[str, WrapValidator(fn, skip_on_load=True)]` | the handler runs alone |
+
+One nested model can use all six:
+
+```python
+--8<-- "docs/examples/nested_validators.py:six-wrappers"
+```
+
+It works inside a `list` or a `dict` of nested models, in `Account | None` and in a model nested in another. On the Ferro model's own fields a fetch runs no validator, so the keyword changes nothing there.
+
+Without `skip_on_load=True` the validator runs on every fetch. A write whose value it would change or reject on the way back is refused before any statement is sent. The same account with `pydantic.field_validator`:
+
+```python
+--8<-- "docs/examples/nested_validators.py:refused"
+```
+
+<!-- prints: nested_validators.py:refused -->
+```text
+DataError: OldWallet.account would not read back as it was saved: pin in the stored JSON does not read back as the value the instance holds. If a serializer changes the value, import it from ferro in place of pydantic and pass skip_on_save=True. If a validator changes or rejects the value it is given, import it from ferro in place of pydantic and pass skip_on_load=True. The nested model must read back what it dumps.
+```
+
+A row saved by a release without `skip_on_load`, from an instance that had been fetched, may already hold a value validated twice, such as the hash of a hash. Ferro can neither detect nor repair such a row.
 
 ## Primary keys
 

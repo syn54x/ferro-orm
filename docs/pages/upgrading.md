@@ -104,6 +104,18 @@ A column is now typed from the field's own annotation. Through `0.30` it was typ
 
 For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From an `integer` column on Postgres the change fails with `cannot cast type integer to jsonb`; run `ALTER TABLE "<table>" ALTER COLUMN "<column>" TYPE jsonb USING to_jsonb("<column>")` yourself first.
 
+### A nested value is stored as held, or the write is refused
+
+Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.
+
+If the error names a serializer, import it from `ferro` in place of `pydantic` and pass `skip_on_save=True`; [Serializers on a nested model](guide/models-and-fields.md#serializers-on-a-nested-model) shows one. If it names a validator, pass `skip_on_load=True` to the one from `ferro`: a fetch re-validates the stored document, and a validator that changes its input, such as one that hashes a pin, would otherwise run twice. [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) lists the six wrappers.
+
+Rows already stored are not rewritten. A row that holds a masked value, or a value validated twice, holds it still.
+
+### A nested model is stored under its field names
+
+`update()` and a `default_factory` default stored a nested model under its aliases, where `save()` stored it under its field names. Every write now stores field names. A fetch reads both, so rows stored under aliases still load, and a row `save()` wrote for a nested model with an alias, which `0.30` could not fetch, loads too. A raw SQL query that reads an alias key out of the document needs the field name for rows written from now on.
+
 ### A validated body refuses a relation name as Pydantic does {#strict-json}
 
 Through `0.30`, `model_validate` and `model_validate_json` ran the model's constructor, so a body that named a relation, a retired field or a generated column raised `TypeError`. They now raise `ValidationError`, as they do for any other bad input, so a route that validates a request body answers with a 422. A relation or retired field name is Pydantic's `extra_forbidden` error at that key, and a generated column is a `generated_column` error whose message ends `drop <name> from the input`. If your code caught `TypeError` around `model_validate`, catch `ValidationError` instead.

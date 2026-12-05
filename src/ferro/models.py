@@ -30,6 +30,7 @@ from ._bind_payload import (
     field_values,
     normalize_save_columns,
     save_bind_payload,
+    stored_as_held,
 )
 from ._core import (
     begin_transaction,
@@ -672,6 +673,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             ModelDoesNotExist: The row behind a saved instance no longer
                 exists, or its primary key was changed in memory.
             TypeError: `only` or `exclude` is a bare string.
+            DataError: A nested value in a JSON column would not read back
+                as the instance holds it. See [Serializers on a nested
+                model](../guide/models-and-fields.md#serializers-on-a-nested-model).
             ValueError: `on_conflict` is neither `None` nor `"update"`; `only`
                 or `exclude` is given on an insert or with `on_conflict`, both
                 are given, or one names an unknown field or a relation; or a
@@ -734,7 +738,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         if on_conflict == "update":
             returned = await save_record(
                 self.__class__.__ferro_identity__,
-                save_bind_payload(self),
+                stored_as_held(self, save_bind_payload(self)),
                 route,
                 mode="upsert",
                 secret_values=secrets,
@@ -752,6 +756,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 payload = apply_save_only(self, payload, only)
             elif exclude is not None:
                 payload = apply_save_exclude(self, payload, exclude)
+            stored_as_held(self, payload)
             rows_affected, returned = await update_record(
                 self.__class__.__ferro_identity__,
                 payload,
@@ -763,7 +768,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         else:
             returned = await save_record(
                 self.__class__.__ferro_identity__,
-                save_bind_payload(self),
+                stored_as_held(self, save_bind_payload(self)),
                 route,
                 mode="insert",
                 secret_values=secrets,
@@ -1210,7 +1215,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         """
         if not instances:
             return 0
-        data = [save_bind_payload(i) for i in instances]
+        data = [stored_as_held(i, save_bind_payload(i)) for i in instances]
         route = await _transaction_or_using(using, session)
         return await save_bulk_records(
             cls.__ferro_identity__,

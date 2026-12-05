@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from . import _deprecations as _deprecations  # noqa: F401 — enable deprecation visibility
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 
 from ._core import (
@@ -39,6 +39,20 @@ from .exceptions import (
     UniqueViolationError,
 )
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
+from .serializers import (
+    PlainSerializer,
+    WrapSerializer,
+    field_serializer,
+    model_serializer,
+)
+from .validators import (
+    AfterValidator,
+    BeforeValidator,
+    PlainValidator,
+    WrapValidator,
+    field_validator,
+    model_validator,
+)
 from .models import Model, ModelConnection, evict_instance, transaction
 from .pass_report import (
     ExecutedStatement,
@@ -638,6 +652,16 @@ __all__ = [
     "Field",
     "Check",
     "fn",
+    "field_serializer",
+    "model_serializer",
+    "PlainSerializer",
+    "WrapSerializer",
+    "field_validator",
+    "model_validator",
+    "BeforeValidator",
+    "AfterValidator",
+    "PlainValidator",
+    "WrapValidator",
     "RowSecurity",
     "RowPolicy",
     "ManyToMany",
