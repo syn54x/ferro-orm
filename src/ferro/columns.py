@@ -498,6 +498,19 @@ def _encoded_adapter(annotation: Any, metadata: Any) -> TypeAdapter[Any] | None:
     return TypeAdapter(Annotated[(form, *encoders)] if encoders else form)
 
 
+def _encoded_default(adapter: TypeAdapter[Any], field_info: Any) -> Any:
+    """Return an encoded column's schema default: the text a new row stores.
+
+    The model's schema prints the default as the field holds it (``'hi'``),
+    and the column stores the encoder's text (``'aGk='``), which is what a
+    backfill of existing rows must write.
+    """
+    default = field_info.default
+    if default is PydanticUndefined or default is None:
+        return None
+    return adapter.dump_python(default, mode="json")
+
+
 def _stored_type(annotation: Any) -> dict[str, Any]:
     """Return the JSON schema of the type a field stores.
 
@@ -847,6 +860,11 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
         db_check = bool(declared.db_check)
 
         secret_cls = secret_class_from_annotation(ann)
+        encoded_adapter = (
+            _encoded_adapter(field_info.annotation, field_info.metadata)
+            if field_info is not None and logical_type == "string"
+            else None
+        )
 
         # The field's own annotation, with none of the field's metadata and
         # no validator or ``Json`` inside a union: a fetch reads a stored
@@ -889,6 +907,8 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             default=(
                 None
                 if secret_cls is not None
+                else _encoded_default(encoded_adapter, field_info)
+                if encoded_adapter is not None
                 else _column_default(prop, field_info, ann)
             ),
             format=type_prop.get("format"),
@@ -898,11 +918,7 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             enum_class=enum_cls,
             secret_class=secret_cls,
             json_adapter=json_adapter,
-            encoded_adapter=(
-                _encoded_adapter(field_info.annotation, field_info.metadata)
-                if field_info is not None and logical_type == "string"
-                else None
-            ),
+            encoded_adapter=encoded_adapter,
             db_type=db_type,
             db_type_explicit=bool(db_type),
             db_check=db_check,

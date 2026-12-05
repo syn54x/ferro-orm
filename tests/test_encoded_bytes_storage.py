@@ -156,3 +156,29 @@ async def test_a_row_that_holds_raw_bytes_is_refused_on_fetch(db_url):
     async with ferro.engines.session():
         with pytest.raises(ValueError, match="the stored value is not text"):
             await EbBlob.get(1)
+
+
+@pytest.mark.asyncio
+async def test_an_added_encoded_column_backfills_the_text_its_default_stores(
+    db_url, db_backend, clean_registry
+):
+    """The schema default is the encoder's text, never the value the field
+    holds: `b"abcd"` is valid base64 too, and would decode to other bytes."""
+
+    class EbMemo(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        blob: Base64Bytes = b"abcd"
+        text: Base64Str = "hi"
+
+    columns = EbMemo.__ferro_columns__
+    assert (columns["blob"].default, columns["text"].default) == ("YWJjZA==", "aGk=")
+    await ferro.connect(db_url)
+    key = "serial" if db_backend == "postgres" else "integer"
+    async with ferro.engines.session():
+        await execute(f'CREATE TABLE "ebmemo" ("id" {key} PRIMARY KEY)')
+        await execute('INSERT INTO "ebmemo" ("id") VALUES (1)')
+    await ferro.migrate(updates=True)
+    async with ferro.engines.session():
+        await EbMemo(id=2).save()
+        old, new = await EbMemo.get(1), await EbMemo.get(2)
+    assert (old.blob, old.text) == (new.blob, new.text) == (b"abcd", "hi")

@@ -94,7 +94,7 @@ A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any 
 
 Through `0.30` the column was text too, but two things were wrong. A bytes field was written raw, so Postgres kept the hex text of the bytes (`'\x6869'` for `b"hi"`) and SQLite the bytes themselves. A `Base64Str` field was written encoded and fetched without decoding, so it came back as `'aGk='` where the built instance held `'hi'`.
 
-No column changes type. Rows of a `Base64Str` field already hold the encoded text and need nothing. Rows of a bytes field written through `0.30` do not hold it, and a fetch of one raises `ValueError: Failed to hydrate encoded field ...`. Rewrite them once. On Postgres, for a `Base64Bytes` column `body` of table `note`:
+No column changes type. Rows of a `Base64Str` field that were saved already hold the encoded text and need nothing. Rows that `migrate_updates` or a migration backfilled when the column was added hold the field's default as declared (`'hi'` for `text: Base64Str = "hi"`), not its encoded text: set them to it, `UPDATE "note" SET "text" = 'aGk=' WHERE "text" = 'hi'`. A column added from now on is backfilled with the encoded text. Rows of a bytes field written through `0.30` do not hold it, and a fetch of one raises `ValueError: Failed to hydrate encoded field ...`. Rewrite them once. On Postgres, for a `Base64Bytes` column `body` of table `note`:
 
 ```sql
 UPDATE "note"
