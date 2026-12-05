@@ -27,7 +27,7 @@ from pydantic import (
 from pydantic import Field as PydanticField
 
 import ferro
-from ferro import FerroField, Field, Model
+from ferro import DataError, FerroField, Field, Model
 from ferro.models import _hydrated_returning
 from ferro.raw import execute
 
@@ -403,13 +403,14 @@ class JHiFirst(Model):
 @pytest.mark.asyncio
 async def test_a_union_column_hydrates_in_its_own_member_order(db_url):
     """`JLo | JHi == JHi | JLo`, so nothing keyed on the annotation may be
-    shared between the two fields: each reads a row as its first match."""
+    shared between the two fields: each reads a row as its first match, and
+    a save that would read back as the other class is refused."""
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
-        await JLoFirst(id=1, pet=JHi(x=1)).save()
+        with pytest.raises(DataError, match="JLoFirst.pet would not read back"):
+            await JLoFirst(id=1, pet=JHi(x=1)).save()
         await JHiFirst(id=1, pet=JHi(x=1)).save()
     async with ferro.engines.session():
-        assert type((await JLoFirst.get(1)).pet) is JLo
         assert type((await JHiFirst.get(1)).pet) is JHi
 
 
@@ -433,10 +434,10 @@ class JGrown(Model):
 async def test_a_constrained_union_list_hydrates_in_its_own_member_order(db_url):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
-        await JListLoFirst(id=1, pets=[JHi(x=1)]).save()
+        with pytest.raises(DataError, match="JListLoFirst.pets would not read back"):
+            await JListLoFirst(id=1, pets=[JHi(x=1)]).save()
         await JListHiFirst(id=1, pets=[JHi(x=1)]).save()
     async with ferro.engines.session():
-        assert type((await JListLoFirst.get(1)).pets[0]) is JLo
         assert type((await JListHiFirst.get(1)).pets[0]) is JHi
 
 
@@ -480,11 +481,11 @@ async def test_a_nullable_union_list_hydrates_in_its_own_member_order(db_url):
     union Ferro rebuilt that way took the member order of an earlier model."""
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
-        await JNullableLoFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
+        with pytest.raises(DataError, match="JNullableLoFirst.pets would not read"):
+            await JNullableLoFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
         await JNullableHiFirst(id=1, pets=[JHi(x=1)], more=[JHi(x=1)]).save()
     async with ferro.engines.session():
-        lo, hi = await JNullableLoFirst.get(1), await JNullableHiFirst.get(1)
-    assert (type(lo.pets[0]), type(lo.more[0])) == (JLo, JLo)
+        hi = await JNullableHiFirst.get(1)
     assert (type(hi.pets[0]), type(hi.more[0])) == (JHi, JHi)
 
 
