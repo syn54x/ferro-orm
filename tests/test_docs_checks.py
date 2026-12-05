@@ -1,5 +1,6 @@
-"""The docs checks: one-letter query lambdas, error checks that cannot fail,
-retired relation terms and columns declared before relations."""
+"""The docs checks: one-letter query lambdas, query methods called on a model
+class, error checks that cannot fail, retired relation terms and columns
+declared before relations."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from tests._docs_checks import (
     awaited_relations,
     columns_before_relations,
     lambda_param_violations,
+    query_methods_on_the_class,
     query_methods_taking_callables,
     retired_terms,
     retired_vocabulary,
@@ -875,3 +877,89 @@ def test_a_multi_line_column_and_a_nested_class_keep_their_lines(
         Violation(path, 13, _NO_BLANK_LINE),
         Violation(path, 14, _AFTER_RELATION),
     ]
+
+
+# -- query methods called on the model class ----------------------------------------
+
+
+def _on_the_class(method: str) -> str:
+    return (
+        f"Post.{method}() is called on the model class, which has no {method}(); "
+        f"start the query first: Post.select().{method}(...)"
+    )
+
+
+def test_a_query_method_called_on_the_model_class_fails_at_its_page_line(
+    tmp_path: Path,
+) -> None:
+    path = _write(
+        tmp_path,
+        "page.md",
+        """
+        # Page
+
+        The newest posts:
+
+        ```python
+        rows = await Post.order_by(lambda post: post.title).all()
+        ```
+        """,
+    )
+    assert query_methods_on_the_class(path) == [
+        Violation(path, 6, _on_the_class("order_by"))
+    ]
+
+
+def test_a_started_query_a_relation_and_a_query_constant_pass(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        "ok.py",
+        """
+        Post.select().order_by(lambda post: post.title)
+        Post.where(lambda post: post.id > 1).order_by(lambda post: post.title)
+        author.posts.order_by(lambda post: post.title)
+        NEWEST_FIRST.limit(5)
+        """,
+    )
+    assert query_methods_on_the_class(path) == []
+
+
+def test_every_query_method_the_model_lacks_is_reported_on_the_class(
+    tmp_path: Path,
+) -> None:
+    from ferro import Model
+    from ferro.query import Query
+
+    methods = sorted(
+        name
+        for name in dir(Query)
+        if not name.startswith("_")
+        and callable(getattr(Query, name))
+        and not hasattr(Model, name)
+    )
+    assert "order_by" in methods
+    lines = [f"Post.{name}()" for name in methods]
+    path = _write(
+        tmp_path, "all.py", "\n".join([*lines, "Post.where()", "Post.select()"]) + "\n"
+    )
+    assert query_methods_on_the_class(path) == [
+        Violation(path, line, _on_the_class(name))
+        for line, name in enumerate(methods, start=1)
+    ]
+
+
+def test_cli_reports_a_query_method_on_the_class_and_exits_1(tmp_path: Path) -> None:
+    page = _write(
+        tmp_path,
+        "page.md",
+        """
+        # Page
+
+        ```python
+        rows = await Post.order_by(lambda post: post.title).all()
+        ```
+        """,
+    )
+    result = _lint(page)
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.splitlines() == [f"{page}:4: {_on_the_class('order_by')}"]

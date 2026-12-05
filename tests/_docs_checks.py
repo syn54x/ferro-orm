@@ -1,9 +1,13 @@
 """Checks over docs examples: query lambdas, error checks, relations and columns.
 
-Five mistakes compile and run but teach the wrong thing:
+Six mistakes compile but teach the wrong thing:
 
 - ``Post.where(lambda p: p.published)``: a query lambda with a one-letter
   parameter. The docs name it after the model, ``lambda post: post.published``.
+- ``Post.order_by(lambda post: post.title)``: a query method called on the
+  model class, which raises ``AttributeError``. A model starts a query with
+  ``where`` or ``select``; the rest are methods of that query, so write
+  ``Post.select().order_by(...)``.
 - A ``try`` whose ``except`` asserts on the error but has no ``else`` that
   raises. When the error stops happening, the block still passes.
 - A retired relation term: a code form of the old API such as ``BackRef(``,
@@ -186,6 +190,57 @@ def lambda_param_violations(path: Path) -> list[Violation]:
                                 "after the model in lowercase singular",
                             )
                         )
+    return sorted(violations, key=lambda violation: violation.line)
+
+
+@cache
+def query_only_methods() -> frozenset[str]:
+    """Name every public callable on ``Query`` that ``Model`` does not have.
+
+    ``Model`` starts a query with ``where`` or ``select``; these are the
+    methods of the query they return.
+    """
+    from ferro.models import Model
+    from ferro.query import Query
+
+    return frozenset(
+        name
+        for name in dir(Query)
+        if not name.startswith("_")
+        and callable(getattr(Query, name))
+        and not hasattr(Model, name)
+    )
+
+
+def _model_name(name: str) -> bool:
+    """Whether ``name`` is CapWords, as a model is, and not a CONSTANT."""
+    return name[:1].isupper() and not name.isupper()
+
+
+def query_methods_on_the_class(path: Path) -> list[Violation]:
+    """Report each query method called on a model class, ``Post.order_by(...)``."""
+    methods = query_only_methods()
+    violations = []
+    for tree in _trees(path):
+        for call in ast.walk(tree):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in methods
+                and isinstance(call.func.value, ast.Name)
+                and _model_name(call.func.value.id)
+            ):
+                continue
+            model, method = call.func.value.id, call.func.attr
+            violations.append(
+                Violation(
+                    path,
+                    call.lineno,
+                    f"{model}.{method}() is called on the model class, which has "
+                    f"no {method}(); start the query first: "
+                    f"{model}.select().{method}(...)",
+                )
+            )
     return sorted(violations, key=lambda violation: violation.line)
 
 
@@ -612,6 +667,7 @@ def main(argv: list[str]) -> int:
     for path in _files(argv):
         try:
             violations += lambda_param_violations(path)
+            violations += query_methods_on_the_class(path)
             violations += unfailing_error_checks(path)
             violations += retired_vocabulary(path)
             violations += awaited_relations(path)

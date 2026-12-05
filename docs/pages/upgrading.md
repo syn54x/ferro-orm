@@ -104,6 +104,16 @@ A column is now typed from the field's own annotation. Through `0.30` it was typ
 
 For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From an `integer` column on Postgres the change fails with `cannot cast type integer to jsonb`; run `ALTER TABLE "<table>" ALTER COLUMN "<column>" TYPE jsonb USING to_jsonb("<column>")` yourself first.
 
+### A validated body refuses a relation name as Pydantic does {#strict-json}
+
+Through `0.30`, `model_validate` and `model_validate_json` ran the model's constructor, so a body that named a relation, a retired field or a generated column raised `TypeError`. They now raise `ValidationError`, as they do for any other bad input, so a route that validates a request body answers with a 422. A relation or retired field name is Pydantic's `extra_forbidden` error at that key, and a generated column is a `generated_column` error whose message ends `drop <name> from the input`. If your code caught `TypeError` around `model_validate`, catch `ValidationError` instead.
+
+Validating from an object's attributes refuses a generated column too. Through `0.30`, `model_validate(obj, from_attributes=True)` took the value of an object attribute named after a generated column. It now raises the same `generated_column` error, because the database computes that column and a validated body may not set it. If you validate from another object, such as a DTO or a row from another library, leave the generated column off it or exclude it before you validate.
+
+The constructor is unchanged: `Player(team=team)`, `create()`, `upsert()` and `get_or_create()` still raise the `TypeError` that names the fix.
+
+A field declared `strict=True` now validates from JSON. Before, `model_validate_json` refused the JSON string for a strict `datetime`, `date`, `timedelta`, `UUID`, `bytes`, enum, `Decimal`, `tuple` or `set` field, and every field of a model with `model_config = ConfigDict(strict=True)`; a plain Pydantic model accepted it, and now a Ferro model does too.
+
 ## After 0.29 {#after-029}
 
 ### Dependency floors
