@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 
 import ferro
 from ferro import FerroField, Field, Model
@@ -403,3 +403,42 @@ async def test_a_union_column_hydrates_in_its_own_member_order(db_url):
     async with ferro.engines.session():
         assert type((await JLoFirst.get(1)).pet) is JLo
         assert type((await JHiFirst.get(1)).pet) is JHi
+
+
+class JListLoFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JLo | JHi] = Field(default=[], max_length=3)
+
+
+class JListHiFirst(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: list[JHi | JLo] = Field(default=[], max_length=3)
+
+
+class JGrown(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    pets: Annotated[list[JLo], AfterValidator(lambda pets: [*pets, JLo(x=0)])] = []
+    few: list[JLo] = Field(default=[], max_length=1)
+
+
+@pytest.mark.asyncio
+async def test_a_constrained_union_list_hydrates_in_its_own_member_order(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JListLoFirst(id=1, pets=[JHi(x=1)]).save()
+        await JListHiFirst(id=1, pets=[JHi(x=1)]).save()
+    async with ferro.engines.session():
+        assert type((await JListLoFirst.get(1)).pets[0]) is JLo
+        assert type((await JListHiFirst.get(1)).pets[0]) is JHi
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_runs_no_validator_or_constraint_on_the_stored_value(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await JGrown(id=1, pets=[JLo(x=1)]).save()
+        await execute("""UPDATE jgrown SET few = '[{"x": 1}, {"x": 2}]' WHERE id = 1""")
+    async with ferro.engines.session():
+        fetched = await JGrown.get(1)
+    assert fetched.pets == [JLo(x=1), JLo(x=0)]
+    assert fetched.few == [JLo(x=1), JLo(x=2)]

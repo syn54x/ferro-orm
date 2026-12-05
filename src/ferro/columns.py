@@ -414,9 +414,8 @@ def secret_class_from_annotation(
     return None
 
 
-def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
-    adapter = TypeAdapter(annotation)
-    schema = adapter.json_schema()
+def _build_stored_type(annotation: Any) -> dict[str, Any]:
+    schema = TypeAdapter(annotation).json_schema()
     prop = _resolve_nested_refs(schema, _resolve_ref(schema, schema))
     if annotation_is_decimal(annotation):
         fmt = "decimal"
@@ -429,17 +428,13 @@ def _build_stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any
         # bytes the field holds.
         fmt = "binary"
     else:
-        return adapter, prop
-    return adapter, {**prop, "format": fmt}
+        return prop
+    return {**prop, "format": fmt}
 
 
-@lru_cache(maxsize=1024)
-def _cached_stored_type(
-    annotation: Any, written: str
-) -> tuple[TypeAdapter[Any], dict[str, Any]]:
-    # ``written`` keeps apart unions that compare equal with their members in
-    # another order: the adapter validates in the order written.
-    return _build_stored_type(annotation)
+# Annotations that compare equal (``Lo | Hi`` and ``Hi | Lo``) share an entry:
+# the schema is read for the column's type only, never to validate a value.
+_cached_stored_type = lru_cache(maxsize=1024)(_build_stored_type)
 
 
 def _says_what_a_field_accepts(metadata: Any) -> bool:
@@ -467,8 +462,8 @@ def _stored_form(annotation: Any, metadata: tuple[Any, ...] = ()) -> Any:
     return Annotated[(annotation, *kept)] if kept else annotation  # ty: ignore[invalid-type-form]
 
 
-def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
-    """Return the adapter and JSON schema of the type a field stores.
+def _stored_type(annotation: Any) -> dict[str, Any]:
+    """Return the JSON schema of the type a field stores.
 
     ``annotation`` is the field's stored form, which holds no validator or
     ``Json`` marker. So the schema, its local refs inlined, says what the
@@ -476,14 +471,14 @@ def _stored_type(annotation: Any) -> tuple[TypeAdapter[Any], dict[str, Any]]:
     (validation side) or prints (serialization side). Its ``format`` is
     Ferro's own where
     the schema's is not the storage (``Decimal``, ``SecretBytes``, ``bytes``
-    behind ``EncodedBytes``). Both are shared by every field with the same
+    behind ``EncodedBytes``). It is shared by every field with the same
     annotation and must not be mutated.
     """
     try:
         hash(annotation)
     except TypeError:  # unhashable ``Annotated`` metadata
         return _build_stored_type(annotation)
-    return _cached_stored_type(annotation, repr(annotation))
+    return _cached_stored_type(annotation)
 
 
 def _union_args(annotation: Any) -> tuple[Any, ...]:
@@ -531,7 +526,7 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
         PydanticUserError: Pydantic has no schema for a member.
     """
     members = _stored_members(annotation)
-    kinds = [_logical_type(_stored_type(member)[1]) for member in members]
+    kinds = [_logical_type(_stored_type(member)) for member in members]
     if "json" in kinds:
         return "json"
     other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
@@ -766,10 +761,10 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             if field_info is not None
             else ann
         )
-        adapter, type_prop, logical_type = None, prop, "unknown"
+        type_prop, logical_type = prop, "unknown"
         if stored_annotation is not None:
             try:
-                adapter, type_prop = _stored_type(stored_annotation)
+                type_prop = _stored_type(stored_annotation)
                 logical_type = _stored_logical_type(
                     f"{model_cls.__name__}.{field_name}", stored_annotation
                 )
@@ -818,12 +813,15 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
 
         secret_cls = secret_class_from_annotation(ann)
 
+        # The field's own annotation, with none of its metadata: a fetch
+        # reads a stored value, which no validator or constraint runs on.
+        field_annotation = field_info.annotation if field_info is not None else ann
         json_adapter = (
-            adapter or TypeAdapter(stored_annotation)
+            TypeAdapter(field_annotation)
             if logical_type == "json"
             and secret_cls is None
-            and stored_annotation is not None
-            and _json_needs_validation(stored_annotation)
+            and field_annotation is not None
+            and _json_needs_validation(field_annotation)
             else None
         )
 

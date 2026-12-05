@@ -73,10 +73,11 @@ stored value stays, so `UUID4` (`Annotated[UUID, UuidVersion(4)]`) keeps the
 field and inside `UUID4 | None` alike. The model's schema still decides which
 fields are columns, and gives each its default and enum values.
 
-Two fields may share a cached schema only when their annotations are written
-the same: `Lo | Hi == Hi | Lo` in Python, but the hydration adapter tries the
-members in the order written, so the cache key carries the annotation's
-`repr` too.
+The stored form is read for the column's type only. The adapter a JSON column
+hydrates through is built per field from the field's own annotation, with none
+of its metadata: a fetch reads a stored value, so no validator or constraint
+runs on it, and `Lo | Hi` and `Hi | Lo` (equal in Python, so they share a
+cached schema) each validate in the order written.
 
 Two cases follow from "the type the field stores":
 
