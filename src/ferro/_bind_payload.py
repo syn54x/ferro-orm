@@ -130,9 +130,14 @@ def _raw_bound_fields(instance: Any) -> dict[str, Any]:
     Value-driven, so ``bytes``, ``bytes | None`` and ``Any``-typed bytes are
     caught (as ``bytes``), and so is every secret (as its unwrapped value): a
     JSON dump would write its mask, and a field serializer whatever it returns.
+    An encoded field (``Base64Bytes``) is left to the dump: its column stores
+    the text its encoder writes, never the bytes it holds.
     """
     raw: dict[str, Any] = {}
+    converters = getattr(type(instance), "_hydration_converters", {})
     for name in type(instance).model_fields:
+        if converters.get(name, ("",))[0] == "encoded":
+            continue
         value = getattr(instance, name, None)
         unwrapped = unwrap_secret(value)
         if isinstance(unwrapped, (bytes, bytearray)):

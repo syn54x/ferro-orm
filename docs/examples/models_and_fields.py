@@ -116,6 +116,15 @@ class Order(Model):
 # --8<-- [end:order]
 
 
+# --8<-- [start:alias]
+class Subscriber(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    email_address: str = Field(alias="emailAddress")
+
+
+# --8<-- [end:alias]
+
+
 # --8<-- [start:mixin]
 class Stamped(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC), index=True)
@@ -258,6 +267,19 @@ async def tour(lamp: Product) -> None:
     else:
         raise AssertionError("expected ValidationError")
 
+    # --8<-- [start:alias-rows]
+    subscriber = await Subscriber.create(emailAddress="ada@example.com")
+    assert subscriber.email_address == "ada@example.com"
+    assert subscriber.model_dump(by_alias=True) == {
+        "id": 1,
+        "emailAddress": "ada@example.com",
+    }
+    found = await Subscriber.where(
+        lambda subscriber: subscriber.email_address == "ada@example.com"
+    ).first()
+    assert found == subscriber
+    # --8<-- [end:alias-rows]
+
     # --8<-- [start:mixin-rows]
     feedback = await Feedback.create(product_sku="LMP-001", body="Bright and steady.")
     assert feedback.created_at.tzinfo is UTC
@@ -320,6 +342,12 @@ CREATE TABLE IF NOT EXISTS "order" (
   "total" NUMERIC NOT NULL
 );
 # --8<-- [end:order-ddl]
+# --8<-- [start:alias-ddl]
+CREATE TABLE IF NOT EXISTS "subscriber" (
+  "email_address" varchar NOT NULL,
+  "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+# --8<-- [end:alias-ddl]
 # --8<-- [start:mixin-ddl]
 CREATE TABLE IF NOT EXISTS "feedback" (
   "body" varchar NOT NULL,

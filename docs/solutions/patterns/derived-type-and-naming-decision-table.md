@@ -33,6 +33,71 @@ artifact names are built only by the `ferro-ddl-lowering` helpers, exposed to
 Python over `_core` FFI. Parity tests demote to regression sentinels over the
 shared code — nothing re-implements the rules.
 
+## Where the logical type comes from
+
+`logical_type` and `format` are read from the field's own annotation, the type
+the field stores, and never from the model's JSON schema. Two fields that store
+a `list[str]` are the same JSON column, whatever their validators accept:
+
+```python
+def split(value):
+    return value.split(",") if isinstance(value, str) else value
+
+
+class Typed(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    tags: Annotated[
+        list[str], BeforeValidator(split, json_schema_input_type=str | list[str])
+    ] = []
+```
+
+`Typed.tags` is `json` (`jsonb` on Postgres) and hydrates as a list. Neither
+side of the model's schema can say that:
+
+- The validation side (`model_json_schema()`) says what the field accepts.
+  With `json_schema_input_type=str | list[str]` that is a string or an array,
+  and with `Json[list[str]]` it is a string, so the column was text and the
+  value came back as the str `'["x"]'` (#1062).
+- The serialization side (`model_json_schema(mode="serialization")`) says what
+  the field prints. A `field_serializer` or `PlainSerializer` would change the
+  column, a `Decimal` column would be text, and a `@computed_field` would
+  become a column.
+
+`build_column_specs` therefore takes the type facts from the schema of the
+field's **stored form** (`_stored_form` and `_stored_type` in
+`src/ferro/columns.py`): the annotation, with the metadata Pydantic moved into
+the field put back, minus what says what the field accepts (a validator, the
+`Json` marker) and Ferro's own `FerroField`. Metadata that describes the
+stored value stays, so `UUID4` (`Annotated[UUID, UuidVersion(4)]`) keeps the
+`uuid4` format and the `varchar` column it has always had, at the top of a
+field and inside `UUID4 | None` alike. The model's schema still decides which
+fields are columns, and gives each its default and enum values.
+
+The stored form is read for the column's type only. The adapter a JSON column
+hydrates through is built per field from the field's own annotation, with none
+of its metadata: a fetch reads a stored value, so no validator or constraint
+runs on it, and `Lo | Hi` and `Hi | Lo` (equal in Python, so they share a
+cached schema) each validate in the order written.
+
+Two cases follow from "the type the field stores":
+
+- **A union is typed from all of its members** (`_stored_logical_type`, #1076).
+  Each member that is not `None` gets the logical type it would have as a
+  column of its own. One `json` member makes the column `json`, whichever
+  member comes first (`int | Cat` and `Cat | int` are the same column);
+  members stored alike share their type; members stored as different column
+  types (`float | int`, `str | int`) raise `TypeError` at class definition,
+  naming the two types and the fix. A member written `Annotated[T, ...]` is
+  read in its stored form, as a field is, so a validator inside a union
+  changes nothing either.
+- **An annotation with no type of its own leaves the column to the field's
+  schema.** `Any`, and a class Pydantic has no schema for, say nothing; when
+  such a field has a column at all, its metadata is the type's definition
+  (`WithJsonSchema({"type": "integer"})`, `GetPydanticSchema(...)`), and the
+  model's schema is the only place that is written. A field whose annotation
+  and schema are both silent (`payload: Any`) keeps the
+  `unknown logical_type` refusal.
+
 ## The derived-type decision table
 
 `db_type` (explicit) always wins, via `db_type_token_to_canonical`. Otherwise
@@ -53,6 +118,16 @@ shared code — nothing re-implements the rules.
 | `("boolean", _)`                | `Integer` (SQLite) / `Boolean` (PG) | `boolean` | `integer`  |
 | `("string", _)`                 | `Varchar(None)`   | `varchar`          | `varchar`            |
 | unknown                         | error at the FFI boundary — never a silent varchar fallback |
+
+An **encoded field** (`Base64Bytes`, `Base64Str`, any `EncodedBytes` or
+`EncodedStr`) is a `("string", _)` column: it stores the text Pydantic dumps,
+the encoder's output, and never the decoded value the field holds (#1065). A
+write binds the dump (`_raw_bound_fields` leaves such a field to it, where a
+plain `bytes` field binds raw), and a fetch decodes through the `encoded`
+hydration converter (`ColumnSpec.encoded_adapter`, `read_encoded_text`), which
+refuses a stored value that is not text or does not decode: through `0.30` a
+bytes value was bound raw. A filter or `update()` literal is the stored text
+and is bound as given.
 
 The SQLite declared spellings are **SQLAlchemy's** (FF-B B5): sea-query's
 `*_text` defaults (`timestamp_with_timezone_text`, `uuid_text`, `json_text`,
