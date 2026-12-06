@@ -2281,11 +2281,17 @@ mod tests {
         let session_id = crate::state::register_session(vec![setting("a.one", "1")]);
         let session = crate::state::session_state(&session_id).expect("session registered");
 
-        assert_eq!(session.versioned_settings(), (0, vec![setting("a.one", "1")]));
+        assert_eq!(
+            session.versioned_settings(),
+            (0, vec![setting("a.one", "1")])
+        );
 
         let first = session.replace_settings(vec![setting("a.one", "2")]);
         assert_eq!(first, 1);
-        assert_eq!(session.versioned_settings(), (1, vec![setting("a.one", "2")]));
+        assert_eq!(
+            session.versioned_settings(),
+            (1, vec![setting("a.one", "2")])
+        );
 
         let second = session.replace_settings(vec![setting("a.one", "2"), setting("b.two", "3")]);
         assert_eq!(second, 2);
