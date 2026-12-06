@@ -41,8 +41,8 @@ use crate::state::{
     ConnectionSlot, SessionState, TransactionConnection, discard_connection, session_state,
 };
 use ferro_ddl_lowering::Dialect;
-use pyo3::PyResult;
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::{PyErr, PyResult};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -441,7 +441,60 @@ fn open_transaction_connections(session: &SessionState) -> Vec<TransactionConnec
     connections
 }
 
-/// Run one statement against each of `connections`, in order.
+/// A delivery of changed settings that failed on some of the connections it
+/// was sent to. The settings it carried are already recorded on the session.
+#[derive(Debug)]
+pub struct DeliveryFailure {
+    /// How many connections the delivery was sent to.
+    pub total: usize,
+    /// Each failure, in delivery order; never empty.
+    pub failures: Vec<sqlx::Error>,
+}
+
+impl DeliveryFailure {
+    /// The message a failed `set_config` of `key` raises. It names the key,
+    /// never the value, and lists each distinct database message once.
+    #[must_use]
+    pub fn message(&self, key: &str) -> String {
+        let mut reasons: Vec<String> = Vec::new();
+        for err in &self.failures {
+            let reason = match err.as_database_error() {
+                Some(db) => db.message().to_string(),
+                None => err.to_string(),
+            };
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        format!(
+            "The new value of {key} is recorded on this session, but delivering it \
+             to {} of {} open transaction() blocks failed: {}. Roll the block back; \
+             the session's next operation runs with the new value.",
+            self.failures.len(),
+            self.total,
+            reasons.join("; ")
+        )
+    }
+
+    /// The exception a failed `set_config` of `key` raises: the class the
+    /// first failure maps to, with [`DeliveryFailure::message`].
+    #[must_use]
+    pub fn into_pyerr(self, key: &str) -> PyErr {
+        let message = self.message(key);
+        match self.failures.first() {
+            Some(first) => crate::errors::db_error_with_message(first, &message),
+            None => PyRuntimeError::new_err(message),
+        }
+    }
+}
+
+/// Run one statement against each of `connections`, in order, under one
+/// lock per connection, so it keeps its place in that connection's queue.
+///
+/// Every connection gets the statement, even after one fails, so one
+/// aborted block does not leave the blocks after it on the old value.
+/// `dialect` is the dialect every connection is on, checked under
+/// `debug_assert` (never a panic in release, AGENTS.md I-3).
 ///
 /// No `SessionState`/`DashMap` involvement at all: by the time this runs,
 /// [`open_transaction_connections`] has already collected and released
@@ -449,22 +502,38 @@ fn open_transaction_connections(session: &SessionState) -> Vec<TransactionConnec
 /// `.await` points never contend with a session's transaction registry.
 ///
 /// # Errors
-/// `PyRuntimeError` when the statement fails on any connection.
+/// A [`DeliveryFailure`] naming every connection the statement failed on.
 async fn execute_on_connections(
     connections: &[TransactionConnection],
     sql: &str,
     binds: &[EngineBindValue],
-) -> PyResult<()> {
+    dialect: Dialect,
+) -> Result<(), DeliveryFailure> {
+    let mut failures = Vec::new();
     for conn in connections {
         let mut guard = conn.lock().await;
-        guard
-            .live()
-            .map_err(|e| crate::errors::map_db_error("Failed to apply session settings", e))?
-            .execute_sql_with_binds(sql, binds)
-            .await
-            .map_err(|e| crate::errors::map_db_error("Failed to apply session settings", e))?;
+        let outcome = match guard.live() {
+            Ok(live) => {
+                debug_assert_eq!(
+                    live.dialect(),
+                    dialect,
+                    "a settings delivery reached a connection of another dialect"
+                );
+                live.execute_sql_with_binds(sql, binds).await.map(|_| ())
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = outcome {
+            failures.push(err);
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        return Ok(());
+    }
+    Err(DeliveryFailure {
+        total: connections.len(),
+        failures,
+    })
 }
 
 /// Deliver a session's just-changed effective settings to every transaction
@@ -498,8 +567,9 @@ async fn execute_on_connections(
 ///   always adds or overwrites at least one key).
 ///
 /// # Errors
-/// `PyRuntimeError` when the batch fails on any of the session's open
-/// transaction connections. Whatever the outcome, the settings swap and the
+/// A [`DeliveryFailure`] when the batch fails on any of the session's open
+/// transaction connections, raised once the batch has been sent to every
+/// one of them. Whatever the outcome, the settings swap and the
 /// identity-map eviction the caller performs before calling this have
 /// already committed (see `operations::set_session_config`) — a failure here
 /// never leaves the session's recorded scope and its identity map out of
@@ -510,38 +580,21 @@ async fn execute_on_connections(
 pub async fn reapply_settings_to_open_transactions(
     session: &SessionState,
     settings: &[SessionSetting],
-) -> PyResult<()> {
+) -> Result<(), DeliveryFailure> {
     let Some((sql, binds)) = render_set_config_batch(settings, true) else {
         return Ok(());
     };
     let connections = open_transaction_connections(session);
-    for conn in &connections {
-        // Invariant, checked rather than merely trusted: `set_config` already
-        // requires the session's own connection to be Postgres
-        // (`ensure_postgres_for_settings`, enforced before this function is
-        // ever reached — see `operations::set_session_config`), and a
-        // session's open transactions can only ever be on that same
-        // connection (FF-D routing pins one connection per session), so
-        // every entry here is Postgres today by construction. A
-        // `debug_assert` — compiled out in release, per AGENTS.md I-3, which
-        // forbids ever panicking across the FFI boundary — means a future
-        // routing bug surfaces as this named invariant breaking under
-        // `cargo test`, rather than as a confusing "no such function:
-        // set_config" error from whichever backend it was sent to instead.
-        let mut guard = conn.lock().await;
-        let dialect = guard
-            .live()
-            .map(|conn| conn.dialect())
-            .unwrap_or(Dialect::Postgres);
-        drop(guard);
-        debug_assert_eq!(
-            dialect,
-            Dialect::Postgres,
-            "reapply_settings_to_open_transactions dispatched a Postgres-only \
-             set_config batch to a non-Postgres connection"
-        );
-    }
-    execute_on_connections(&connections, &sql, &binds).await
+    // Postgres, checked rather than merely trusted, inside the send loop:
+    // `set_config` already requires the session's own connection to be
+    // Postgres (`ensure_postgres_for_settings`, enforced before this function
+    // is ever reached — see `operations::set_session_config`), and a
+    // session's open transactions can only ever be on that same connection
+    // (FF-D routing pins one connection per session). The check runs under
+    // the lock the statement is sent under: a lock taken and released for it
+    // first would send the delivery to the back of the connection's queue,
+    // behind statements that arrived in between.
+    execute_on_connections(&connections, &sql, &binds, Dialect::Postgres).await
 }
 
 /// `BEGIN` on `engine` with the route's session settings already applied.
@@ -968,13 +1021,14 @@ pub async fn begin_on_pinned(pin: &PinnedConnection, context: &str) -> PyResult<
 /// scope underneath them is the only way to reach the difference.
 ///
 /// # Errors
-/// `PyRuntimeError` when the batch fails. See `operations::set_session_config`
-/// for what has already committed by then and why that is sound.
+/// A [`DeliveryFailure`] when the batch fails; the pinned connection counts
+/// as one block. See `operations::set_session_config` for what has already
+/// committed by then and why that is sound.
 pub async fn deliver_changed_settings(
     engine: &EngineHandle,
     session: &SessionState,
     settings: &[SessionSetting],
-) -> PyResult<()> {
+) -> Result<(), DeliveryFailure> {
     if engine.settings_delivery() != SettingsDelivery::Connection {
         return reapply_settings_to_open_transactions(session, settings).await;
     }
@@ -994,12 +1048,14 @@ pub async fn deliver_changed_settings(
     let batch = pin.batch_with_marker(settings);
 
     let mut guard = pin.slot().lock().await;
-    let conn = guard
-        .live()
-        .map_err(|e| crate::errors::map_db_error("Failed to apply session settings", e))?;
-    apply_settings_batch(conn, &batch, false)
-        .await
-        .map_err(|e| crate::errors::map_db_error("Failed to apply session settings", e))
+    let outcome = match guard.live() {
+        Ok(conn) => apply_settings_batch(conn, &batch, false).await,
+        Err(err) => Err(err),
+    };
+    outcome.map_err(|err| DeliveryFailure {
+        total: 1,
+        failures: vec![err],
+    })
 }
 
 /// Put a session's pinned connection back the way it was found and return it
@@ -2175,9 +2231,14 @@ mod tests {
             2,
             "two distinct connections, the shared savepoint collapsed"
         );
-        execute_on_connections(&connections, "INSERT INTO marker (id) VALUES (1)", &[])
-            .await
-            .expect("statement runs on every distinct connection");
+        execute_on_connections(
+            &connections,
+            "INSERT INTO marker (id) VALUES (1)",
+            &[],
+            Dialect::Sqlite,
+        )
+        .await
+        .expect("statement runs on every distinct connection");
 
         for handle in [&handle_a, &handle_b] {
             let mut guard = handle.conn.lock().await;
@@ -2200,6 +2261,83 @@ mod tests {
         drop(handle_b);
         let _ = std::fs::remove_file(&path_a);
         let _ = std::fs::remove_file(&path_b);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_reaches_every_connection_and_counts_the_ones_it_failed_on() {
+        let engines = [
+            marker_engine().await,
+            marker_engine().await,
+            marker_engine().await,
+        ];
+        let mut handles = Vec::new();
+        for (engine, _) in &engines {
+            let conn = engine
+                .begin_transaction_connection()
+                .await
+                .expect("begin transaction");
+            handles.push(TransactionHandle::root(conn, "default".to_string()));
+        }
+        // The middle block cannot take the statement, as an aborted one cannot.
+        handles[1]
+            .conn
+            .lock()
+            .await
+            .live()
+            .expect("live")
+            .execute_sql("DROP TABLE marker")
+            .await
+            .expect("drop table");
+
+        let connections: Vec<_> = handles.iter().map(|handle| handle.conn.clone()).collect();
+        let failure = execute_on_connections(
+            &connections,
+            "INSERT INTO marker (id) VALUES (1)",
+            &[],
+            Dialect::Sqlite,
+        )
+        .await
+        .expect_err("the middle connection fails");
+
+        assert_eq!((failure.failures.len(), failure.total), (1, 3));
+        for handle in [&handles[0], &handles[2]] {
+            let mut guard = handle.conn.lock().await;
+            let rows = guard
+                .live()
+                .expect("live")
+                .fetch_all_sql_with_binds("SELECT id FROM marker", &[])
+                .await
+                .expect("read marker");
+            assert_eq!(rows.len(), 1, "a block after the failing one still gets it");
+        }
+
+        drop(handles);
+        for (_, path) in &engines {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn a_delivery_failure_names_the_key_the_count_and_each_reason_once() {
+        let failure = DeliveryFailure {
+            total: 3,
+            failures: vec![
+                sqlx::Error::Protocol("gone".to_string()),
+                sqlx::Error::Protocol("gone".to_string()),
+                sqlx::Error::PoolClosed,
+            ],
+        };
+        let gone = sqlx::Error::Protocol("gone".to_string()).to_string();
+        let closed = sqlx::Error::PoolClosed.to_string();
+        assert_eq!(
+            failure.message("myapp.tenant_id"),
+            format!(
+                "The new value of myapp.tenant_id is recorded on this session, but \
+                 delivering it to 3 of 3 open transaction() blocks failed: {gone}; \
+                 {closed}. Roll the block back; the session's next operation runs \
+                 with the new value."
+            )
+        );
     }
 
     #[tokio::test]

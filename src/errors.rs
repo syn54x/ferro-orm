@@ -245,8 +245,15 @@ pub(crate) fn map_write_error(
             });
         }
     }
-    let name = exception_name_for(&err);
-    let (driver_message, sqlstate, constraint) = match &err {
+    db_error_with_message(&err, &format!("{}: {}", context, err))
+}
+
+/// The typed Ferro exception [`map_db_error`] raises for `err`, with
+/// `message` in place of its `"{context}: {driver error}"` text: the same
+/// class, `driver_message`, `sqlstate` and `constraint`.
+pub(crate) fn db_error_with_message(err: &sqlx::Error, message: &str) -> PyErr {
+    let name = exception_name_for(err);
+    let (driver_message, sqlstate, constraint) = match err {
         sqlx::Error::Database(db) => (
             Some(db.message().to_string()),
             db.code().map(|code| code.to_string()),
@@ -254,10 +261,9 @@ pub(crate) fn map_write_error(
         ),
         _ => (None, None, None),
     };
-    let message = format!("{}: {}", context, err);
 
     Python::attach(|py| {
-        build_exception(py, name, &message, driver_message, sqlstate, constraint)
+        build_exception(py, name, message, driver_message, sqlstate, constraint)
             .unwrap_or_else(|lookup_err| lookup_err)
     })
 }

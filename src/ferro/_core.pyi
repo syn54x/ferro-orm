@@ -801,6 +801,9 @@ async def set_session_config(
     key: str,
     value: str,
 ) -> tuple[int, list[tuple[str, str]]]: ...
+def session_settings_snapshot(
+    session_id: str,
+) -> tuple[int, list[tuple[str, str]]] | None: ...
 async def raw_execute(
     sql: str,
     args: list[Any],
