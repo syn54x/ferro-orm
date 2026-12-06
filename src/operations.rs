@@ -2493,11 +2493,15 @@ pub fn close_session(
 ///    scope change with a not-yet-evicted identity map.
 /// 3. **Reapply** — deliver the new settings to the session's currently open
 ///    transactions (`reapply_settings_to_open_transactions`), which DOES
-///    await (it is a database round trip). If this fails or the caller's
-///    task is cancelled here, the scope swap and the identity-map eviction
+///    await (it is a database round trip). It is sent to every open block
+///    even after one fails, and the call then raises once, naming how many
+///    failed. If it fails, the scope swap and the identity-map eviction
 ///    already happened at steps 1–2 and are not rolled back — see that
 ///    function's docs for why an old-scope read still cannot leak through
-///    the one transaction the failure or cancellation affects.
+///    a transaction the failure affects. `Session.set_config` never cancels
+///    this call: a cancelled caller gets its cancellation once the delivery
+///    has ended, and reads the committed settings back through
+///    [`session_settings_snapshot`] when the call raised.
 ///
 /// A no-op call (the merged value equals what the session already had) skips
 /// all three steps — no swap, no eviction, no reapply, not even a round trip.
@@ -2523,10 +2527,12 @@ pub fn close_session(
 ///         returns the version and list it found).
 ///
 /// # Errors
-/// `PyRuntimeError` when the session's connection is not Postgres, the
-/// session id is unknown, or reapplying to one of the session's open
-/// transactions fails (in which case the settings swap and identity-map
-/// eviction have already committed regardless — see above).
+/// `PyRuntimeError` when the session's connection is not Postgres or the
+/// session id is unknown. When delivering to the session's open
+/// transactions fails, the `ferro.exceptions` class the first failure maps
+/// to, saying the value is recorded and how many blocks failed (the settings
+/// swap and identity-map eviction have already committed regardless — see
+/// above).
 #[pyfunction]
 pub fn set_session_config(
     py: Python<'_>,
@@ -2567,11 +2573,34 @@ pub fn set_session_config(
         // 3. Reapply — the only step that awaits. A failure here does not
         // roll back steps 1–2; see this function's docs and
         // `reapply_settings_to_open_transactions`'s for why that is sound.
-        deliver_changed_settings(&engine, &session, &new_effective).await?;
+        deliver_changed_settings(&engine, &session, &new_effective)
+            .await
+            .map_err(|failure| failure.into_pyerr(&key))?;
 
         Ok((version, new_effective))
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))
+}
+
+/// The settings an open session runs with, and their version.
+///
+/// `Session.set_config` reads it when its core call raised or was cancelled,
+/// since the call returns no settings then although the swap may have
+/// committed (see [`set_session_config`]).
+///
+/// Args:
+///     session_id (str): Id returned by `open_session`.
+///
+/// Returns:
+///     tuple[int, list[tuple[str, str]]] | None: The settings version and the
+///         session's committed effective settings, or `None` once the session
+///         is closed.
+#[pyfunction]
+#[must_use]
+pub fn session_settings_snapshot(session_id: &str) -> Option<(u64, Vec<SessionSetting>)> {
+    session_state(session_id)
+        .ok()
+        .map(|session| session.versioned_settings())
 }
 
 /// Render the INSERT statement for `save_record`.

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._core import close_session as _core_close_session
 from ._core import open_session as _core_open_session
+from ._core import session_settings_snapshot as _core_session_settings_snapshot
 from ._core import set_session_config as _core_set_session_config
 from .state import _CURRENT_SESSION
 
@@ -318,20 +319,53 @@ class Session:
         # session's own last-committed settings, inside a lock that
         # serializes the read and the write together, so two sibling tasks
         # setting different keys concurrently both land in the core (see
-        # `operations::set_session_config`). The copy below is assigned from
-        # what Rust committed, never computed here. Calls can resume here in
-        # a different order from the one they committed in, so a map older
+        # `operations::set_session_config`). The copy is assigned from what
+        # Rust committed, never computed here. Calls can resume in a
+        # different order from the one they committed in, so a map older
         # than the copy's settings version is dropped: without the version,
         # a late resumption would put an older value back.
-        version, committed = await _core_set_session_config(
-            self.session_id,
-            self.connection_name,
-            validated_key,
-            validated_value,
+        session_id = self.session_id
+        core = asyncio.ensure_future(
+            _core_set_session_config(
+                session_id,
+                self.connection_name,
+                validated_key,
+                validated_value,
+            )
         )
-        if version >= self._settings_version:
-            self._settings_version = version
-            self.effective_settings = dict(committed)
+
+        def keep_committed(call: asyncio.Future[Any]) -> None:
+            # A call that raised or was cancelled returns no settings, though
+            # the core may have committed the swap: read them back.
+            if call.cancelled() or call.exception() is not None:
+                snapshot = _core_session_settings_snapshot(session_id)
+                if snapshot is None:
+                    return
+                version, committed = snapshot
+            else:
+                version, committed = call.result()
+            if version >= self._settings_version:
+                self._settings_version = version
+                self.effective_settings = dict(committed)
+
+        core.add_done_callback(keep_committed)
+
+        # A cancelled caller gets its cancellation only once the delivery has
+        # ended, so no statement of an open block runs under the old value
+        # after the caller resumes. `asyncio.wait` never cancels what it
+        # waits on (`asyncio.shield` would leave a cancelled outer future
+        # that logs the delivery's failure).
+        held: asyncio.CancelledError | None = None
+        while not core.done():
+            try:
+                await asyncio.wait((core,))
+            except asyncio.CancelledError as cancellation:
+                held = cancellation
+        if held is not None:
+            if not core.cancelled() and core.exception() is not None:
+                raise held from core.exception()
+            raise held
+        core.result()
 
     def query[M: Model](self, model_cls: type[M]) -> Query[M]:
         """Start a query of a model's records in this session.
