@@ -15,6 +15,7 @@ from ._core import set_session_config as _core_set_session_config
 from .state import _CURRENT_SESSION
 
 if TYPE_CHECKING:
+    from .exceptions import FerroError  # noqa: F401  # names the docstring's Raises entry
     from .models import Model
     from .query.builder import Query
 
@@ -288,9 +289,15 @@ class Session:
             value: The setting's new value.
 
         Raises:
-            RuntimeError: The session is not open, its connection is not
-                Postgres, or delivering the value to an open transaction
-                failed. The new value is recorded even then.
+            RuntimeError: The session is not open, or its connection is not
+                Postgres.
+            FerroError: Delivering the value to an open `transaction()`
+                block failed, as the class the database error maps to
+                ([`OperationalError`][ferro.OperationalError] for
+                `permission denied`). The new value is recorded even then.
+                Roll back the open `transaction()` block; the session's next
+                operation runs with the new value. A cancelled call returns
+                its cancellation once the delivery has ended.
             TypeError: `key` or `value` is not a `str`.
             ValueError: `key` is not a dotted custom setting name.
 

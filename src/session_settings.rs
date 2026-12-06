@@ -41,8 +41,8 @@ use crate::state::{
     ConnectionSlot, SessionState, TransactionConnection, discard_connection, session_state,
 };
 use ferro_ddl_lowering::Dialect;
-use pyo3::{PyErr, PyResult};
 use pyo3::exceptions::PyRuntimeError;
+use pyo3::{PyErr, PyResult};
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2228,9 +2228,14 @@ mod tests {
             2,
             "two distinct connections, the shared savepoint collapsed"
         );
-        execute_on_connections(&connections, "INSERT INTO marker (id) VALUES (1)", &[], Dialect::Sqlite)
-            .await
-            .expect("statement runs on every distinct connection");
+        execute_on_connections(
+            &connections,
+            "INSERT INTO marker (id) VALUES (1)",
+            &[],
+            Dialect::Sqlite,
+        )
+        .await
+        .expect("statement runs on every distinct connection");
 
         for handle in [&handle_a, &handle_b] {
             let mut guard = handle.conn.lock().await;
