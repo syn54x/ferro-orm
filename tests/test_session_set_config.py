@@ -21,6 +21,7 @@ import psycopg
 import pytest
 
 import ferro
+import ferro.session as session_module
 from ferro import FerroField, Model, connect, engines, transaction
 from ferro.raw import execute, fetch_one
 
@@ -317,6 +318,39 @@ async def test_concurrent_set_config_on_different_keys_never_loses_one(db_url):
         async with transaction() as tx:
             assert await _current_setting(tx, TENANT_KEY) == f"acme-{rounds - 1}"
             assert await _current_setting(tx, ROLE_KEY) == f"owner-{rounds - 1}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_set_config_that_resumes_late_does_not_move_the_session_backwards(
+    db_url, monkeypatch
+):
+    await connect(db_url)
+    real = session_module._core_set_session_config
+    role_resumed = asyncio.Event()
+
+    async def held_back(session_id, connection_name, key, value):
+        committed = await real(session_id, connection_name, key, value)
+        if key == TENANT_KEY:
+            await role_resumed.wait()  # committed first, resumes second
+        return committed
+
+    monkeypatch.setattr(session_module, "_core_set_session_config", held_back)
+
+    async with engines.session(settings={ROLE_KEY: "viewer"}) as session:
+        tenant_call = asyncio.create_task(session.set_config(TENANT_KEY, "acme"))
+        await asyncio.sleep(0.2)  # the tenant call has committed in the core
+        await session.set_config(ROLE_KEY, "owner")
+        role_resumed.set()
+        await tenant_call
+
+        async with transaction() as tx:
+            assert await _current_setting(tx, ROLE_KEY) == "owner"
+        assert session.effective_settings == {ROLE_KEY: "owner", TENANT_KEY: "acme"}
+
+        async with engines.session():
+            async with transaction() as tx:
+                assert await _current_setting(tx, ROLE_KEY) == "owner"
 
 
 @pytest.mark.asyncio
