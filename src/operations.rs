@@ -2139,6 +2139,11 @@ pub fn begin_transaction(
     let operation = async move {
         let r = route.get();
         let tx_id = uuid::Uuid::new_v4().to_string();
+        // Read before `BEGIN`/`SAVEPOINT`: the block's end, and its
+        // registration below, deliver the settings again when they moved
+        // after this.
+        let opened_version =
+            crate::session_settings::settings_version_of(r.session_id.as_deref());
         if let Some(parent_tx_id) = r.tx_id.clone() {
             let parent = tx_get(r.session_id.as_deref(), &parent_tx_id)?.ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err("Parent transaction not found")
@@ -2151,11 +2156,9 @@ pub fn begin_transaction(
                 .await
                 .map_err(|e| crate::errors::map_db_error("Failed to create SAVEPOINT", e))?;
 
-            tx_insert(
-                r.session_id.as_deref(),
-                tx_id.clone(),
-                TransactionHandle::nested(conn, savepoint_name, connection_name),
-            )?;
+            let mut handle = TransactionHandle::nested(conn, savepoint_name, connection_name);
+            handle.settings_version = opened_version;
+            tx_insert(r.session_id.as_deref(), tx_id.clone(), handle)?;
         } else {
             let (connection_name, engine, _, _) = route_engine(r)?;
             let handle = match pinned_session(&engine, r.session_id.as_deref())? {
@@ -2197,8 +2200,33 @@ pub fn begin_transaction(
                     TransactionHandle::root(conn, connection_name)
                 }
             };
+            let mut handle = handle;
+            handle.settings_version = opened_version;
+            let conn = handle.conn.clone();
 
+            crate::session_settings::registration_delay_for_test().await;
             tx_insert(r.session_id.as_deref(), tx_id.clone(), handle)?;
+            // `set_config` delivers only to registered blocks, so one that
+            // swapped after this block's settings were read reached every
+            // block but this one.
+            if let (Some(session_id), Some(version)) = (r.session_id.as_deref(), opened_version)
+                && let Err(err) =
+                    crate::session_settings::redeliver_settings(session_id, version, &conn).await
+            {
+                // The block has not reached the caller: end it as a failed
+                // settings batch after `BEGIN` does, leaving nothing
+                // registered.
+                if let Some(handle) = tx_remove(Some(session_id), &tx_id)? {
+                    if execute_transaction_sql(&handle.conn, "ROLLBACK").await.is_err() {
+                        discard_connection_slot(&handle.conn);
+                    }
+                    discard_pinned_transaction(&handle);
+                }
+                return Err(crate::errors::map_db_error(
+                    "Failed to apply session settings",
+                    err,
+                ));
+            }
         }
 
         Ok(tx_id)
@@ -2260,6 +2288,9 @@ pub fn commit_transaction(
                 crate::errors::map_db_error(context, e)
             })?;
 
+        // Postgres answers the `COMMIT` of an aborted block with a rollback,
+        // and sqlx does not say which happened.
+        redeliver_after_root_block(&tx_handle, session_id.as_deref()).await;
         Ok(())
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))
@@ -2279,6 +2310,30 @@ pub fn commit_transaction(
 fn discard_pinned_transaction(tx_handle: &TransactionHandle) {
     if tx_handle.pin_hold.is_some() {
         discard_connection_slot(&tx_handle.conn);
+    }
+}
+
+/// Deliver the session's settings again after a root block on its pinned
+/// connection ended, when they moved while it was open: its `ROLLBACK`, or a
+/// `COMMIT` of an aborted block, undid what was delivered inside it.
+///
+/// A failure discards the pin and raises nothing. No statement of the
+/// session runs on that connection again, and the session's next operation
+/// pins a fresh one with the recorded settings; the block's own outcome
+/// stands. Runs while the handle still holds the pin, so a sibling waiting
+/// for it finds the pin discarded and pins again. A root block on a pool
+/// connection needs nothing: its `SET LOCAL` ended with it, and the next
+/// `BEGIN` applies the recorded settings.
+async fn redeliver_after_root_block(tx_handle: &TransactionHandle, session_id: Option<&str>) {
+    if tx_handle.pin_hold.is_none() {
+        return;
+    }
+    if let (Some(session_id), Some(version)) = (session_id, tx_handle.settings_version)
+        && crate::session_settings::redeliver_settings(session_id, version, &tx_handle.conn)
+            .await
+            .is_err()
+    {
+        discard_pinned_transaction(tx_handle);
     }
 }
 
@@ -2351,6 +2406,21 @@ pub fn rollback_transaction(
 
         // Re-acquire the GIL before accessing identity map (async context has no GIL).
         pyo3::Python::attach(|_py| identity_map_clear(session_id.as_deref()))?;
+
+        if tx_handle.savepoint_name.is_none() {
+            redeliver_after_root_block(&tx_handle, session_id.as_deref()).await;
+            return Ok(());
+        }
+        // `ROLLBACK TO SAVEPOINT` undid what was delivered since the
+        // savepoint, under either delivery, and the enclosing block runs on.
+        // A failure has aborted it, so the exit raises naming that; the
+        // root's own end delivers again, since the settings moved after it
+        // opened.
+        if let (Some(sid), Some(version)) = (session_id.as_deref(), tx_handle.settings_version) {
+            crate::session_settings::redeliver_settings(sid, version, &tx_handle.conn)
+                .await
+                .map_err(|err| crate::session_settings::savepoint_redelivery_error(&err))?;
+        }
         Ok(())
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))

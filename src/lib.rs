@@ -180,6 +180,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(operations::close_session, m)?)?;
     m.add_function(wrap_pyfunction!(operations::set_session_config, m)?)?;
     m.add_function(wrap_pyfunction!(operations::session_settings_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        session_settings::delay_next_settings_redelivery_for_test,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        session_settings::delay_next_transaction_registration_for_test,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(operations::raw_execute, m)?)?;
     m.add_function(wrap_pyfunction!(operations::raw_fetch_all, m)?)?;
     m.add_function(wrap_pyfunction!(operations::raw_fetch_one, m)?)?;

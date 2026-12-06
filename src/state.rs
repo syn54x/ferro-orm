@@ -519,6 +519,12 @@ pub struct TransactionHandle {
     /// every root transaction on a pool connection, and for every nested
     /// savepoint (its root holds the claim).
     pub pin_hold: Option<Arc<crate::session_settings::PinHold>>,
+    /// The session's settings version when this block opened, read before
+    /// its `BEGIN` or `SAVEPOINT`; `None` outside a session. A block that
+    /// ends in a way that may undo a delivered value compares it with the
+    /// version now and delivers the settings again when they moved (see
+    /// [`crate::session_settings::redeliver_settings`]).
+    pub settings_version: Option<u64>,
 }
 
 /// One checked-out connection, and the tombstone that says it must never be
@@ -704,6 +710,7 @@ impl TransactionHandle {
             savepoint_name: None,
             connection_name,
             pin_hold: None,
+            settings_version: None,
         }
     }
 
@@ -730,6 +737,7 @@ impl TransactionHandle {
             savepoint_name: None,
             connection_name,
             pin_hold: Some(Arc::new(hold)),
+            settings_version: None,
         }
     }
 
@@ -752,6 +760,7 @@ impl TransactionHandle {
             // connection ownership are transaction-scoped, not
             // savepoint-scoped.
             pin_hold: None,
+            settings_version: None,
         }
     }
 }

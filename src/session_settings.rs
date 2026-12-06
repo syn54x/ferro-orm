@@ -45,7 +45,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::{PyErr, PyResult};
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 
 /// How a session's settings reach the database (GLOSSARY.md, *Settings
@@ -458,10 +458,7 @@ impl DeliveryFailure {
     pub fn message(&self, key: &str) -> String {
         let mut reasons: Vec<String> = Vec::new();
         for err in &self.failures {
-            let reason = match err.as_database_error() {
-                Some(db) => db.message().to_string(),
-                None => err.to_string(),
-            };
+            let reason = failure_reason(err);
             if !reasons.contains(&reason) {
                 reasons.push(reason);
             }
@@ -485,6 +482,15 @@ impl DeliveryFailure {
             Some(first) => crate::errors::db_error_with_message(first, &message),
             None => PyRuntimeError::new_err(message),
         }
+    }
+}
+
+/// What a failed delivery says went wrong: the database's own message, or
+/// the driver error when the database sent none.
+fn failure_reason(err: &sqlx::Error) -> String {
+    match err.as_database_error() {
+        Some(db) => db.message().to_string(),
+        None => err.to_string(),
     }
 }
 
@@ -821,7 +827,7 @@ impl PinnedConnection {
     /// advertise two different shapes — the marker is a diagnostic, and one
     /// that sometimes lists itself is not one.
     #[must_use]
-    fn batch_with_marker(&self, settings: &[SessionSetting]) -> Vec<SessionSetting> {
+    pub(crate) fn batch_with_marker(&self, settings: &[SessionSetting]) -> Vec<SessionSetting> {
         let mut batch = settings.to_vec();
         batch.push((
             PIN_MARKER_KEY.to_string(),
@@ -1058,6 +1064,142 @@ pub async fn deliver_changed_settings(
     })
 }
 
+/// The session's settings version now; `None` outside a session.
+///
+/// A block reads it before its `BEGIN` or `SAVEPOINT` and keeps it, so its
+/// end can tell whether the settings moved while it was open.
+#[must_use]
+pub fn settings_version_of(session_id: Option<&str>) -> Option<u64> {
+    let session = session_state(session_id?).ok()?;
+    Some(session.versioned_settings().0)
+}
+
+/// Deliver a session's recorded settings again to one block's connection,
+/// when they changed since the block opened at version `opened_at`.
+///
+/// What a connection was delivered is a cache of what the session recorded,
+/// and a rollback can empty it. Postgres undoes even a session-level
+/// `set_config(..., false)` when the transaction it ran in rolls back,
+/// `ROLLBACK TO SAVEPOINT` undoes a `SET LOCAL`, and a `COMMIT` of an aborted
+/// block is a rollback that sqlx reports as a success:
+///
+/// ```sql
+/// BEGIN;
+/// SELECT set_config('myapp.tenant_id', 'acme', false);
+/// ROLLBACK;
+/// SHOW myapp.tenant_id;  -- the old value
+/// ```
+///
+/// A block's end that may have undone a delivery calls this, and so does a
+/// root block right after it is registered, since a `set_config` between its
+/// settings read and its registration delivered to every block but it. When
+/// the version is unchanged nothing is sent. Otherwise the batch goes to
+/// `conn` alone: a sibling block already holds the value, and its failure is
+/// not this block's. On the session's pinned connection it is the pin's
+/// batch at database-session scope, with its marker; on any other connection
+/// it is `SET LOCAL`, scoped to the block's transaction.
+///
+/// The read and the send happen under
+/// [`SessionState::lock_settings_for_mutation`], so a `set_config` that lands
+/// meanwhile delivers after this, and the older value never lands last. The
+/// connection lock is taken last, in the order `set_config` takes them.
+///
+/// # Errors
+/// The `sqlx::Error` of the batch, or of a connection that is gone. Each
+/// caller decides what a failure does to its block.
+pub async fn redeliver_settings(
+    session_id: &str,
+    opened_at: u64,
+    conn: &TransactionConnection,
+) -> Result<(), sqlx::Error> {
+    let Ok(session) = session_state(session_id) else {
+        // The session closed: nothing of it runs on this connection again.
+        return Ok(());
+    };
+    let _serialize = session.lock_settings_for_mutation().await;
+    let (version, settings) = session.versioned_settings();
+    sleep_once(&REDELIVERY_DELAY_MS).await;
+    if version == opened_at {
+        return Ok(());
+    }
+    let pin = session
+        .pinned
+        .lock()
+        .await
+        .as_ref()
+        .filter(|pin| Arc::ptr_eq(&pin.conn, conn))
+        .cloned();
+    let (batch, is_local) = match pin {
+        Some(pin) => {
+            pin.record_keys(&settings);
+            (pin.batch_with_marker(&settings), false)
+        }
+        None => (settings, true),
+    };
+    let mut guard = conn.lock().await;
+    let live = guard.live()?;
+    // Settings live only on Postgres; a block the session opened on another
+    // dialect never carried them.
+    if live.dialect() != Dialect::Postgres {
+        return Ok(());
+    }
+    apply_settings_batch(live, &batch, is_local).await
+}
+
+/// The error a nested block's exit raises when the re-delivery after its
+/// `ROLLBACK TO SAVEPOINT` failed: the class the database error maps to,
+/// naming what to do. The failed statement has aborted the enclosing block,
+/// so nothing runs on that connection under the old value.
+#[must_use]
+pub fn savepoint_redelivery_error(err: &sqlx::Error) -> PyErr {
+    crate::errors::db_error_with_message(
+        err,
+        &format!(
+            "Rolling back to a savepoint undid the session's settings on this connection, \
+             and delivering them again failed: {}. Roll back the enclosing transaction() \
+             block; the session's next operation runs with its recorded settings.",
+            failure_reason(err)
+        ),
+    )
+}
+
+/// Milliseconds the next [`redeliver_settings`] sleeps after reading the
+/// settings, under the lock; 0 for none.
+static REDELIVERY_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds the next root `begin_transaction` sleeps between its `BEGIN`
+/// and its registration; 0 for none.
+static REGISTRATION_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sleep for the delay `delay` holds, once, and clear it.
+async fn sleep_once(delay: &AtomicU64) {
+    let ms = delay.swap(0, Ordering::SeqCst);
+    if ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
+/// Sleep for the registration delay a test armed with
+/// `_delay_next_transaction_registration_for_test`, once.
+pub async fn registration_delay_for_test() {
+    sleep_once(&REGISTRATION_DELAY_MS).await;
+}
+
+/// Test hook: hold the next settings re-delivery for `ms` milliseconds after
+/// it has read the settings, under the settings lock.
+#[pyo3::pyfunction]
+#[pyo3(name = "_delay_next_settings_redelivery_for_test")]
+pub fn delay_next_settings_redelivery_for_test(ms: u64) {
+    REDELIVERY_DELAY_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Test hook: hold the next root `begin_transaction` for `ms` milliseconds
+/// between its `BEGIN` and its registration.
+#[pyo3::pyfunction]
+#[pyo3(name = "_delay_next_transaction_registration_for_test")]
+pub fn delay_next_transaction_registration_for_test(ms: u64) {
+    REGISTRATION_DELAY_MS.store(ms, Ordering::SeqCst);
+}
+
 /// Put a session's pinned connection back the way it was found and return it
 /// to the pool.
 ///
@@ -1192,6 +1334,9 @@ enum ScopeRoute {
     Pinned {
         pin: Arc<PinnedConnection>,
         wrapped: bool,
+        /// The session and its settings version, read before the wrap's
+        /// `BEGIN`; `None` when the scope opened no wrap.
+        opened: Option<(String, u64)>,
         _hold: PinHold,
     },
 }
@@ -1238,13 +1383,16 @@ impl OperationScope {
             // The settings are already on this connection at database-session
             // scope, so an atomic operation opens a bare transaction: the
             // atomicity it asked for, and not one round trip more.
+            let mut opened = None;
             if atomic_required {
+                opened = settings_version_of(Some(&session_id)).map(|v| (session_id, v));
                 begin_on_pinned(&pin, context).await?;
             }
             return Ok(Self {
                 route: Some(ScopeRoute::Pinned {
                     pin,
                     wrapped: atomic_required,
+                    opened,
                     _hold: hold,
                 }),
             });
@@ -1302,6 +1450,7 @@ impl OperationScope {
                 route: Some(ScopeRoute::Pinned {
                     pin,
                     wrapped: false,
+                    opened: None,
                     _hold: hold,
                 }),
             });
@@ -1347,8 +1496,27 @@ impl OperationScope {
             // stays with the session until the session closes.
             Some(ScopeRoute::Pinned { wrapped: false, .. }) => outcome,
             Some(ScopeRoute::Pinned {
-                pin, wrapped: true, ..
-            }) => close_pinned_wrap(&pin, outcome).await,
+                pin,
+                wrapped: true,
+                opened,
+                _hold,
+            }) => {
+                let outcome = close_pinned_wrap(&pin, outcome).await;
+                // The wrap's end undid any delivery a sibling's `set_config`
+                // made inside it. Sent while this operation still holds the
+                // pin, so nothing of the session's runs on the old value; a
+                // failure leaves no connection to run on, and the
+                // operation's own outcome stands.
+                if let Some((session_id, version)) = opened
+                    && pin.is_live()
+                    && redeliver_settings(&session_id, version, &pin.conn)
+                        .await
+                        .is_err()
+                {
+                    pin.discard();
+                }
+                outcome
+            }
             Some(ScopeRoute::Owned(mut slot)) => {
                 let Some(mut conn) = slot.take_owned() else {
                     // Unreachable today: an owned slot is only ever emptied by
