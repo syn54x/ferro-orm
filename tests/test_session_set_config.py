@@ -22,7 +22,7 @@ import pytest
 
 import ferro
 import ferro.session as session_module
-from ferro import FerroField, Model, connect, engines, transaction
+from ferro import FerroField, Model, OperationalError, connect, engines, transaction
 from ferro.raw import execute, fetch_one
 
 TENANT_KEY = "myapp.tenant_id"
@@ -487,11 +487,7 @@ def _role_url(db_url: str, role: str) -> str:
 async def test_reapply_failure_still_commits_the_swap_and_the_eviction(
     own_database_url, reapply_failure_role
 ):
-    await connect(own_database_url, auto_migrate=True)
-    async with engines.session():
-        await _revoke_set_config(reapply_failure_role)
-
-    await connect(_role_url(own_database_url, reapply_failure_role), name="limited")
+    await _connect_limited(own_database_url, reapply_failure_role)
     try:
         async with engines.session("limited") as session:
             # No settings yet, so these run unwrapped — no permission needed.
@@ -500,52 +496,85 @@ async def test_reapply_failure_still_commits_the_swap_and_the_eviction(
             assert first is created
 
             async with transaction(using="limited"):
-                with pytest.raises(Exception, match="permission denied"):
+                with pytest.raises(OperationalError, match="permission denied"):
                     await session.set_config(TENANT_KEY, "acme")
-            # The transaction rolled back cleanly (the connection itself was
-            # never touched, only a statement inside it failed) — the session
-            # is still usable, per the operation-atomicity precedent. Rust's
-            # own settings are already `{TENANT_KEY: "acme"}` at this point
-            # (the swap committed before the reapply was even attempted), so
-            # EVERY operation on this session — not just the one that failed
-            # — now tries to deliver that scope and would hit the same
-            # permission error, until it is restored below.
 
-            # The failed call's key was NOT lost: a second call with the
-            # SAME value is a true no-op (nothing changed from what the first
-            # call already committed server-side), so it succeeds with NO
-            # reapply attempt and NO new `BEGIN` at all — proving the value
-            # survived despite the exception, and despite the still-revoked
-            # permission (this assertion runs before restoring it, on
-            # purpose, so a false pass from restored permissions is
-            # impossible).
-            await session.set_config(TENANT_KEY, "acme")
+            # Everything below runs before any second `set_config`: a repeat
+            # call would be a real change of its own if the failed one had
+            # committed nothing, and would hide that break.
             assert session.effective_settings == {TENANT_KEY: "acme"}, (
-                "a repeat call after the failure must see the first call's "
-                "key, not silently start over from an empty mirror"
+                "the swap commits before the delivery is attempted, so the "
+                "copy holds the value the failed call asked for"
             )
 
-            # Restore permission (as the superuser matrix connection, which
-            # the revoke never touched) so an operation on this now
-            # tenant-scoped session can run at all again.
+            # Every operation of this session now delivers `acme` and needs
+            # `set_config`; restore it (as the superuser connection, which the
+            # revoke never touched) so one can run at all.
             async with engines.session():
                 await _restore_set_config()
 
-            # NOW the identity-map eviction is checkable: this `get()` must
-            # refetch rather than serve `first`, because the eviction
-            # committed back at the failed `set_config` call — well before
-            # permission was restored, and unconditionally on the reapply
-            # outcome.
+            row = await fetch_one(
+                "select current_setting($1, true) as v", TENANT_KEY, using="limited"
+            )
+            assert row is not None and row["v"] == "acme", (
+                "an operation outside the failed block runs with the new value"
+            )
+
+            # This `get()` must refetch rather than serve `first`: the
+            # eviction committed back at the failed call, before the delivery.
             second = await ReapplyFailureRow.get(created.id)
             assert second is not first, (
-                "the identity-map eviction commits before the reapply is "
-                "even attempted, so a reapply failure must not leave it stale"
+                "the identity-map eviction commits before the delivery is "
+                "attempted, so a failed delivery must not leave it stale"
             )
             assert second.label == "one"
     finally:
-        async with engines.session():
-            await _restore_set_config()
-            await _drop_role(reapply_failure_role)
+        await _restore_and_drop(reapply_failure_role)
+
+
+async def _connect_limited(own_database_url: str, role: str) -> None:
+    """Connect `limited` as `role`, in a database where `set_config` is revoked."""
+    await connect(own_database_url, auto_migrate=True)
+    async with engines.session():
+        await _revoke_set_config(role)
+    await connect(_role_url(own_database_url, role), name="limited")
+
+
+async def _restore_and_drop(role: str) -> None:
+    async with engines.session():
+        await _restore_set_config()
+        await _drop_role(role)
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_failed_delivery_records_the_value_on_the_copy_and_a_nested_session(
+    own_database_url, reapply_failure_role
+):
+    await _connect_limited(own_database_url, reapply_failure_role)
+    try:
+        async with engines.session("limited") as session:
+            async with transaction(using="limited"):
+                with pytest.raises(OperationalError) as caught:
+                    await session.set_config(TENANT_KEY, "acme")
+
+            assert session.effective_settings == {TENANT_KEY: "acme"}
+            async with engines.session("limited") as child:
+                assert child.effective_settings == {TENANT_KEY: "acme"}
+    finally:
+        await _restore_and_drop(reapply_failure_role)
+
+    assert caught.value.sqlstate == "42501"
+    message = str(caught.value)
+    for part in (
+        TENANT_KEY,
+        "is recorded on this session",
+        "1 of 1 open transaction() blocks",
+        "permission denied",
+        "Roll the block back",
+    ):
+        assert part in message, message
+    assert "acme" not in message, "the message never carries the value"
 
 
 @pytest.mark.postgres_only
@@ -599,3 +628,219 @@ def test_the_reapply_failure_test_leaves_set_config_granted_in_the_shared_databa
         "PUBLIC lost EXECUTE on set_config in the shared database while the "
         "reapply-failure test ran"
     )
+
+
+# ---------------------------------------------------------------------------
+# A delivery that waits, is cancelled, or fails on some open blocks (#1090).
+# A sibling statement holds the block's connection with `pg_sleep`, so the
+# delivery waits in that connection's queue while the caller is cancelled.
+# ---------------------------------------------------------------------------
+
+HOLD = 0.8  # seconds the sibling statement holds the block's connection
+CANCEL_AFTER = 0.3
+
+
+class _Rollback(Exception):
+    pass
+
+
+@pytest.fixture
+def core_calls(monkeypatch):
+    """Record each core call `set_config` awaits, to read its outcome later."""
+    calls: list = []
+    real = session_module._core_set_session_config
+
+    def spy(*args):
+        call = real(*args)
+        calls.append(call)
+        return call
+
+    monkeypatch.setattr(session_module, "_core_set_session_config", spy)
+    return calls
+
+
+async def _hold_connection(tx) -> asyncio.Task:
+    holder = asyncio.create_task(tx.fetch_one(f"select pg_sleep({HOLD}) as v"))
+    await asyncio.sleep(0.1)  # its statement now owns the connection
+    return holder
+
+
+async def _read_or_aborted(tx) -> str:
+    try:
+        return await _current_setting(tx, TENANT_KEY)
+    except Exception as err:
+        if "aborted" in str(err):
+            return "ABORTED"
+        raise
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same_task",
+        "sibling_task",
+        "behind_another_call",
+        "block_exits_commit",
+        "block_exits_rollback",
+    ],
+)
+async def test_a_cancelled_set_config_ends_its_delivery_before_the_caller_resumes(
+    db_url, core_calls, case
+):
+    await connect(db_url)
+    reads: list[str] = []
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        try:
+            async with transaction() as tx:
+                holder = await _hold_connection(tx)
+                first = None
+                if case == "behind_another_call":
+                    # Holds the session's settings lock while its own delivery
+                    # waits for the connection, so the cancelled call queues.
+                    first = asyncio.create_task(session.set_config(ROLE_KEY, "x"))
+                    await asyncio.sleep(0.05)
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(
+                        session.set_config(TENANT_KEY, "acme"), CANCEL_AFTER
+                    )
+                if case == "sibling_task":
+                    sibling = asyncio.create_task(_current_setting(tx, TENANT_KEY))
+                    await holder
+                    reads.append(await sibling)
+                elif case in ("same_task", "behind_another_call"):
+                    reads.append(await _current_setting(tx, TENANT_KEY))
+                await holder
+                if first is not None:
+                    await first
+                if case == "block_exits_rollback":
+                    raise _Rollback
+                if not case.startswith("block_exits"):
+                    reads.append(await _current_setting(tx, TENANT_KEY))
+        except _Rollback:
+            pass
+        outcomes = await asyncio.gather(*core_calls, return_exceptions=True)
+        async with transaction() as tx:
+            next_read = await _current_setting(tx, TENANT_KEY)
+
+    assert reads == ["acme"] * len(reads), "the block ran under the old value"
+    assert next_read == "acme"
+    assert not [o for o in outcomes if isinstance(o, BaseException)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_waiting_delivery_runs_before_a_later_statement_of_the_block(db_url):
+    await connect(db_url)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        async with transaction() as tx:
+            holder = await _hold_connection(tx)
+            setter = asyncio.create_task(session.set_config(TENANT_KEY, "acme"))
+            await asyncio.sleep(CANCEL_AFTER)  # the delivery waits in line
+            sibling = asyncio.create_task(_current_setting(tx, TENANT_KEY))
+            await holder
+            await setter
+            assert await sibling == "acme"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_delivery_reaches_every_open_block_when_one_fails(db_url):
+    await connect(db_url)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        # The registry delivers in hash order, so over 12 rounds the aborted
+        # block is ahead of a healthy one in some of them.
+        for round_ in range(12):
+            value = f"acme{round_}"
+            opened = [asyncio.Event() for _ in range(3)]
+            go = asyncio.Event()
+            seen: dict[int, str] = {}
+
+            async def block(i, opened=opened, go=go, seen=seen):
+                try:
+                    async with transaction() as tx:
+                        if i == 1:
+                            with pytest.raises(Exception, match="division by zero"):
+                                await tx.fetch_one("select 1/0 as v")
+                        opened[i].set()
+                        await go.wait()
+                        seen[i] = await _read_or_aborted(tx)
+                        raise _Rollback
+                except _Rollback:
+                    pass
+
+            tasks = [asyncio.create_task(block(i)) for i in range(3)]
+            await asyncio.gather(*(event.wait() for event in opened))
+            try:
+                with pytest.raises(OperationalError, match="1 of 3 open transaction"):
+                    await session.set_config(TENANT_KEY, value)
+            finally:
+                go.set()
+                await asyncio.gather(*tasks)
+
+            assert seen == {0: value, 1: "ABORTED", 2: value}, f"round {round_}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("how", ["task_cancel", "wait_for"])
+async def test_a_held_cancellation_whose_delivery_fails_chains_the_error(
+    own_database_url, reapply_failure_role, caplog, how
+):
+    caplog.set_level("DEBUG", logger="asyncio")
+    await _connect_limited(own_database_url, reapply_failure_role)
+    try:
+        async with engines.session("limited") as session:
+            try:
+                async with transaction(using="limited") as tx:
+                    holder = await _hold_connection(tx)
+                    if how == "task_cancel":
+                        task = asyncio.create_task(
+                            session.set_config(TENANT_KEY, "acme")
+                        )
+                        await asyncio.sleep(CANCEL_AFTER)
+                        task.cancel()
+                        with pytest.raises(asyncio.CancelledError) as caught:
+                            await task
+                        cancellation = caught.value
+                    else:
+                        with pytest.raises(TimeoutError) as caught:
+                            await asyncio.wait_for(
+                                session.set_config(TENANT_KEY, "acme"), CANCEL_AFTER
+                            )
+                        cancellation = caught.value.__cause__
+                    await holder
+                    in_block = await _read_or_aborted(tx)
+                    raise _Rollback
+            except _Rollback:
+                pass
+            copy = dict(session.effective_settings)
+    finally:
+        await _restore_and_drop(reapply_failure_role)
+
+    assert isinstance(cancellation, asyncio.CancelledError)
+    assert isinstance(cancellation.__cause__, OperationalError)
+    assert "permission denied" in str(cancellation.__cause__)
+    assert in_block == "ABORTED"
+    assert copy == {TENANT_KEY: "acme"}
+    assert not [r for r in caplog.records if r.name == "asyncio"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_concurrent_failing_calls_leave_the_copy_equal_to_the_core(db_url):
+    await connect(db_url)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        async with transaction() as tx:
+            with pytest.raises(Exception, match="division by zero"):
+                await tx.fetch_one("select 1/0 as v")
+            outcomes = await asyncio.gather(
+                *(session.set_config(f"myapp.k{i % 3}", f"v{i}") for i in range(6)),
+                return_exceptions=True,
+            )
+        assert all(isinstance(o, OperationalError) for o in outcomes), outcomes
+        assert session.session_id is not None
+        core = ferro._core.session_settings_snapshot(session.session_id)
+        assert core is not None
+        assert session.effective_settings == dict(core[1])
