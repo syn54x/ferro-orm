@@ -69,7 +69,8 @@ import pytest
 pytestmark = pytest.mark.postgres_only
 
 
-def test_sleeps(db_url, db_schema_name):
+@pytest.mark.parametrize("worker", [0, 1])
+def test_sleeps(db_url, db_schema_name, worker):
     # A file per schema: an xdist worker's stdout does not reach the parent.
     (Path(os.environ["FERRO_CHILD_NAMES"]) / db_schema_name).touch()
     time.sleep(120)
@@ -256,14 +257,19 @@ def test_a_schema_named_by_a_harness_without_the_lock_survives_a_session_start(
 
 @pytest.mark.parametrize(
     ("xdist", "sleeping"),
-    [((), 1), (("-n", "2", "--dist", "each"), 2)],
+    [((), 1), (("-n", "2"), 2)],
     ids=["one-process", "two-workers"],
 )
 def test_sigterm_tears_the_schema_down(
     db_url, postgres_base_url, tmp_path, xdist, sleeping
 ):
     """SIGTERM goes to the pytest process alone; with xdist that is the
-    controller, whose workers hold the schemas."""
+    controller, whose workers hold the schemas.
+
+    The child ignores SIGINT, as a job a shell runs in the background does
+    (``pytest ... &``). There xdist cannot interrupt its workers, and stops
+    them after ten seconds with no teardown unless SIGTERM is passed on.
+    """
     names_dir = tmp_path / "names"
     names_dir.mkdir()
     child = subprocess.Popen(
@@ -271,6 +277,7 @@ def test_sigterm_tears_the_schema_down(
         cwd=ROOT_DIR,
         stdout=subprocess.DEVNULL,
         env={**os.environ, "FERRO_CHILD_NAMES": str(names_dir)},
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN),
     )
     try:
         deadline = time.monotonic() + 60
