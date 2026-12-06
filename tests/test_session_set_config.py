@@ -360,6 +360,39 @@ async def test_a_set_config_that_resumes_late_does_not_move_the_session_backward
 
 @pytest.mark.asyncio
 @pytest.mark.postgres_only
+async def test_a_set_config_that_changes_nothing_returns_the_version_it_found(db_url):
+    await connect(db_url)
+    async with engines.session() as session:
+        assert session.session_id is not None
+        assert session.connection_name is not None
+        changed = await ferro._core.set_session_config(
+            session.session_id, session.connection_name, TENANT_KEY, "acme"
+        )
+        unchanged = await ferro._core.set_session_config(
+            session.session_id, session.connection_name, TENANT_KEY, "acme"
+        )
+
+    assert changed == (1, [(TENANT_KEY, "acme")])
+    assert unchanged == changed
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_reentered_session_takes_the_settings_it_sets_again(db_url):
+    await connect(db_url)
+    session = engines.session()
+
+    async with session:
+        for value in ("acme", "globex", "initech"):
+            await session.set_config(TENANT_KEY, value)
+
+    async with session:
+        await session.set_config(ROLE_KEY, "owner")
+        assert session.effective_settings == {ROLE_KEY: "owner"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
 async def test_set_config_scopes_an_operation_a_different_task_starts_afterward(
     db_url,
 ):
