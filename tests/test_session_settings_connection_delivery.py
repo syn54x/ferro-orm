@@ -672,3 +672,93 @@ async def test_a_policy_fences_rows_under_connection_delivery(db_url, tenant_rol
             )
             await execute(f'DROP OWNED BY "{tenant_role}"')
             await execute(f'DROP ROLE IF EXISTS "{tenant_role}"')
+
+
+# ---------------------------------------------------------------------------
+# A rollback undoes a delivered value: the pinned connection gets it again
+# ---------------------------------------------------------------------------
+
+
+class Abandon(Exception):
+    """Raised inside a block to roll it back."""
+
+
+async def _block_setting(tx, key: str) -> str:
+    """A session setting as the block's own connection sees it."""
+    row = await tx.fetch_one("SELECT current_setting($1, true) AS v", key)
+    return row["v"] or ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize(
+    "ending", ["raises", "aborted_commit", "released_savepoint_then_raises"]
+)
+async def test_a_block_that_rolls_back_leaves_the_pinned_connection_on_the_recorded_value(
+    db_url, ending
+):
+    """Postgres undoes a session-level ``set_config`` when the transaction it
+    ran in rolls back, and a ``COMMIT`` of an aborted block is such a
+    rollback. The pinned connection never receives the value again unless
+    the block's end sends it."""
+    await _open_pinned_pool(db_url)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        try:
+            async with ferro.transaction() as tx:
+                if ending == "released_savepoint_then_raises":
+                    async with ferro.transaction():
+                        await session.set_config(TENANT_KEY, ACME)
+                    raise Abandon
+                await session.set_config(TENANT_KEY, ACME)
+                if ending == "raises":
+                    raise Abandon
+                with pytest.raises(ferro.OperationalError):
+                    await tx.fetch_one("SELECT 1/0 AS x")
+                # The block exits normally: Ferro sends COMMIT, and Postgres
+                # answers it with a rollback.
+        except Abandon:
+            pass
+        async with ferro.transaction() as nxt:
+            next_block = await _block_setting(nxt, TENANT_KEY)
+        next_operation = await _setting(TENANT_KEY)
+
+    assert (next_block, next_operation) == (ACME, ACME)
+
+
+class ChunkedRow(ferro.Model):
+    """Two columns, so 33,000 rows take two statements of `bulk_create`."""
+
+    id: Annotated[int | None, ferro.FerroField(primary_key=True)] = None
+    label: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_failed_atomic_operation_keeps_a_sibling_delivery(db_url):
+    """A chunked ``bulk_create`` opens a bare transaction on the pinned
+    connection. A sibling's ``set_config`` is delivered between its chunks,
+    the second chunk fails, and the operation's ``ROLLBACK`` undoes the
+    delivery; the operation's end sends it again."""
+    await _open_pinned_pool(db_url)
+    async with engines.session():
+        await execute(
+            "CREATE FUNCTION slow_chunk() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
+        )
+        await execute(
+            "CREATE TRIGGER slow_chunk BEFORE INSERT ON chunkedrow "
+            "FOR EACH STATEMENT EXECUTE FUNCTION slow_chunk()"
+        )
+    rows = [ChunkedRow(id=i, label="row") for i in range(1, 33_001)]
+    rows[-1] = ChunkedRow(id=1, label="repeat")  # the second chunk fails
+
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        await _setting(TENANT_KEY)  # pins the connection
+        bulk = asyncio.create_task(ChunkedRow.bulk_create(rows))
+        await asyncio.sleep(0.2)  # the first chunk is in flight
+        await session.set_config(TENANT_KEY, ACME)
+        with pytest.raises(ferro.UniqueViolationError):
+            await bulk
+        next_operation = await _setting(TENANT_KEY)
+
+    assert next_operation == ACME

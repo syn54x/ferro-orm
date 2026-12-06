@@ -11,10 +11,13 @@ semantics.
 """
 
 import asyncio
+import contextvars
+import logging
 import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Annotated
 
 import psycopg
@@ -22,7 +25,15 @@ import pytest
 
 import ferro
 import ferro.session as session_module
-from ferro import FerroField, Model, OperationalError, connect, engines, transaction
+from ferro import (
+    FerroField,
+    Model,
+    OperationalError,
+    PoolConfig,
+    connect,
+    engines,
+    transaction,
+)
 from ferro.raw import execute, fetch_one
 
 TENANT_KEY = "myapp.tenant_id"
@@ -439,7 +450,7 @@ def reapply_failure_role(pg_role) -> str:
     return pg_role("reapply_fail")
 
 
-async def _revoke_set_config(role: str) -> None:
+async def _create_limited_role(role: str) -> None:
     schema = (await fetch_one("SELECT current_schema() AS s"))["s"]
     await execute(f"CREATE ROLE \"{role}\" LOGIN NOSUPERUSER PASSWORD 'ferro-pw'")
     await execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
@@ -447,6 +458,9 @@ async def _revoke_set_config(role: str) -> None:
         f'GRANT SELECT, INSERT, UPDATE, DELETE ON reapplyfailurerow TO "{role}"'
     )
     await execute(f'GRANT USAGE ON ALL SEQUENCES IN SCHEMA "{schema}" TO "{role}"')
+
+
+async def _revoke_set_config() -> None:
     # PUBLIC, not the role specifically: a role-specific REVOKE would still
     # leave PUBLIC's grant in effect for that role. The privilege is
     # database-wide, which is why this test runs in its own database
@@ -532,12 +546,21 @@ async def test_reapply_failure_still_commits_the_swap_and_the_eviction(
         await _restore_and_drop(reapply_failure_role)
 
 
-async def _connect_limited(own_database_url: str, role: str) -> None:
-    """Connect `limited` as `role`, in a database where `set_config` is revoked."""
+async def _connect_limited(
+    own_database_url: str,
+    role: str,
+    *,
+    revoked: bool = True,
+    pool: PoolConfig | None = None,
+) -> None:
+    """Connect `limited` as `role`, in a database where `set_config` is
+    revoked, or still granted when `revoked` is false."""
     await connect(own_database_url, auto_migrate=True)
     async with engines.session():
-        await _revoke_set_config(role)
-    await connect(_role_url(own_database_url, role), name="limited")
+        await _create_limited_role(role)
+        if revoked:
+            await _revoke_set_config()
+    await connect(_role_url(own_database_url, role), name="limited", pool=pool)
 
 
 async def _restore_and_drop(role: str) -> None:
@@ -871,3 +894,346 @@ async def test_concurrent_failing_calls_leave_the_copy_equal_to_the_core(db_url)
         core = ferro._core.session_settings_snapshot(session.session_id)
         assert core is not None
         assert session.effective_settings == dict(core[1])
+
+
+# ---------------------------------------------------------------------------
+# A rollback undoes a delivered value, and the block's end delivers it again
+# (#1091). `ROLLBACK TO SAVEPOINT` undoes a `SET LOCAL`, and under
+# `connection` delivery a root rollback undoes even a session-level set.
+# ---------------------------------------------------------------------------
+
+DELIVERIES = ["transaction", "connection"]
+PRIVILEGE = (
+    "SELECT has_function_privilege("
+    "'pg_catalog.set_config(text, text, boolean)', 'execute') AS granted"
+)
+
+
+class Abandon(Exception):
+    pass
+
+
+async def _connect_delivery(db_url: str, delivery: str) -> None:
+    await connect(
+        db_url, pool=PoolConfig(max_connections=3, settings_delivery=delivery)
+    )
+
+
+async def _operation_setting(using: str | None = None) -> str:
+    row = await fetch_one(
+        "select current_setting($1, true) as v", TENANT_KEY, using=using
+    )
+    assert row is not None
+    return row["v"] or ""
+
+
+async def _as_admin(action) -> None:
+    """Run `action` in a session of its own on the default connection, in a
+    fresh context, so no session or block of the caller's reaches it."""
+
+    async def run() -> None:
+        async with engines.session():
+            await action()
+
+    await asyncio.get_running_loop().create_task(run(), context=contextvars.Context())
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_rolled_back_savepoint_gets_the_recorded_settings_again(
+    db_url, delivery
+):
+    await _connect_delivery(db_url, delivery)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        async with transaction() as outer:
+            with pytest.raises(Abandon):
+                async with transaction():
+                    await session.set_config(TENANT_KEY, "acme")
+                    raise Abandon
+            enclosing = await _current_setting(outer, TENANT_KEY)
+        async with transaction() as nxt:
+            next_block = await _current_setting(nxt, TENANT_KEY)
+
+    assert (enclosing, next_block) == ("acme", "acme")
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_rollback_with_unchanged_settings_sends_nothing_more(
+    db_url, delivery, caplog
+):
+    """A block that rolls back with no `set_config` since it opened has
+    nothing to deliver again, so its end costs no statement."""
+    await _connect_delivery(db_url, delivery)
+    async with engines.session(settings={TENANT_KEY: "old"}):
+        await _operation_setting()  # pins the connection under `connection`
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            with pytest.raises(Abandon):
+                async with transaction() as outer:
+                    with pytest.raises(Abandon):
+                        async with transaction() as inner:
+                            await inner.fetch_one("select 1 as x")
+                            raise Abandon
+                    await outer.fetch_one("select 2 as x")
+                    raise Abandon
+            with pytest.raises(Abandon):
+                async with transaction() as tx:
+                    await tx.fetch_one("select 3 as x")
+                    raise Abandon
+
+    statements = [r.getMessage() for r in caplog.records if r.name == "ferro.sql"]
+    deliveries = [
+        (previous, statement)
+        for previous, statement in zip(["<none>", *statements], statements)
+        if "set_config" in statement
+    ]
+    if delivery == "connection":
+        assert deliveries == [], statements
+    else:
+        # Only each root BEGIN's own batch.
+        assert len(deliveries) == 2, statements
+        assert all(previous.startswith("BEGIN") for previous, _ in deliveries), (
+            statements
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_set_config_during_a_redelivery_lands_last(db_url, delivery):
+    """The re-delivery reads and sends under the session's settings lock, so a
+    `set_config` that arrives meanwhile delivers after it."""
+    await _connect_delivery(db_url, delivery)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+
+        async def later() -> None:
+            await asyncio.sleep(0.1)
+            await session.set_config(TENANT_KEY, "beta")
+
+        async with transaction() as outer:
+            ferro._core._delay_next_settings_redelivery_for_test(300)
+            with pytest.raises(Abandon):
+                async with transaction():
+                    await session.set_config(TENANT_KEY, "acme")
+                    racer = asyncio.create_task(later())
+                    raise Abandon
+            await racer
+            enclosing = await _current_setting(outer, TENANT_KEY)
+        async with transaction() as nxt:
+            next_block = await _current_setting(nxt, TENANT_KEY)
+        copy = dict(session.effective_settings)
+
+    assert (enclosing, next_block, copy) == ("beta", "beta", {TENANT_KEY: "beta"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_set_config_racing_a_block_open_reaches_it(db_url, delivery):
+    """A `set_config` between a block's settings read and its registration
+    reaches every registered block but this one; the block's registration
+    delivers it."""
+    await _connect_delivery(db_url, delivery)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        await _operation_setting()
+
+        async def later() -> None:
+            await asyncio.sleep(0.1)
+            await session.set_config(TENANT_KEY, "acme")
+
+        racer = asyncio.create_task(later())
+        ferro._core._delay_next_transaction_registration_for_test(300)
+        async with transaction() as tx:
+            await racer
+            inside = await _current_setting(tx, TENANT_KEY)
+
+    assert inside == "acme"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("shape", ["savepoint", "root"])
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_cancelled_block_exit_finishes_its_redelivery(db_url, delivery, shape):
+    """A block's exit holds its caller's cancellation until the rollback, and
+    the re-delivery after it, have ended. A root block under `transaction`
+    delivery has nothing to deliver again (its `SET LOCAL` ended with it),
+    so its exit raises the block's own exception before the timeout."""
+    await _connect_delivery(db_url, delivery)
+    redelivers = (shape, delivery) != ("root", "transaction")
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+
+        async def block_in_a_timeout() -> None:
+            async with asyncio.timeout(0.2):
+                async with transaction():
+                    await session.set_config(TENANT_KEY, "acme")
+                    ferro._core._delay_next_settings_redelivery_for_test(500)
+                    raise Abandon
+
+        started = time.monotonic()
+        enclosing = "acme"
+        if shape == "savepoint":
+            async with transaction() as outer:
+                with pytest.raises(TimeoutError):
+                    await block_in_a_timeout()
+                elapsed = time.monotonic() - started
+                enclosing = await _current_setting(outer, TENANT_KEY)
+        else:
+            with pytest.raises(TimeoutError if redelivers else Abandon):
+                await block_in_a_timeout()
+            elapsed = time.monotonic() - started
+        next_operation = await _operation_setting()
+        async with transaction() as nxt:
+            next_block = await _current_setting(nxt, TENANT_KEY)
+
+    if redelivers:
+        assert elapsed >= 0.5, "the caller resumed before the re-delivery ended"
+    assert (enclosing, next_operation, next_block) == ("acme", "acme", "acme")
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("delivery", DELIVERIES)
+async def test_a_failed_redelivery_after_a_savepoint_rollback_raises_and_aborts_the_enclosing_block(
+    own_database_url, reapply_failure_role, delivery
+):
+    await _connect_limited(
+        own_database_url,
+        reapply_failure_role,
+        revoked=False,
+        pool=PoolConfig(max_connections=3, settings_delivery=delivery),
+    )
+    try:
+        async with engines.session("limited", settings={TENANT_KEY: "old"}) as session:
+            with pytest.raises(Abandon):
+                async with transaction(using="limited") as outer:
+                    with pytest.raises(OperationalError) as caught:
+                        async with transaction(using="limited") as inner:
+                            await session.set_config(TENANT_KEY, "acme")
+                            await _as_admin(_revoke_set_config)
+                            # A REVOKE reaches an open transaction only once
+                            # its backend reads catalog invalidations, which
+                            # this read does and a bare set_config does not.
+                            row = await inner.fetch_one(PRIVILEGE)
+                            assert row is not None and row["granted"] is False
+                            raise Abandon
+                    enclosing = await _read_or_aborted(outer)
+                    raise Abandon
+            await _as_admin(_restore_set_config)
+            async with transaction(using="limited") as nxt:
+                next_block = await _current_setting(nxt, TENANT_KEY)
+    finally:
+        await _restore_and_drop(reapply_failure_role)
+
+    error = caught.value
+    assert error.sqlstate == "42501"
+    message = str(error)
+    for part in (
+        "delivering them again failed",
+        "permission denied",
+        "Roll back the enclosing transaction() block",
+    ):
+        assert part in message, message
+    assert "acme" not in message, "the message never carries the value"
+    assert isinstance(error.__context__, Abandon)
+    assert enclosing == "ABORTED"
+    assert next_block == "acme"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_failed_redelivery_after_a_root_block_discards_the_pin(
+    own_database_url, reapply_failure_role
+):
+    """Under `connection` delivery a failed re-delivery after a root block
+    discards the pin: the block's own outcome stands, and every later
+    operation pins a fresh connection with the recorded settings."""
+    await _connect_limited(
+        own_database_url,
+        reapply_failure_role,
+        revoked=False,
+        pool=PoolConfig(max_connections=3, settings_delivery="connection"),
+    )
+    holding = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        async with engines.session("limited", settings={TENANT_KEY: "old"}) as session:
+
+            async def block() -> None:
+                async with transaction(using="limited"):
+                    await session.set_config(TENANT_KEY, "acme")
+                    holding.set()
+                    await release.wait()
+                    raise Abandon
+
+            block_task = asyncio.create_task(block())
+            await holding.wait()
+            sibling = asyncio.create_task(_operation_setting("limited"))
+            await asyncio.sleep(0.2)
+            assert not sibling.done(), "the sibling waits for the open block"
+            await _as_admin(_revoke_set_config)
+            release.set()
+
+            with pytest.raises(Abandon) as raised:
+                await block_task
+            assert raised.value.__context__ is None
+            with pytest.raises(OperationalError, match="permission denied"):
+                await sibling
+            with pytest.raises(OperationalError, match="permission denied"):
+                await _operation_setting("limited")
+            await _as_admin(_restore_set_config)
+            next_operation = await _operation_setting("limited")
+    finally:
+        await _restore_and_drop(reapply_failure_role)
+
+    assert next_operation == "acme"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_failed_delivery_at_registration_ends_the_block(
+    own_database_url, reapply_failure_role
+):
+    """The delivery right after a block's registration fails on a connection
+    whose backend is gone: the block ends before its body runs and leaves
+    nothing registered, so a later `set_config` reaches only live blocks."""
+    await _connect_limited(
+        own_database_url,
+        reapply_failure_role,
+        revoked=False,
+        pool=PoolConfig(max_connections=3, settings_delivery="transaction"),
+    )
+    entered = False
+    try:
+        async with engines.session("limited", settings={TENANT_KEY: "old"}) as session:
+
+            async def later() -> None:
+                await asyncio.sleep(0.1)
+                await session.set_config(TENANT_KEY, "acme")
+                await _as_admin(
+                    lambda: execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        "WHERE usename = $1 AND state LIKE 'idle in transaction%'",
+                        reapply_failure_role,
+                    )
+                )
+
+            racer = asyncio.create_task(later())
+            ferro._core._delay_next_transaction_registration_for_test(300)
+            with pytest.raises(
+                ferro.FerroError, match="Failed to apply session settings"
+            ):
+                async with transaction(using="limited"):
+                    entered = True
+            await racer
+            async with transaction(using="limited") as nxt:
+                await session.set_config(TENANT_KEY, "beta")
+                next_block = await _current_setting(nxt, TENANT_KEY)
+    finally:
+        await _restore_and_drop(reapply_failure_role)
+
+    assert not entered
+    assert next_block == "beta"

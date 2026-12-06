@@ -74,6 +74,8 @@ A flow of several operations is cheaper inside one `transaction()` block, which 
 
 If delivering the new value to an already-open `transaction()` block fails, `set_config` raises the error the database failure maps to (`OperationalError` for `permission denied`), but the new value is recorded even then: the session's settings, a session nested in it and its identity map have already changed. The value still reaches every other open block, and the error says how many failed. The failed statement leaves its transaction aborted, so it cannot go on to read under the old value. Roll that block back; the session's next operation runs with the new value.
 
+A rollback keeps the recorded settings under either delivery: after a `transaction()` block that rolls back, a nested block rolled back to its savepoint, or a multi-statement operation that fails, the next statement runs with the value `set_config` recorded, even when the value was set inside what was rolled back.
+
 If the call is cancelled (by `asyncio.wait_for`, say), the cancellation reaches you only once the delivery has ended, so no statement of an open block runs under the old value after you get it back. The value is recorded either way.
 
 ### Nested sessions
