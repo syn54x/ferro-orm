@@ -781,7 +781,13 @@ pub struct SessionState {
     /// which then pay nothing for the feature. A plain `RwLock` rather than
     /// `DashMap`'s per-key sharding: this is one value read on every
     /// operation and written rarely, not a keyed collection.
-    settings: RwLock<Vec<SessionSetting>>,
+    ///
+    /// Stored beside the settings version: 0 at open, one more at each
+    /// [`Self::replace_settings`]. The two live under one lock so a reader
+    /// never pairs one swap's map with another swap's version. Python keeps
+    /// the newest version it has seen, because `set_config` calls can resume
+    /// in Python in a different order from the one they committed in here.
+    settings: RwLock<(u64, Vec<SessionSetting>)>,
     /// Serializes a `set_config` mutation's whole sequence — compare, swap,
     /// reapply to open transactions, evict the identity map — so two
     /// concurrent `set_config` calls on the same session (from sibling tasks
@@ -814,7 +820,7 @@ impl SessionState {
     pub fn new(settings: Vec<SessionSetting>) -> Self {
         Self {
             transaction_registry: DashMap::new(),
-            settings: RwLock::new(settings),
+            settings: RwLock::new((0, settings)),
             settings_write_lock: Mutex::new(()),
             identity_map: DashMap::new(),
             identity_ops: AtomicUsize::new(0),
@@ -828,6 +834,13 @@ impl SessionState {
     /// (writers only ever replace it wholesale), and panicking here would
     /// cross the FFI boundary (AGENTS.md § I-3).
     pub fn settings_snapshot(&self) -> Vec<SessionSetting> {
+        self.versioned_settings().1
+    }
+
+    /// Snapshot the session's settings version together with the settings it
+    /// numbers. The version is 0 at open and rises by one at each
+    /// [`Self::replace_settings`].
+    pub fn versioned_settings(&self) -> (u64, Vec<SessionSetting>) {
         match self.settings.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -838,13 +851,16 @@ impl SessionState {
     /// "did this actually change" must snapshot and compare themselves
     /// first — [`crate::session_settings::settings_changed`] is the shared
     /// answer to that question, kept out of this setter so it stays a pure
-    /// unconditional write.
-    pub fn replace_settings(&self, new: Vec<SessionSetting>) {
+    /// unconditional write. Returns the settings version this swap wrote,
+    /// one more than the version it replaced.
+    pub fn replace_settings(&self, new: Vec<SessionSetting>) -> u64 {
         let mut guard = match self.settings.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = new;
+        let version = guard.0 + 1;
+        *guard = (version, new);
+        version
     }
 
     /// Serialize one `set_config` mutation's sequence against any other on

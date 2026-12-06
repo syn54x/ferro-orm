@@ -21,6 +21,7 @@ import psycopg
 import pytest
 
 import ferro
+import ferro.session as session_module
 from ferro import FerroField, Model, connect, engines, transaction
 from ferro.raw import execute, fetch_one
 
@@ -281,9 +282,11 @@ async def test_child_session_entered_before_set_config_keeps_its_snapshot(db_url
 # ---------------------------------------------------------------------------
 # Concurrency contract (gate review of PR #421): the swap+merge happens
 # server-side, inside one lock, so two sibling tasks calling `set_config`
-# with different keys can never lose one to a stale-mirror race; and any
-# task's operation that STARTS after `set_config`'s `await` returns sees the
-# new value, whether or not it is the task that called `set_config`.
+# with different keys both land in the core; the settings version the core
+# returns with each map keeps `effective_settings` from going back to an
+# older map when calls resume out of commit order (#837); and any task's
+# operation that STARTS after `set_config`'s `await` returns sees the new
+# value, whether or not it is the task that called `set_config`.
 # ---------------------------------------------------------------------------
 
 
@@ -294,7 +297,10 @@ async def test_concurrent_set_config_on_different_keys_never_loses_one(db_url):
     and each replaced it wholesale, so whichever call's assignment landed
     second silently dropped the other's key. The merge is now server-side,
     against the session's own last-committed settings, inside the lock that
-    serializes the read and the write together — so this always keeps both."""
+    serializes the read and the write together, so the core keeps both. The
+    calls can still resume out of the order they committed in; the settings
+    version returned with each map keeps the Python copy from going back to
+    an older one."""
     await connect(db_url)
     rounds = 50
 
@@ -317,6 +323,72 @@ async def test_concurrent_set_config_on_different_keys_never_loses_one(db_url):
         async with transaction() as tx:
             assert await _current_setting(tx, TENANT_KEY) == f"acme-{rounds - 1}"
             assert await _current_setting(tx, ROLE_KEY) == f"owner-{rounds - 1}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_set_config_that_resumes_late_does_not_move_the_session_backwards(
+    db_url, monkeypatch
+):
+    await connect(db_url)
+    real = session_module._core_set_session_config
+    role_resumed = asyncio.Event()
+
+    async def held_back(session_id, connection_name, key, value):
+        committed = await real(session_id, connection_name, key, value)
+        if key == TENANT_KEY:
+            await role_resumed.wait()  # committed first, resumes second
+        return committed
+
+    monkeypatch.setattr(session_module, "_core_set_session_config", held_back)
+
+    async with engines.session(settings={ROLE_KEY: "viewer"}) as session:
+        tenant_call = asyncio.create_task(session.set_config(TENANT_KEY, "acme"))
+        await asyncio.sleep(0.2)  # the tenant call has committed in the core
+        await session.set_config(ROLE_KEY, "owner")
+        role_resumed.set()
+        await tenant_call
+
+        async with transaction() as tx:
+            assert await _current_setting(tx, ROLE_KEY) == "owner"
+        assert session.effective_settings == {ROLE_KEY: "owner", TENANT_KEY: "acme"}
+
+        async with engines.session():
+            async with transaction() as tx:
+                assert await _current_setting(tx, ROLE_KEY) == "owner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_set_config_that_changes_nothing_returns_the_version_it_found(db_url):
+    await connect(db_url)
+    async with engines.session() as session:
+        assert session.session_id is not None
+        assert session.connection_name is not None
+        changed = await ferro._core.set_session_config(
+            session.session_id, session.connection_name, TENANT_KEY, "acme"
+        )
+        unchanged = await ferro._core.set_session_config(
+            session.session_id, session.connection_name, TENANT_KEY, "acme"
+        )
+
+    assert changed == (1, [(TENANT_KEY, "acme")])
+    assert unchanged == changed
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_reentered_session_takes_the_settings_it_sets_again(db_url):
+    await connect(db_url)
+    session = engines.session()
+
+    async with session:
+        for value in ("acme", "globex", "initech"):
+            await session.set_config(TENANT_KEY, value)
+
+    async with session:
+        await session.set_config(ROLE_KEY, "owner")
+        assert session.effective_settings == {ROLE_KEY: "owner"}
 
 
 @pytest.mark.asyncio

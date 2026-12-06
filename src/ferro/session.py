@@ -117,6 +117,7 @@ class Session:
         default=None, repr=False, compare=False
     )
     _close_lock: asyncio.Lock | None = field(default=None, repr=False, compare=False)
+    _settings_version: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Eager validation: a bad key or value raises where it was written, not
@@ -131,6 +132,7 @@ class Session:
         # and what gets applied has to be what was checked.
         declared = _validated_settings(self.settings)
         self.effective_settings = self._merge_ambient_settings(declared)
+        self._settings_version = 0  # the core numbers a new session's settings from 0
         self.session_id, resolved_name = _core_open_session(
             self.connection_name,
             list(self.effective_settings.items()),
@@ -315,18 +317,21 @@ class Session:
         # Only the one validated pair is sent — Rust merges it against the
         # session's own last-committed settings, inside a lock that
         # serializes the read and the write together, so two sibling tasks
-        # setting different keys concurrently can never lose one to a
-        # stale-mirror race (see `operations::set_session_config`). The
-        # mirror below is always assigned from what Rust actually committed,
-        # never computed here — both when this call changed something and
-        # when it was a no-op.
-        committed = await _core_set_session_config(
+        # setting different keys concurrently both land in the core (see
+        # `operations::set_session_config`). The copy below is assigned from
+        # what Rust committed, never computed here. Calls can resume here in
+        # a different order from the one they committed in, so a map older
+        # than the copy's settings version is dropped: without the version,
+        # a late resumption would put an older value back.
+        version, committed = await _core_set_session_config(
             self.session_id,
             self.connection_name,
             validated_key,
             validated_value,
         )
-        self.effective_settings = dict(committed)
+        if version >= self._settings_version:
+            self._settings_version = version
+            self.effective_settings = dict(committed)
 
     def query[M: Model](self, model_cls: type[M]) -> Query[M]:
         """Start a query of a model's records in this session.

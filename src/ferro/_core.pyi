@@ -800,7 +800,7 @@ async def set_session_config(
     connection_name: str,
     key: str,
     value: str,
-) -> list[tuple[str, str]]: ...
+) -> tuple[int, list[tuple[str, str]]]: ...
 async def raw_execute(
     sql: str,
     args: list[Any],
