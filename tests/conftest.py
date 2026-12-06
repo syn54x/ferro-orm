@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import os
+import signal
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -18,6 +20,7 @@ from tests.db_backends import (
     has_pytest_postgresql,
     parse_backend_option,
     postgres_test_role_name,
+    server_lock_ids,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -69,6 +72,38 @@ def pytest_configure(config):
         "markers",
         "postgres_only: run this test only against Postgres.",
     )
+    # SIGTERM ends the session the way Ctrl-C does, so fixture teardown runs
+    # and a stopped run drops its Postgres schema.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _interrupt_session)
+
+
+def _interrupt_session(signum, frame):
+    raise KeyboardInterrupt("pytest received SIGTERM")
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Sweep what killed runs left on the Postgres server, once per session."""
+    import psycopg
+
+    config = session.config
+    if hasattr(config, "workerinput"):  # an xdist worker: the controller swept
+        return
+    base_url = _available_postgres_url()
+    if base_url is None or "postgres" not in _selected_backends(config):
+        return
+    try:
+        config._ferro_swept_names = _sweep_stale_postgres_names(base_url)
+    except psycopg.OperationalError:
+        # An unreachable server has nothing to sweep; its tests report it.
+        pass
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:
+    swept = getattr(config, "_ferro_swept_names", None)
+    if not swept:
+        return None
+    return f"ferro: dropped {len(swept)} leftover Postgres test schemas of killed runs"
 
 
 def _selected_backends(config: pytest.Config) -> tuple[str, ...]:
@@ -133,6 +168,21 @@ def _create_postgres_schema(base_url: str, schema_name: str) -> None:
         conn.execute(f'CREATE SCHEMA "{schema_name}"')
 
 
+def _drop_postgres_role(conn, role: str) -> None:
+    exists = conn.execute(
+        "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
+    ).fetchone()
+    if exists is None:
+        return
+    conn.execute(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+        "WHERE usename = %s AND pid <> pg_backend_pid()",
+        (role,),
+    )
+    conn.execute(f'DROP OWNED BY "{role}"')
+    conn.execute(f'DROP ROLE "{role}"')
+
+
 def _drop_postgres_schema(
     base_url: str, schema_name: str, roles: Iterable[str] = ()
 ) -> None:
@@ -142,18 +192,95 @@ def _drop_postgres_schema(
     with _connect_postgres_admin(base_url) as conn:
         conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
         for role in roles:
-            exists = conn.execute(
-                "SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)
-            ).fetchone()
-            if exists is None:
+            _drop_postgres_role(conn, role)
+
+
+# A test schema's name: ``ferro_t`` and 15 hex digits. Every name of this form
+# was made under the lock protocol below, which is what lets the sweep drop
+# one whose lock is free. A harness from before the protocol named its schemas
+# ``ferro_<16 hex>`` and held no lock, so a name of that form may belong to a
+# running test of an older checkout and is never swept.
+_TEST_NAME = "ferro_t[0-9a-f]{15}"
+
+
+def _try_postgres_name_lock(conn, name: str) -> bool:
+    """Try the session advisory lock of a test schema's name on ``conn``.
+
+    A Postgres test holds it from before its schema exists until the schema,
+    its roles and its database are dropped, and Postgres releases it when the
+    connection ends, whatever ended it. So a name whose lock is free belongs
+    to no live process.
+    """
+    [(locked,)] = conn.execute(
+        "SELECT pg_try_advisory_lock(%s, %s)", server_lock_ids(name)
+    ).fetchall()
+    return locked
+
+
+def _claim_postgres_schema_name(base_url: str):
+    """Draw a test schema name and lock it (:func:`_try_postgres_name_lock`).
+
+    Returns the name and the connection that holds its lock. The connection is
+    to the base database, since advisory locks are per database; closing it
+    releases the name.
+    """
+    conn = _connect_postgres_admin(base_url)
+    while True:
+        name = f"ferro_t{uuid.uuid4().hex[:15]}"
+        if _try_postgres_name_lock(conn, name):
+            return name, conn
+
+
+def _sweep_stale_postgres_names(base_url: str) -> list[str]:
+    """Drop every test schema, role and per-test database no live run owns.
+
+    A test's names start with its schema's name (``_TEST_NAME``): the
+    schema, schemas and roles named ``<name>_<suffix>``, and a database of
+    the same name (:func:`own_database_url`). A run that is killed drops none
+    of them. For each such name on the server this takes the name's lock
+    (:func:`_try_postgres_name_lock`): a name it can lock has no live owner
+    and everything under it is dropped; a name it cannot lock belongs to a
+    running test and is left alone. Any other name is never touched: a
+    hand-made ``ferro_scratch_m4``, or the ``ferro_<16 hex>`` of a checkout
+    from before the lock, whose running tests hold none.
+
+    Returns the names it swept.
+    """
+    swept = []
+    with _connect_postgres_admin(base_url) as conn:
+        names = conn.execute(
+            "SELECT DISTINCT left(name, 22) FROM ("
+            " SELECT nspname AS name, true AS whole, true AS prefixed"
+            " FROM pg_namespace"
+            " UNION ALL SELECT datname, true, false FROM pg_database"
+            " UNION ALL SELECT rolname, false, true FROM pg_roles"
+            ") AS named"
+            " WHERE (whole AND name ~ %s) OR (prefixed AND name ~ %s)"
+            " ORDER BY 1",
+            (f"^{_TEST_NAME}$", f"^{_TEST_NAME}_"),
+        ).fetchall()
+        for (name,) in names:
+            if not _try_postgres_name_lock(conn, name):
                 continue
-            conn.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE usename = %s AND pid <> pg_backend_pid()",
-                (role,),
-            )
-            conn.execute(f'DROP OWNED BY "{role}"')
-            conn.execute(f'DROP ROLE "{role}"')
+            try:
+                conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+                schemas = conn.execute(
+                    "SELECT nspname FROM pg_namespace"
+                    " WHERE nspname = %s OR left(nspname, 23) = %s",
+                    (name, f"{name}_"),
+                ).fetchall()
+                for (schema,) in schemas:
+                    conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                roles = conn.execute(
+                    "SELECT rolname FROM pg_roles WHERE left(rolname, 23) = %s",
+                    (f"{name}_",),
+                ).fetchall()
+                for (role,) in roles:
+                    _drop_postgres_role(conn, role)
+            finally:
+                conn.execute("SELECT pg_advisory_unlock(%s, %s)", server_lock_ids(name))
+            swept.append(name)
+    return swept
 
 
 def _pytest_postgresql_base_url(request: pytest.FixtureRequest) -> str:
@@ -202,19 +329,24 @@ def db_url(request: pytest.FixtureRequest, tmp_path: Path):
     if not base_url:
         pytest.skip("No Postgres provider is configured for Postgres-backed tests.")
 
-    schema_name = f"ferro_{uuid.uuid4().hex[:16]}"
-    _create_postgres_schema(base_url, schema_name)
+    # The name's lock is held until everything named after it is dropped:
+    # it is what keeps another session's sweep off a running test.
+    schema_name, name_lock = _claim_postgres_schema_name(base_url)
     request.node._ferro_db_schema = schema_name
     request.node._ferro_postgres_base_url = base_url
     request.node._ferro_pg_roles = []
 
     try:
+        _create_postgres_schema(base_url, schema_name)
         yield build_postgres_test_url(base_url, schema_name)
     finally:
         from ferro import reset_engine
 
-        reset_engine()
-        _drop_postgres_schema(base_url, schema_name, request.node._ferro_pg_roles)
+        try:
+            reset_engine()
+            _drop_postgres_schema(base_url, schema_name, request.node._ferro_pg_roles)
+        finally:
+            name_lock.close()
 
 
 @pytest.fixture(scope="function")

@@ -80,5 +80,5 @@ No product code is involved.
   into your test module. The import is what keeps it registered.
 - Your test finds a table missing that it used to get from another module:
   the same fix.
-- A model shared by several test modules belongs in a module whose name does
-  not start with `test_`. Such a model is never taken out.
+- A model declared in a module whose name does not start with `test_` (a
+  shared helper module) is never taken out.
