@@ -723,3 +723,42 @@ async def test_a_block_that_rolls_back_leaves_the_pinned_connection_on_the_recor
         next_operation = await _setting(TENANT_KEY)
 
     assert (next_block, next_operation) == (ACME, ACME)
+
+
+class ChunkedRow(ferro.Model):
+    """Two columns, so 33,000 rows take two statements of `bulk_create`."""
+
+    id: Annotated[int | None, ferro.FerroField(primary_key=True)] = None
+    label: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_failed_atomic_operation_keeps_a_sibling_delivery(db_url):
+    """A chunked ``bulk_create`` opens a bare transaction on the pinned
+    connection. A sibling's ``set_config`` is delivered between its chunks,
+    the second chunk fails, and the operation's ``ROLLBACK`` undoes the
+    delivery; the operation's end sends it again."""
+    await _open_pinned_pool(db_url)
+    async with engines.session():
+        await execute(
+            "CREATE FUNCTION slow_chunk() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
+        )
+        await execute(
+            "CREATE TRIGGER slow_chunk BEFORE INSERT ON chunkedrow "
+            "FOR EACH STATEMENT EXECUTE FUNCTION slow_chunk()"
+        )
+    rows = [ChunkedRow(id=i, label="row") for i in range(1, 33_001)]
+    rows[-1] = ChunkedRow(id=1, label="repeat")  # the second chunk fails
+
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        await _setting(TENANT_KEY)  # pins the connection
+        bulk = asyncio.create_task(ChunkedRow.bulk_create(rows))
+        await asyncio.sleep(0.2)  # the first chunk is in flight
+        await session.set_config(TENANT_KEY, ACME)
+        with pytest.raises(ferro.UniqueViolationError):
+            await bulk
+        next_operation = await _setting(TENANT_KEY)
+
+    assert next_operation == ACME
