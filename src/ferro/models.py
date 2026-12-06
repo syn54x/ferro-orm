@@ -1,5 +1,6 @@
 """Define the core ORM model base and transaction helpers for Ferro."""
 
+import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -57,6 +58,7 @@ from .metaclass import (
     prune_cached_relations,
 )
 from .query import Predicate, Query
+from .session import _to_the_end
 from .state import (
     _CURRENT_TRANSACTION,
     _CURRENT_TRANSACTION_CONNECTION,
@@ -320,11 +322,23 @@ async def transaction(
     child_route = route_for_transaction(connection_name, tx_id, route.session_id)
     token = _CURRENT_TRANSACTION.set(tx_id)
     connection_token = _CURRENT_TRANSACTION_CONNECTION.set(connection_name)
+    # Each end is awaited to its end even when the caller is cancelled: it may
+    # be delivering the session's settings again to the connection, and a
+    # cancellation that dropped it there would leave that connection on the
+    # old value.
     try:
         yield Transaction(child_route)
-        await commit_transaction(tx_id, session_id=route.session_id)
+        await _to_the_end(
+            asyncio.ensure_future(
+                commit_transaction(tx_id, session_id=route.session_id)
+            )
+        )
     except Exception:
-        await rollback_transaction(tx_id, session_id=route.session_id)
+        await _to_the_end(
+            asyncio.ensure_future(
+                rollback_transaction(tx_id, session_id=route.session_id)
+            )
+        )
         raise
     except BaseException as interruption:
         # Cancellation and KeyboardInterrupt skip `except Exception`; without
@@ -332,7 +346,11 @@ async def transaction(
         # interruption is what the caller must see, so a failing rollback is
         # attached to it as ``__context__`` rather than replacing it.
         try:
-            await rollback_transaction(tx_id, session_id=route.session_id)
+            await _to_the_end(
+                asyncio.ensure_future(
+                    rollback_transaction(tx_id, session_id=route.session_id)
+                )
+            )
         except BaseException as rollback_failure:
             rollback_failure.__context__ = None
             interruption.__context__ = rollback_failure

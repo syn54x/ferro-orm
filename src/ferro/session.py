@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -74,6 +74,34 @@ def _validated_settings(settings: Mapping[str, str] | None) -> dict[str, str]:
             )
         validated[key] = value
     return validated
+
+
+async def _to_the_end[T](
+    core: asyncio.Future[T],
+    settle: Callable[[asyncio.Future[T]], None] | None = None,
+) -> T:
+    """Await a core call to its end, holding back a cancellation of the caller.
+
+    A cancelled caller gets its cancellation only once the call has ended, so
+    the call is never dropped halfway through a delivery of settings and no
+    statement runs under the old value after the caller resumes.
+    `asyncio.wait` never cancels what it waits on (`asyncio.shield` would
+    leave a cancelled outer future that logs the call's failure). `settle`,
+    when given, runs on the finished call before anything is raised.
+    """
+    held: asyncio.CancelledError | None = None
+    while not core.done():
+        try:
+            await asyncio.wait((core,))
+        except asyncio.CancelledError as cancellation:
+            held = cancellation
+    if settle is not None:
+        settle(core)
+    if held is not None:
+        if not core.cancelled() and core.exception() is not None:
+            raise held from core.exception()
+        raise held
+    return core.result()
 
 
 @dataclass(slots=True)
@@ -357,26 +385,11 @@ class Session:
 
         core.add_done_callback(keep_committed)
 
-        # A cancelled caller gets its cancellation only once the delivery has
-        # ended, so no statement of an open block runs under the old value
-        # after the caller resumes. `asyncio.wait` never cancels what it
-        # waits on (`asyncio.shield` would leave a cancelled outer future
-        # that logs the delivery's failure).
-        held: asyncio.CancelledError | None = None
-        while not core.done():
-            try:
-                await asyncio.wait((core,))
-            except asyncio.CancelledError as cancellation:
-                held = cancellation
-        # The done-callback may still be queued behind this task's wakeup
-        # (a cancel and the call's end in one tick); apply it now, and the
-        # version check makes the queued run a no-op.
-        keep_committed(core)
-        if held is not None:
-            if not core.cancelled() and core.exception() is not None:
-                raise held from core.exception()
-            raise held
-        core.result()
+        # The done-callback may still be queued behind this task's wakeup (a
+        # cancel and the call's end in one tick), so it is applied again
+        # before anything is raised; the version check makes the queued run
+        # a no-op.
+        await _to_the_end(core, keep_committed)
 
     def query[M: Model](self, model_cls: type[M]) -> Query[M]:
         """Start a query of a model's records in this session.
