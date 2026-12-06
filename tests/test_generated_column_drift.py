@@ -452,7 +452,8 @@ def key_retyped_by_hand(db, kind: str) -> None:
         )
     else:
         [(name,)] = db.rows(
-            "SELECT policyname FROM pg_policies WHERE tablename = 'ticket'"
+            "SELECT policyname FROM pg_policies WHERE tablename = 'ticket' "
+            "AND schemaname = current_schema()"
         )
         db.execute(f'DROP POLICY "{name}" ON "ticket"')
         db.execute(RETYPE_KEY)
