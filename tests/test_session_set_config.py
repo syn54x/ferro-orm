@@ -282,9 +282,11 @@ async def test_child_session_entered_before_set_config_keeps_its_snapshot(db_url
 # ---------------------------------------------------------------------------
 # Concurrency contract (gate review of PR #421): the swap+merge happens
 # server-side, inside one lock, so two sibling tasks calling `set_config`
-# with different keys can never lose one to a stale-mirror race; and any
-# task's operation that STARTS after `set_config`'s `await` returns sees the
-# new value, whether or not it is the task that called `set_config`.
+# with different keys both land in the core; the settings version the core
+# returns with each map keeps `effective_settings` from going back to an
+# older map when calls resume out of commit order (#837); and any task's
+# operation that STARTS after `set_config`'s `await` returns sees the new
+# value, whether or not it is the task that called `set_config`.
 # ---------------------------------------------------------------------------
 
 
@@ -295,7 +297,10 @@ async def test_concurrent_set_config_on_different_keys_never_loses_one(db_url):
     and each replaced it wholesale, so whichever call's assignment landed
     second silently dropped the other's key. The merge is now server-side,
     against the session's own last-committed settings, inside the lock that
-    serializes the read and the write together — so this always keeps both."""
+    serializes the read and the write together, so the core keeps both. The
+    calls can still resume out of the order they committed in; the settings
+    version returned with each map keeps the Python copy from going back to
+    an older one."""
     await connect(db_url)
     rounds = 50
 

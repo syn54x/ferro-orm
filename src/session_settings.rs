@@ -381,10 +381,13 @@ pub fn settings_changed(current: &[SessionSetting], new: &[SessionSetting]) -> b
 /// that a sibling task's own concurrent `set_config` could have made stale.
 /// `operations::set_session_config` calls this from inside the session's
 /// `settings_write_lock`, so the read (`current`) and the eventual write are
-/// one atomic step from the caller's perspective — two sibling-task
-/// `set_config` calls setting two different keys can never lose one of them
-/// to a lost-update race, because the second call's `current` always
-/// reflects the first call's already-committed merge.
+/// one atomic step in the core: two sibling-task `set_config` calls setting
+/// two different keys both land in the session's settings, because the
+/// second call's `current` always reflects the first call's
+/// already-committed merge. The Python copy of those settings stays current
+/// only through the settings version each call returns beside its map (see
+/// `operations::set_session_config`), since calls can resume in Python out
+/// of the order they committed in here.
 ///
 /// # Arguments
 /// * `current` — The session's settings before this call, in declaration
@@ -2268,6 +2271,27 @@ mod tests {
         assert_eq!(
             session.settings_snapshot(),
             vec![setting("a.one", "2"), setting("b.two", "3")]
+        );
+
+        crate::state::unregister_session(&session_id);
+    }
+
+    #[tokio::test]
+    async fn settings_version_rises_with_each_replace() {
+        let session_id = crate::state::register_session(vec![setting("a.one", "1")]);
+        let session = crate::state::session_state(&session_id).expect("session registered");
+
+        assert_eq!(session.versioned_settings(), (0, vec![setting("a.one", "1")]));
+
+        let first = session.replace_settings(vec![setting("a.one", "2")]);
+        assert_eq!(first, 1);
+        assert_eq!(session.versioned_settings(), (1, vec![setting("a.one", "2")]));
+
+        let second = session.replace_settings(vec![setting("a.one", "2"), setting("b.two", "3")]);
+        assert_eq!(second, 2);
+        assert_eq!(
+            session.versioned_settings(),
+            (2, vec![setting("a.one", "2"), setting("b.two", "3")])
         );
 
         crate::state::unregister_session(&session_id);

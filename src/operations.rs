@@ -2452,15 +2452,22 @@ pub fn close_session(
 /// `key`/`value` is the ONE validated pair `Session.set_config` is applying —
 /// not the merged whole. The merge (`merge_setting`) happens in here, inside
 /// the serialized section below, against the session's own last-committed
-/// settings (`session.settings_snapshot()`), never against a Python-side
+/// settings (`session.versioned_settings()`), never against a Python-side
 /// mirror. That is load-bearing, not a style choice: two sibling tasks
 /// calling `set_config` with two different keys at the same time would each
 /// see the SAME stale mirror if the merge happened on the Python side, and
 /// whichever call's wholesale replacement landed second would silently drop
 /// the other's key. Merging server-side against a freshly re-read snapshot,
-/// under a lock that serializes the read and the write together, makes that
-/// race impossible: the second call's snapshot already reflects the first
+/// under a lock that serializes the read and the write together, keeps both
+/// keys in the core: the second call's snapshot already reflects the first
 /// call's committed merge.
+///
+/// The core's order is not the order the calls resume in Python, though: a
+/// call that committed first can hand its map back after a later one has.
+/// So each call also returns the settings version its map carries (0 at
+/// open, one more at each swap), read under the same lock, and
+/// `Session.set_config` keeps a map only when its version is not older than
+/// the one the session's Python copy already holds.
 ///
 /// A session's own connection must be Postgres for this to succeed,
 /// regardless of what the session declared (or didn't) at open —
@@ -2510,10 +2517,10 @@ pub fn close_session(
 ///     value (str): The validated setting value.
 ///
 /// Returns:
-///     list[tuple[str, str]]: The session's committed effective settings
-///         after this call — the caller's new mirror, whether or not this
-///         particular call changed anything (an unchanged call returns the
-///         same list it already had).
+///     tuple[int, list[tuple[str, str]]]: The settings version and the
+///         session's committed effective settings after this call, whether
+///         or not this particular call changed anything (an unchanged call
+///         returns the version and list it found).
 ///
 /// # Errors
 /// `PyRuntimeError` when the session's connection is not Postgres, the
@@ -2543,14 +2550,14 @@ pub fn set_session_config(
         // above and `SessionState::lock_settings_for_mutation`).
         let _serialize = session.lock_settings_for_mutation().await;
 
-        let current = session.settings_snapshot();
+        let (current_version, current) = session.versioned_settings();
         let new_effective = merge_setting(&current, &key, &value);
         if !settings_changed(&current, &new_effective) {
-            return Ok(current);
+            return Ok((current_version, current));
         }
 
         // 1. Swap — the commit point.
-        session.replace_settings(new_effective.clone());
+        let version = session.replace_settings(new_effective.clone());
         // 2. Evict, with no `.await` between this and the swap above (see the
         // doc comment): re-acquire the GIL before touching the identity map
         // (async context has no GIL) — the same pattern `rollback_transaction`
@@ -2562,7 +2569,7 @@ pub fn set_session_config(
         // `reapply_settings_to_open_transactions`'s for why that is sound.
         deliver_changed_settings(&engine, &session, &new_effective).await?;
 
-        Ok(new_effective)
+        Ok((version, new_effective))
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))
 }
