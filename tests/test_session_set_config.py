@@ -730,6 +730,33 @@ async def test_a_cancelled_set_config_ends_its_delivery_before_the_caller_resume
 
 
 @pytest.mark.asyncio
+@pytest.mark.sqlite_only
+async def test_a_cancellation_in_the_tick_the_call_ends_still_updates_the_copy_first(
+    db_url, monkeypatch
+):
+    await connect(db_url)
+    loop = asyncio.get_running_loop()
+    core = loop.create_future()
+    monkeypatch.setattr(session_module, "_core_set_session_config", lambda *_: core)
+
+    async with engines.session() as session:
+
+        async def caller() -> dict[str, str]:
+            try:
+                await session.set_config(TENANT_KEY, "acme")
+            except asyncio.CancelledError:
+                return dict(session.effective_settings)  # read in the same task
+            raise AssertionError("the cancellation never reached the caller")
+
+        task = asyncio.create_task(caller())
+        await asyncio.sleep(0)  # the call now waits on `core`
+        # The task's wakeup is queued before `core`'s done-callbacks.
+        task.cancel()
+        core.set_result((1, [(TENANT_KEY, "acme")]))
+        assert await task == {TENANT_KEY: "acme"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.postgres_only
 async def test_a_waiting_delivery_runs_before_a_later_statement_of_the_block(db_url):
     await connect(db_url)

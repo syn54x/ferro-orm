@@ -368,6 +368,10 @@ class Session:
                 await asyncio.wait((core,))
             except asyncio.CancelledError as cancellation:
                 held = cancellation
+        # The done-callback may still be queued behind this task's wakeup
+        # (a cancel and the call's end in one tick); apply it now, and the
+        # version check makes the queued run a no-op.
+        keep_committed(core)
         if held is not None:
             if not core.cancelled() and core.exception() is not None:
                 raise held from core.exception()
