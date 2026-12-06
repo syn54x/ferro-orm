@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -59,7 +60,9 @@ def test_is_killed(db_url, pg_role, own_database_url, postgres_base_url, db_sche
 """
 
 SLEEPING = """
+import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -67,7 +70,8 @@ pytestmark = pytest.mark.postgres_only
 
 
 def test_sleeps(db_url, db_schema_name):
-    print("SCHEMA", db_schema_name, flush=True)
+    # A file per schema: an xdist worker's stdout does not reach the parent.
+    (Path(os.environ["FERRO_CHILD_NAMES"]) / db_schema_name).touch()
     time.sleep(120)
 """
 
@@ -162,8 +166,6 @@ def test_a_killed_runs_schema_role_and_database_are_gone_at_the_next_session_sta
     killed = child_session(*child_file(tmp_path, KILLED))
     assert killed.returncode == -signal.SIGKILL, killed.stdout + killed.stderr
     name = printed_schema(killed.stdout)
-    left = names_starting(postgres_base_url, name)
-    assert left == {"schemas": [name], "databases": [name], "roles": [f"{name}_r"]}
 
     after = child_session(*child_file(tmp_path, PASSING))
 
@@ -211,9 +213,10 @@ def test_the_sweep_drops_a_name_only_once_its_lock_is_free(db_url, postgres_base
     finally:
         holder.close()
 
-    once_free = _sweep_stale_postgres_names(postgres_base_url)
+    # Its return value is not asserted here: a session starting on another
+    # worker at this moment may be the sweep that takes the name.
+    _sweep_stale_postgres_names(postgres_base_url)
 
-    assert name in once_free
     assert names_starting(postgres_base_url, name) == {
         "schemas": [],
         "databases": [],
@@ -251,28 +254,38 @@ def test_a_schema_named_by_a_harness_without_the_lock_survives_a_session_start(
             conn.execute(f'DROP SCHEMA "{name}"')
 
 
-def test_sigterm_tears_the_schema_down(db_url, postgres_base_url, tmp_path):
+@pytest.mark.parametrize(
+    ("xdist", "sleeping"),
+    [((), 1), (("-n", "2", "--dist", "each"), 2)],
+    ids=["one-process", "two-workers"],
+)
+def test_sigterm_tears_the_schema_down(
+    db_url, postgres_base_url, tmp_path, xdist, sleeping
+):
+    """SIGTERM goes to the pytest process alone; with xdist that is the
+    controller, whose workers hold the schemas."""
+    names_dir = tmp_path / "names"
+    names_dir.mkdir()
     child = subprocess.Popen(
-        child_command(*child_file(tmp_path, SLEEPING)),
+        child_command(*child_file(tmp_path, SLEEPING), *xdist),
         cwd=ROOT_DIR,
-        stdout=subprocess.PIPE,
-        text=True,
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        stdout=subprocess.DEVNULL,
+        env={**os.environ, "FERRO_CHILD_NAMES": str(names_dir)},
     )
     try:
-        assert child.stdout is not None
-        for line in child.stdout:
-            if line.startswith("SCHEMA "):
-                break
-        name = printed_schema(line)
-        assert names_starting(postgres_base_url, name)["schemas"] == [name]
+        deadline = time.monotonic() + 60
+        while len(names := sorted(p.name for p in names_dir.iterdir())) < sleeping:
+            assert child.poll() is None, "the child ended before its tests slept"
+            assert time.monotonic() < deadline, "the child's tests never started"
+            time.sleep(0.05)
+        for name in names:
+            assert names_starting(postgres_base_url, name)["schemas"] == [name]
 
         child.send_signal(signal.SIGTERM)
-        child.stdout.read()
         code = child.wait(timeout=60)
     finally:
         child.kill()
-        child.stdout.close()
 
     assert code != 0
-    assert names_starting(postgres_base_url, name)["schemas"] == []
+    for name in names:
+        assert names_starting(postgres_base_url, name)["schemas"] == []

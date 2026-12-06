@@ -78,7 +78,24 @@ def pytest_configure(config):
         signal.signal(signal.SIGTERM, _interrupt_session)
 
 
+# The xdist workers of this session, for the controller to pass SIGTERM on to.
+_WORKER_PIDS: list[int] = []
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_newgateway(gateway) -> None:
+    _WORKER_PIDS.append(gateway._rinfo().pid)
+
+
 def _interrupt_session(signum, frame):
+    """End the session as Ctrl-C does. A terminal sends Ctrl-C to the workers
+    too; SIGTERM reaches one process, so the controller passes it on, or
+    xdist would stop its workers mid-test with no teardown."""
+    for pid in _WORKER_PIDS:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
     raise KeyboardInterrupt("pytest received SIGTERM")
 
 
@@ -93,10 +110,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     if base_url is None or "postgres" not in _selected_backends(config):
         return
     try:
-        config._ferro_swept_names = _sweep_stale_postgres_names(base_url)
+        _connect_postgres_admin(base_url).close()
     except psycopg.OperationalError:
         # An unreachable server has nothing to sweep; its tests report it.
-        pass
+        return
+    config._ferro_swept_names = _sweep_stale_postgres_names(base_url)
 
 
 def pytest_report_header(config: pytest.Config) -> str | None:

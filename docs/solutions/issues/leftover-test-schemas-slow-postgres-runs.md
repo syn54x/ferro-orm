@@ -81,7 +81,9 @@ pytest-postgresql starts is new and is not swept. When the sweep drops
 anything, pytest's header says how many names.
 
 `SIGTERM` now ends the session the way Ctrl-C does, so teardown runs and
-there is nothing to sweep.
+there is nothing to sweep. Under xdist the controller passes the signal on to
+its workers, which hold the schemas: a terminal sends Ctrl-C to every process
+of the run, but `kill` reaches only the one it names.
 
 ## Old leftovers
 
