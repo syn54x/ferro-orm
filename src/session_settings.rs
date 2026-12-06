@@ -481,7 +481,10 @@ impl DeliveryFailure {
     #[must_use]
     pub fn into_pyerr(self, key: &str) -> PyErr {
         let message = self.message(key);
-        crate::errors::db_error_with_message(&self.failures[0], &message)
+        match self.failures.first() {
+            Some(first) => crate::errors::db_error_with_message(first, &message),
+            None => PyRuntimeError::new_err(message),
+        }
     }
 }
 
