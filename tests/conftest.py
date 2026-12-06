@@ -393,23 +393,44 @@ def isolated_imports(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]
 
 
 @pytest.fixture(autouse=True)
-def _ferro_registry_isolation():
-    """Snapshot/restore the global model registries around every test (FF-E).
+def _ferro_registry_isolation(request: pytest.FixtureRequest):
+    """Give each test its own module's models, and put the registry back after.
 
-    Function-local test models used to accumulate in the global registries
-    for the whole session — harmless under bare-class-name keys (later
-    same-named models clobbered earlier ones) but fatal under FF-E's
-    qualified keys + table-name collision detection. Module-scope models are
-    captured in the baseline snapshot and survive; function-local models are
-    dropped when the test ends.
+    Inside a test the registry holds the models its module declares, the ones
+    its module imports by name and every model declared outside a test module.
+    Another test module's models are taken out for the test and restored with
+    the snapshot, as are the models the test declares in its body.
+
+    An xdist worker imports every test module, so without this each test that
+    connects with ``auto_migrate=True`` built a table for every module-level
+    model in the suite: about 114 tables, and a schema drop that held about
+    1,600 locks, which overran a default Postgres's lock table at 14 workers.
+    A test that needs another module's model imports it by name. See
+    ``docs/solutions/patterns/test-model-isolation.md``.
     """
     from ferro.registry import REGISTRY
 
+    if REGISTRY.is_dirty():
+        import ferro
+
+        # Resolve every imported model's relations once: a pending
+        # many-to-many of a model removed below would fail the next connect.
+        ferro.ensure_resolved_modelset()
     snapshot = REGISTRY.snapshot()
+    module = getattr(request, "module", None)
+    if module is not None:
+        imported = {id(value) for value in vars(module).values()}
+        for identity, cls in list(REGISTRY.models().items()):
+            declared_in = cls.__module__
+            in_another_test_module = declared_in != module.__name__ and (
+                declared_in.rsplit(".", 1)[-1].startswith("test_")
+            )
+            if in_another_test_module and id(cls) not in imported:
+                REGISTRY.deregister(identity)
     yield
-    # Wholesale restore covers every store the old hand-rolled version had to
-    # keep in agreement by convention: function-local models drop with their
-    # envelope + fingerprint entries, module-scope state survives.
+    # Wholesale restore covers every store: the models taken out above come
+    # back, and function-local models drop with their envelope and
+    # fingerprint entries.
     REGISTRY.restore(snapshot)
 
 
