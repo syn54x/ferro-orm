@@ -1223,7 +1223,9 @@ async def test_a_failed_delivery_at_registration_ends_the_block(
 
             racer = asyncio.create_task(later())
             ferro._core._delay_next_transaction_registration_for_test(300)
-            with pytest.raises(ferro.FerroError, match="Failed to apply session settings"):
+            with pytest.raises(
+                ferro.FerroError, match="Failed to apply session settings"
+            ):
                 async with transaction(using="limited"):
                     entered = True
             await racer

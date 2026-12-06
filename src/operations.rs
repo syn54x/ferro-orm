@@ -2142,8 +2142,7 @@ pub fn begin_transaction(
         // Read before `BEGIN`/`SAVEPOINT`: the block's end, and its
         // registration below, deliver the settings again when they moved
         // after this.
-        let opened_version =
-            crate::session_settings::settings_version_of(r.session_id.as_deref());
+        let opened_version = crate::session_settings::settings_version_of(r.session_id.as_deref());
         if let Some(parent_tx_id) = r.tx_id.clone() {
             let parent = tx_get(r.session_id.as_deref(), &parent_tx_id)?.ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err("Parent transaction not found")
@@ -2217,7 +2216,10 @@ pub fn begin_transaction(
                 // settings batch after `BEGIN` does, leaving nothing
                 // registered.
                 if let Some(handle) = tx_remove(Some(session_id), &tx_id)? {
-                    if execute_transaction_sql(&handle.conn, "ROLLBACK").await.is_err() {
+                    if execute_transaction_sql(&handle.conn, "ROLLBACK")
+                        .await
+                        .is_err()
+                    {
                         discard_connection_slot(&handle.conn);
                     }
                     discard_pinned_transaction(&handle);
