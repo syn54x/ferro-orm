@@ -338,8 +338,31 @@ pub fn hydrate_record_instance<'py>(
     converters: &FieldConverters<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let instance = record_cls.call_method1(pyo3::intern!(py, "__new__"), (record_cls,))?;
-    let extra = pyo3::types::PyDict::new(py);
     let fields_set = pyo3::types::PySet::empty(py)?;
+
+    // PROTOTYPE (#1098): a model reader declares its fields, so its values
+    // are written into `__dict__` and its slots set as a model instance's
+    // are, with no persistence identity. A `Row` declares none.
+    if !record_cls
+        .getattr(pyo3::intern!(py, "model_fields"))?
+        .is_empty()?
+    {
+        let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
+        let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+        apply_decoded_fields(
+            py,
+            record_cls,
+            dict,
+            &fields_set,
+            fields,
+            py_col_names,
+            converters,
+        )?;
+        init_handled_slots(py, record_cls, &instance, &fields_set)?;
+        return Ok(instance);
+    }
+
+    let extra = pyo3::types::PyDict::new(py);
 
     apply_decoded_fields(
         py,
