@@ -52,6 +52,19 @@ class ModelInput:
         self.fields = frozenset(fields)
         self.name = f"{model.__name__}{'Create' if kind == 'write' else 'Update'}"
 
+    def json_schema(self) -> dict[str, Any]:
+        # stub of #1101 / #1102's cut: listed properties, required only on a write
+        schema = self.model.model_json_schema()
+        schema["properties"] = {
+            key: value for key, value in schema["properties"].items() if key in self.fields
+        }
+        required = [key for key in schema.get("required", []) if key in self.fields]
+        schema.pop("required", None)
+        if self.kind == "write" and required:
+            schema["required"] = required
+        schema["title"] = self.name
+        return schema
+
     def accept(self, raw: Mapping[str, Any] | bytes) -> InputData:
         values = dict(json.loads(raw) if isinstance(raw, bytes) else raw)
         extra = [key for key in values if key not in self.fields]
