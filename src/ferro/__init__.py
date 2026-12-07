@@ -39,7 +39,7 @@ from .exceptions import (
     UniqueViolationError,
 )
 from .dto import Dto, Read, Update, Write, create_dto
-from .model_input import ModelInput
+from .model_input import ModelInput, ModelUpdate
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
 from .serializers import (
     PlainSerializer,
@@ -641,6 +641,7 @@ __all__ = [
     "create_dto",
     "Dto",
     "ModelInput",
+    "ModelUpdate",
     "FerroError",
     "InterfaceError",
     "OperationalError",

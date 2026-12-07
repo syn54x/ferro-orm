@@ -1,14 +1,17 @@
-"""Model inputs: the class a write DTO resolves to, whose instance is a body a client sent.
+"""Model inputs: the class a write or update DTO resolves to, whose instance is a body a client sent.
 
-`class ArticleDraft(ModelInput[Article])` lists the columns a client may send,
-and `Write(...)` in a model's `__ferro_dtos__` makes the same kind of class. An
-instance holds the keys as sent, after one key check, and its values
-unvalidated; `create_instance()` hands them to the model, which validates the
-whole new row once. The class is a `Mapping`, not a Pydantic model, and gives
-Pydantic its own core schema, so a framework takes it as a route's body.
+`class ArticleDraft(ModelInput[Article])` lists the columns a client may send
+to make a row, and `Write(...)` in a model's `__ferro_dtos__` makes the same
+kind of class; `class ArticleEdit(ModelUpdate[Article])` and `Update(...)` do
+the same for a change to a saved row. An instance holds the keys as sent,
+after one key check, and its values unvalidated; `create_instance()` hands
+them to the model, which validates the whole new row once, and
+`update_instance(row)` applies them to a fetched row through `patch`. The
+class is a `Mapping`, not a Pydantic model, and gives Pydantic its own core
+schema, so a framework takes it as a route's body.
 
 `_ModelBody` holds what a write and an update body share; `ModelInput` is the
-write form.
+write form and `ModelUpdate` the update form.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ from pydantic import AliasChoices, AliasPath, ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_core import SchemaValidator, core_schema
 
-from .dto import Dto, Write, declared_field_refusal, _field_line, _resolve_dto
+from .dto import Dto, Update, Write, declared_field_refusal, _field_line, _resolve_dto
 
 if TYPE_CHECKING:
     from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
@@ -245,10 +248,11 @@ def _declared_dto(
             f"`{_field_line(first, model.model_fields[first])}`."
         )
     columns = tuple(annotations)
+    declaration = Update if _FORMS[form] == "update" else Write
     dto = _resolve_dto(
         name,
         model,
-        Write(lambda *row: tuple(getattr(row[0], column) for column in columns)),
+        declaration(lambda *row: tuple(getattr(row[0], column) for column in columns)),
         where=name,
     )
     for field, annotation in annotations.items():
@@ -371,18 +375,34 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         body = core_schema.model_fields_schema(listed)
         used = _referenced(body, definitions)
         made = handler(core_schema.definitions_schema(body, used) if used else body)
-        return {
-            "title": cls.dto_name,
-            **made,
-            "required": made.get("required", []),
-            "additionalProperties": False,
-        }
+        if cls.dto_kind == "write":
+            return {
+                "title": cls.dto_name,
+                **made,
+                "required": made.get("required", []),
+                "additionalProperties": False,
+            }
+        # A key left out of an update leaves its column alone: nothing is
+        # required, no default stands in for a missing key, and null is
+        # offered only where the column stores it.
+        made.pop("required", None)
+        properties = made["properties"]
+        columns = cls.dto_model.__ferro_columns__
+        for column in cls.dto_columns:
+            key = cls.__ferro_accepted__[column][0]
+            entry = {k: v for k, v in properties[key].items() if k != "default"}
+            properties[key] = (
+                entry if columns[column].nullable else _without_null(entry)
+            )
+        return {"title": cls.dto_name, **made, "additionalProperties": False}
 
     def create_instance(self, **server_values: Any) -> M:
-        """Build an unsaved row from this body and the values only the server knows.
+        """Build an unsaved row from a write body and the values only the server knows.
 
         The model validates the client's values and the server values together,
-        once, in Python mode, as its constructor would.
+        once, in Python mode, as its constructor would. An update body changes
+        a saved row instead, so it refuses this call and names
+        [`update_instance`][ferro.ModelUpdate.update_instance].
 
         Args:
             **server_values: Values for fields the client may not send, by
@@ -396,10 +416,17 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         Raises:
             ValidationError: The model refused a value. It is the model's own
                 error, with a note naming the framework hook that answers it.
-            TypeError: A server value sets a field the client sent, or names
-                no field of the model.
+            TypeError: The body is an update body, or a server value sets a
+                field the client sent or names no field of the model.
         """
         cls = type(self)
+        if cls.dto_kind == "update":
+            raise TypeError(
+                f"{cls.__name__} is an update DTO: apply its body to a fetched row "
+                "with body.update_instance(row) and save the columns it returns; to "
+                "build a new row, declare a Write DTO and call its "
+                "create_instance(**server_values)."
+            )
         model = cls.dto_model
         merged: dict[str, Any] = dict(self._values)
         for field, value in server_values.items():
@@ -426,19 +453,48 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         return cls._validated(lambda: model.model_validate(merged))
 
     def update_instance(self, row: M) -> frozenset[str]:
-        """Refused on a write body, which builds a new row instead.
+        """Apply an update body to a fetched row, as `row.patch(body.as_builtins())`.
+
+        Each sent field is validated once, as an assignment, in Python mode;
+        the model's cross-field rules then run once on the row it makes, and
+        an unsent column is never validated. A `None` clears a nullable
+        column and is refused for one the model declares non-nullable. On
+        any refusal the row is left as it was. A write body builds a new row
+        instead, so it refuses this call and names
+        [`create_instance`][ferro.ModelInput.create_instance].
 
         Args:
-            row: The fetched row an update body would change.
+            row: A row of the DTO's model, or of a subclass of it, such as one
+                fetched with `get`.
+
+        Returns:
+            The names of the fields the client sent, an aliased key under its
+                field's name, fit to pass as `row.save(only=...)`; an empty set
+                for an empty body.
 
         Raises:
-            TypeError: Always, naming `create_instance` and the update DTO.
+            ValidationError: The model refused a value. It is the error
+                [`Model.patch`][ferro.Model.patch] raises, with a note naming
+                the framework hook that answers it.
+            TypeError: The body is a write body, `row` is not a row of the
+                DTO's model, or `patch` refused a sent name.
         """
-        raise TypeError(
-            f"{type(self).__name__} is a write DTO: build a new row with "
-            "body.create_instance(**server_values); to change a row, declare an "
-            "Update DTO and call its update_instance(row)."
-        )
+        cls = type(self)
+        if cls.dto_kind == "write":
+            raise TypeError(
+                f"{cls.__name__} is a write DTO: build a new row with "
+                "body.create_instance(**server_values); to change a row, declare an "
+                "Update DTO and call its update_instance(row)."
+            )
+        model = cls.dto_model
+        if not isinstance(row, model):
+            name = model.__name__
+            article = "an" if name[:1] in "AEIOU" else "a"
+            raise TypeError(
+                f"{cls.__name__} updates {article} {name} row, and got "
+                f"{type(row).__name__}. Pass a row fetched from {name}."
+            )
+        return cls._validated(lambda: row.patch(self.as_builtins()))
 
     def as_builtins(self) -> dict[str, Any]:
         """Return the client's values by field name, before the model validates them.
@@ -487,9 +543,14 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             sent = (
                 f'body["{name}"]' if name in keys else f'body.as_builtins()["{name}"]'
             )
+            validated = (
+                f"apply it with body.update_instance(row) and read row.{name}"
+                if cls.dto_kind == "update"
+                else f"body.create_instance().{name}"
+            )
             raise AttributeError(
                 f"{cls.__name__}.{name} is not validated yet. Read {sent} for the "
-                f"value sent, or body.create_instance().{name} for the validated one.",
+                f"value sent, or {validated} for the validated one.",
                 name=name,
                 obj=self,
             )
@@ -513,6 +574,16 @@ def _place(merged: dict[Any, Any], path: list[str], value: Any) -> None:
     for step in outer:
         merged = merged.setdefault(step, {})
     merged[last] = value
+
+
+def _without_null(entry: dict[str, Any]) -> dict[str, Any]:
+    """A field's JSON schema with its `null` choice taken out."""
+    choices = entry.get("anyOf")
+    if not choices or {"type": "null"} not in choices:
+        return entry
+    rest = [choice for choice in choices if choice != {"type": "null"}]
+    outer = {k: v for k, v in entry.items() if k != "anyOf"}
+    return {**rest[0], **outer} if len(rest) == 1 else {"anyOf": rest, **outer}
 
 
 def _model_fields(
@@ -620,21 +691,70 @@ class ModelInput(_ModelBody[M], metaclass=_ModelInputMeta):
 _FORMS[ModelInput] = "write"
 
 
+class ModelUpdate(_ModelBody[M]):
+    """An update DTO's model input: the columns a client may change on a saved row.
+
+    Declare one with `class ArticleEdit(ModelUpdate[Article])`, listing each
+    column by annotation as the model types it, or take the one an `Update`
+    in the model's `__ferro_dtos__` makes. It is the sibling of
+    [`ModelInput`][ferro.ModelInput], not a subclass of it: a body is built
+    and key-checked the same way, by keyword, by a framework from a route's
+    body parameter or with `pydantic.TypeAdapter`, and
+    [`update_instance`][ferro.ModelUpdate.update_instance] applies it to a
+    fetched row through [`Model.patch`][ferro.Model.patch] and returns the
+    names sent. An update never lists the primary key, a frozen column or a
+    generated column.
+
+    A key the body leaves out leaves its column unchanged, so the class's
+    JSON schema requires nothing, gives no property a default, and admits
+    `null` only for a column that stores it. Reading a listed field as an
+    attribute, `body.title`, raises `AttributeError` naming `body["title"]`
+    and `update_instance`. `dto_kind` is `"update"`.
+
+    To a type checker, the constructor takes any keywords, `(**values: Any)`,
+    since a partial body is the usual one: `ArticleEdit()` and
+    `ArticleEdit(summary=None)` pass, as the key check accepts them, and a
+    value of the wrong type is not flagged; the model refuses it in
+    `update_instance`.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from ferro import ModelUpdate
+
+
+        class PostRetitle(ModelUpdate[Post]):
+            title: str
+
+
+        post = await Post.get(1)
+        await post.save(only=PostRetitle(title="New").update_instance(post))
+        assert (await Post.get(1)).title == "New"
+        ```
+    """
+
+    __slots__ = ()
+
+
+_FORMS[ModelUpdate] = "update"
+
+
 def input_from_dto(dto: Dto) -> type[_ModelBody[Any]]:
-    """Make the model input class of a resolved write DTO.
+    """Make the model input class of a resolved write or update DTO.
 
     It is the class a declared statement writing the model's own annotation
     for each listed column would make, named as the DTO.
 
     Args:
-        dto: The checked record of a write DTO.
+        dto: The checked record of a write or update DTO.
 
     Returns:
-        A `ModelInput[dto.model]` subclass named `dto.name`.
+        A `ModelInput[dto.model]` subclass for a write DTO, or a
+            `ModelUpdate[dto.model]` subclass for an update DTO, named
+            `dto.name`.
 
     Raises:
-        TypeError: The DTO is not a write DTO, or lists a field whose alias
-            no key check can follow.
+        TypeError: The DTO is a read DTO, or lists a field whose alias no key
+            check can follow.
     """
     form = next((f for f, kind in _FORMS.items() if kind == dto.kind), None)
     if form is None:
@@ -662,9 +782,9 @@ def refused_by_model_input(error: BaseException) -> type[_ModelBody[Any]] | None
         error: Any exception.
 
     Returns:
-        The DTO class, for a `ValidationError` that `create_instance` raised;
-            `None` for any other exception, the model's own constructor's
-            included.
+        The DTO class, for a `ValidationError` that `create_instance` or
+            `update_instance` raised; `None` for any other exception, the
+            model's own constructor's and `patch`'s included.
     """
     marked = getattr(error, _MARKER, None)
     return marked if isinstance(marked, _ModelBodyMeta) else None

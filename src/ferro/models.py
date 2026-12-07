@@ -1272,9 +1272,10 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         subclass inherits none of its parent's DTOs.
 
         Returns:
-            A read-only mapping from each DTO's name to its
-                [`Dto`][ferro.Dto], in declaration order; empty when the class
-                declares none.
+            A read-only mapping from each DTO's name to what `create_dto`
+                makes of it, in declaration order: a read DTO's
+                [`Dto`][ferro.Dto], or a write or update DTO's model input
+                class. Empty when the class declares none.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -1292,7 +1293,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
 
             assert list(Article.dtos()) == ["ArticleRead", "ArticleUpdate"]
-            assert Article.dtos()["ArticleUpdate"].columns == ("title",)
+            assert Article.dtos()["ArticleUpdate"].dto_columns == ("title",)
             assert Author.dtos() == {}
             ```
         """

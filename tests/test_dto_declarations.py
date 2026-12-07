@@ -18,6 +18,7 @@ from ferro import (
     ManyToMany,
     Model,
     ModelInput,
+    ModelUpdate,
     Read,
     Relation,
     Reverse,
@@ -110,6 +111,7 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
 
     dtos = Article.dtos()
     write = dtos["ArticleWrite"]
+    update = dtos["ArticleUpdate"]
 
     assert isinstance(dtos, MappingProxyType)
     assert list(dtos) == list(_DECLARED)
@@ -120,7 +122,15 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
         write.dto_model,
         write.dto_columns,
     ) == ("ArticleWrite", "write", Article, ("id", "title", "body"))
-    assert [(name, dto) for name, dto in dtos.items() if name != "ArticleWrite"] == [
+    assert issubclass(update, ModelUpdate)
+    assert not issubclass(update, ModelInput)
+    assert (
+        update.dto_name,
+        update.dto_kind,
+        update.dto_model,
+        update.dto_columns,
+    ) == ("ArticleUpdate", "update", Article, ("title", "body"))
+    assert [(name, dto) for name, dto in dtos.items() if isinstance(dto, Dto)] == [
         (
             "ArticlePublicRead",
             Dto(
@@ -139,19 +149,10 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
                 columns=("id", "title", "word_count"),
             ),
         ),
-        (
-            "ArticleUpdate",
-            Dto(
-                name="ArticleUpdate",
-                kind="update",
-                model=Article,
-                columns=("title", "body"),
-            ),
-        ),
     ]
-    assert repr(dtos["ArticleUpdate"]) == (
-        "Dto(name='ArticleUpdate', kind='update', model=Article, "
-        "columns=('title', 'body'))"
+    assert repr(dtos["ArticlePublicRead"]) == (
+        "Dto(name='ArticlePublicRead', kind='read', model=Article, "
+        "columns=('id', 'title'))"
     )
 
 
@@ -196,7 +197,7 @@ def test_each_kind_lists_what_the_table_allows(make, wrapper, columns):
 
 
 def _columns(made: Any) -> tuple[str, ...]:
-    """A read or update DTO's columns, or a write DTO's model input's."""
+    """A read DTO's columns, or a write or update DTO's model input's."""
     return made.dto_columns if isinstance(made, type) else made.columns
 
 
@@ -353,9 +354,11 @@ def test_a_refused_declaration_leaves_the_registry_and_a_corrected_class_defines
     Article = _simple_article(
         {"ArticleUpdate": Update(lambda article: (article.title,))}
     )
-    assert Article.dtos()["ArticleUpdate"].columns == ("title",)
+    assert Article.dtos()["ArticleUpdate"].dto_columns == ("title",)
     assert REGISTRY.models()[Article.__ferro_identity__] is Article
 
 
 def test_the_dto_names_are_exported():
-    assert {"Read", "Write", "Update", "create_dto", "Dto"} <= set(ferro.__all__)
+    assert {"Read", "Write", "Update", "create_dto", "Dto", "ModelUpdate"} <= set(
+        ferro.__all__
+    )
