@@ -98,3 +98,80 @@ async def test_reader_rows_are_filled_by_the_core_and_dump_as_the_model(db_url):
         assert VALIDATOR_RUNS == []
         with pytest.raises(Exception, match="frozen"):
             row.name = "changed"
+
+
+@pytest.mark.asyncio
+async def test_a_nested_forward_reader_is_loaded_in_one_statement_and_filled_by_the_core(db_url):
+    """PROTOTYPE proof (#1099)."""
+    from ferro import Field, Forward, Relation
+
+    class Author(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        name: str
+        role: Role
+        email: str
+
+        @field_validator("name")
+        @classmethod
+        def count(cls, value: str) -> str:
+            VALIDATOR_RUNS.append(value)
+            return value
+
+    class Article(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        author_id: int | None = Field(default=None, foreign_key=Author)
+
+        author: Relation[Author | None] = Forward("author_id")
+
+    await ferro.connect(db_url, auto_migrate=True, identity_map=False)
+    sent: list[str] = []
+    async with ferro.engines.session():
+        ada = Author(name="Ada", role=Role.ADMIN, email="ada@example.com")
+        await ada.save()
+        await Article(title="one", author_id=ada.id).save()
+        await Article(title="two").save()
+
+        AuthorRead = make_reader("AuthorRead", Author, ("id", "name", "role"))
+        ArticleRead = make_reader(
+            "ArticleRead", Article, ("id", "title"), nested={"author": AuthorRead}
+        )
+        VALIDATOR_RUNS.clear()
+
+        import logging
+
+        class Tap(logging.Handler):
+            def emit(self, record):
+                sent.append(record.getMessage())
+
+        logger = logging.getLogger("ferro.sql")
+        handler = Tap()
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            rows = await (
+                ArticleRead.where(lambda article: article.id > 0)
+                .order_by(lambda article: article.id)
+                .all()
+            )
+        finally:
+            logger.removeHandler(handler)
+
+    assert len(sent) == 1 and "LEFT JOIN" in sent[0], sent
+    assert '"email"' not in sent[0]
+    one, two = rows
+    assert type(one) is ArticleRead
+    assert list(one.__dict__) == ["id", "title", "author"]
+    assert type(one.author) is AuthorRead
+    assert one.author.__dict__ == {"id": ada.id, "name": "Ada", "role": Role.ADMIN}
+    assert type(one.author.role) is Role
+    assert one.author.__pydantic_extra__ is None
+    assert one.author.__pydantic_fields_set__ == {"id", "name", "role"}
+    assert two.author is None
+    assert one.model_dump(mode="json") == {
+        "id": one.id,
+        "title": "one",
+        "author": {"id": ada.id, "name": "Ada", "role": "admin"},
+    }
+    assert two.model_dump() == {"id": two.id, "title": "two", "author": None}
+    assert VALIDATOR_RUNS == []
