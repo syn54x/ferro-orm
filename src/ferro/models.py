@@ -959,7 +959,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
         Returns:
             The names sent, fit to pass as `save(only=...)`. An empty mapping
-            returns an empty set and validates nothing.
+                returns an empty set and validates nothing.
 
         Raises:
             InstanceNotLoaded: The instance is unloaded; load it with
