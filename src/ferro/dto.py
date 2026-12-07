@@ -4,8 +4,9 @@ A model lists its read, write and update DTOs as `Read`, `Write` or `Update`
 around a lambda that names columns. `create_dto` checks one declaration and
 raises every refusal; the metaclass calls it once per entry of a class's own
 `__ferro_dtos__`, so a declared DTO and a made one pass the same checks. A
-write DTO resolves to a model input class (`ferro.model_input`), and a class
-declared on `ModelInput` runs the same checks through `_resolve_dto`.
+write or update DTO resolves to a model input class (`ferro.model_input`), and
+a class declared on `ModelInput` or `ModelUpdate` runs the same checks through
+`_resolve_dto`.
 
 `declared_field_refusal` is the one comparison of a field a developer
 declares on a DTO class with the field it must match.
@@ -29,6 +30,7 @@ from typing import (
     Union,
     get_args,
     cast,
+    final,
     get_origin,
     overload,
 )
@@ -43,7 +45,7 @@ from .columns import retired_clause
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
-    from .model_input import ModelInput
+    from .model_input import ModelInput, ModelUpdate
     from .models import Model
 
 FERRO_DTOS = "__ferro_dtos__"
@@ -134,7 +136,9 @@ class Update(_Declaration):
 
     An update DTO may not list the primary key, a frozen field, any column
     of a model whose `model_config` sets `frozen=True`, or a generated
-    column, since an update never changes any of them.
+    column, since an update never changes any of them. It resolves to a
+    [`ModelUpdate`][ferro.ModelUpdate]: a class whose instance is a change a
+    client sent.
 
     Args:
         columns: A lambda over the model, its parameter named after the
@@ -150,7 +154,7 @@ class Update(_Declaration):
         edit = create_dto(
             "PostEdit", Post, Update(lambda post: (post.title, post.published))
         )
-        assert (edit.kind, edit.columns) == ("update", ("title", "published"))
+        assert (edit.dto_kind, edit.dto_columns) == ("update", ("title", "published"))
         ```
     """
 
@@ -158,14 +162,15 @@ class Update(_Declaration):
     """Always `"update"`: the DTO carries a change to a row."""
 
 
+@final
 @dataclass(frozen=True)
 class Dto:
     """One resolved DTO: its name, its kind, its model and the columns it lists.
 
-    [`Model.dtos`][ferro.Model.dtos] returns one for each read or update
-    entry of the model's `__ferro_dtos__`, and [`create_dto`][ferro.create_dto]
-    returns one for a read or update declaration of your own. A write DTO
-    resolves to a model input class instead.
+    [`Model.dtos`][ferro.Model.dtos] returns one for each read entry of the
+    model's `__ferro_dtos__`, and [`create_dto`][ferro.create_dto] returns one
+    for a read declaration of your own. A write or update DTO resolves to a
+    model input class instead.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -276,10 +281,14 @@ def create_dto(
     name: str, model: type[Model], declaration: Write
 ) -> type[ModelInput[Any]]: ...
 @overload
-def create_dto(name: str, model: type[Model], declaration: Read | Update) -> Dto: ...
+def create_dto(
+    name: str, model: type[Model], declaration: Update
+) -> type[ModelUpdate[Any]]: ...
+@overload
+def create_dto(name: str, model: type[Model], declaration: Read) -> Dto: ...
 def create_dto(
     name: str, model: type[Model], declaration: Read | Write | Update
-) -> Dto | type[ModelInput[Any]]:
+) -> Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]:
     """Make one DTO of a model, checked as a declared one is.
 
     Use it for a model you cannot edit, such as one from a shared package.
@@ -292,19 +301,20 @@ def create_dto(
             [`Update`][ferro.Update] around a lambda naming the columns.
 
     Returns:
-        The model input of a `Write`, a class named `name` that subclasses
-            [`ModelInput`][ferro.ModelInput]`[model]` and whose instance is a
-            body a client sent, or the [`Dto`][ferro.Dto] record of a `Read` or
-            an `Update`. Either gives the columns in the order the model
-            declares them.
+        The model input of a `Write` or an `Update`, a class named `name`
+            that subclasses [`ModelInput`][ferro.ModelInput]`[model]` or
+            [`ModelUpdate`][ferro.ModelUpdate]`[model]` and whose instance is
+            a body a client sent, or the [`Dto`][ferro.Dto] record of a
+            `Read`. Each gives the columns in the order the model declares
+            them.
 
     Raises:
         TypeError: The name is not an identifier or is one the model's own
             `__ferro_dtos__` declares, the declaration is not a `Read`,
             `Write` or `Update`, its lambda does more than name columns, it
-            lists something its kind may not carry, or a write DTO lists a
-            field whose alias no key check can follow. The message names the
-            DTO, the column and the fix.
+            lists something its kind may not carry, or a write or update DTO
+            lists a field whose alias no key check can follow. The message
+            names the DTO, the column and the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -316,11 +326,11 @@ def create_dto(
         ```
     """
     dto = _resolve_dto(name, model, declaration)
-    if dto.kind == "write":
-        from .model_input import input_from_dto
+    if dto.kind == "read":
+        return dto
+    from .model_input import input_from_dto
 
-        return cast("type[ModelInput[Any]]", input_from_dto(dto))
-    return dto
+    return cast("type[ModelInput[Any]] | type[ModelUpdate[Any]]", input_from_dto(dto))
 
 
 def _resolve_dto(
@@ -390,7 +400,9 @@ def _resolve_dto(
     )
 
 
-def declared_dtos(model: type[Model]) -> Mapping[str, Dto | type[ModelInput[Any]]]:
+def declared_dtos(
+    model: type[Model],
+) -> Mapping[str, Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]]:
     """Resolve each entry of `model`'s own `__ferro_dtos__` through `create_dto`.
 
     Args:
