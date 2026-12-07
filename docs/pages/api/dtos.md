@@ -21,3 +21,7 @@ A DTO lists its model's own columns only. Anything else it names is refused with
 ::: ferro.create_dto
 
 ::: ferro.Dto
+
+::: ferro.ModelInput
+    options:
+      inherited_members: [create_instance, update_instance, as_builtins]
