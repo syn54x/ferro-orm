@@ -307,3 +307,28 @@ def test_the_type_checker_still_refuses_an_unknown_attribute():
     assert [(int(line.split(":")[1]), line.split("[")[1].split("]")[0]) for line in lines] == [
         (10, "unresolved-attribute")
     ], found.stdout
+
+
+# 9. A model refusal raised through a body carries a note and a marker.
+NOTE = (
+    "IcArticleDraft refused this body. To answer it as the framework's validation "
+    "response, call ferro.rest.fastapi.install(app) on FastAPI, or add FerroPlugin() "
+    "from ferro.rest.litestar to your Litestar app."
+)
+
+
+def test_a_refusal_through_a_body_is_marked_and_noted():
+    refused_by_model_input = getattr(
+        _module("ferro.model_input"), "refused_by_model_input", lambda error: None
+    )
+    with pytest.raises(ValidationError) as through_body:
+        IcArticleDraft(title=5, body="b").create_instance(owner_id=9)
+    with pytest.raises(ValidationError) as plain:
+        IcArticle(title=5, body="b", owner_id=9)
+    assert getattr(through_body.value, "__notes__", None) == [NOTE]
+    assert refused_by_model_input(through_body.value) is IcArticleDraft
+    assert through_body.value.errors() == plain.value.errors()
+    assert type(through_body.value) is type(plain.value)
+    assert not getattr(plain.value, "__notes__", None)
+    assert refused_by_model_input(plain.value) is None
+    assert refused_by_model_input(ValueError("x")) is None
