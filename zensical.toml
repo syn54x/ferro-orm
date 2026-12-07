@@ -62,6 +62,7 @@ nav = [
   { "Reference" = [
     { "Python API" = [
       { "Model" = "api/model.md" },
+      { "Read, Write, Update and create_dto" = "api/dtos.md" },
       { "Field, FerroField and DbType" = "api/fields.md" },
       { "Query" = "api/queries.md" },
       { "Field, Forward, Reverse, ManyToMany and Relation" = "api/relationships.md" },

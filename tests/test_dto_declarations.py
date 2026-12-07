@@ -113,7 +113,12 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
     assert list(dtos.items()) == [
         (
             "ArticlePublicRead",
-            Dto(name="ArticlePublicRead", kind="read", model=Article, columns=("id", "title")),
+            Dto(
+                name="ArticlePublicRead",
+                kind="read",
+                model=Article,
+                columns=("id", "title"),
+            ),
         ),
         (
             "ArticleAdminRead",
@@ -135,7 +140,12 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
         ),
         (
             "ArticleUpdate",
-            Dto(name="ArticleUpdate", kind="update", model=Article, columns=("title", "body")),
+            Dto(
+                name="ArticleUpdate",
+                kind="update",
+                model=Article,
+                columns=("title", "body"),
+            ),
         ),
     ]
     assert repr(dtos["ArticleUpdate"]) == (
@@ -161,7 +171,9 @@ def test_create_dto_makes_a_dto_the_model_does_not_list():
 
     made = create_dto("ArticleSummary", Article, Read(lambda article: (article.id,)))
 
-    assert made == Dto(name="ArticleSummary", kind="read", model=Article, columns=("id",))
+    assert made == Dto(
+        name="ArticleSummary", kind="read", model=Article, columns=("id",)
+    )
     assert list(Article.dtos()) == list(_DECLARED)
 
 
@@ -182,7 +194,7 @@ def test_each_kind_lists_what_the_table_allows(make, wrapper, columns):
     assert create_dto("ArticleMade", make(), wrapper).columns == columns
 
 
-def _simple_article(dtos: Any) -> type[Model]:
+def _simple_article(dtos: Any) -> Any:
     class Article(Model):
         __ferro_dtos__ = dtos
 
@@ -279,9 +291,7 @@ def test_a_malformed_declaration_names_where_and_the_fix(declared, where, fix):
     assert fix in str(refusal.value)
 
 
-@pytest.mark.parametrize(
-    "value", [3, "article.id"], ids=["int", "str"]
-)
+@pytest.mark.parametrize("value", [3, "article.id"], ids=["int", "str"])
 def test_a_wrapper_refuses_what_is_not_a_lambda_when_built(value):
     with pytest.raises(TypeError) as refusal:
         Read(value)
@@ -306,7 +316,9 @@ def test_create_dto_refuses_a_name_the_model_declares():
 def test_create_dto_checks_its_name_and_declaration():
     Article = _article()
 
-    with pytest.raises(TypeError, match=r"^create_dto\('not a name', Article, \.\.\.\) "):
+    with pytest.raises(
+        TypeError, match=r"^create_dto\('not a name', Article, \.\.\.\) "
+    ):
         create_dto("not a name", Article, Read(lambda article: (article.id,)))
     with pytest.raises(TypeError, match=r"wrap the lambda in Read, Write or Update"):
         create_dto("ArticleRead", Article, lambda article: (article.id,))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
@@ -332,7 +344,9 @@ def test_a_refused_declaration_leaves_the_registry_and_a_corrected_class_defines
         _simple_article({"ArticleUpdate": Update(lambda article: (article.id,))})
 
     assert REGISTRY.snapshot() == before
-    Article = _simple_article({"ArticleUpdate": Update(lambda article: (article.title,))})
+    Article = _simple_article(
+        {"ArticleUpdate": Update(lambda article: (article.title,))}
+    )
     assert Article.dtos()["ArticleUpdate"].columns == ("title",)
     assert REGISTRY.models()[Article.__ferro_identity__] is Article
 

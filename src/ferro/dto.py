@@ -395,8 +395,7 @@ def _listed_names(where: str, declaration: _Declaration, row: str) -> list[str]:
             )
         if item._column in names:
             raise TypeError(
-                f"{where} has a lambda that lists {item!r} twice: list each "
-                "column once"
+                f"{where} has a lambda that lists {item!r} twice: list each column once"
             )
         names.append(item._column)
     return names
