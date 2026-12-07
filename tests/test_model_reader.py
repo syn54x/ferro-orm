@@ -393,6 +393,7 @@ async def test_a_reader_selects_only_its_columns_and_filters_on_any(db_url):
         ).all.sql()
 
     select_list, where = rendered.sql.split(" WHERE ", 1)
+    assert select_list.count(" AS ") == 2
     assert '"id"' in select_list and '"title"' in select_list
     assert "is_draft" not in select_list and "body" not in select_list
     assert "is_draft" in where
