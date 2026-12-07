@@ -23,7 +23,7 @@ class GuideNote(Model):
     title: str
 
 
-WIRED = False  # the proposed change, not yet made: no session per request
+WIRED = True  # the proposed change: session per request
 
 
 def _fastapi_app():
