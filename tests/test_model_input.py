@@ -110,7 +110,9 @@ def test_a_route_body_and_a_hand_bound_body_create_the_same_row(framework):
     by_hand = create.accept({"title": "t", "body": "b"})
 
     assert response.status_code in (200, 201), response.text
-    assert response.json()["sent"] == by_hand.as_builtins() == {"title": "t", "body": "b"}
+    assert (
+        response.json()["sent"] == by_hand.as_builtins() == {"title": "t", "body": "b"}
+    )
     constructed = SeamArticle(title="t", body="b", owner_id=9)
     assert by_hand.create_instance(owner_id=9) == constructed
     assert response.json()["row"] == constructed.model_dump()
@@ -151,3 +153,107 @@ def test_the_wrong_method_for_the_kind_is_refused_naming_the_fix():
         create.update_instance(SeamArticle(id=1, title="old"))
     with pytest.raises(TypeError, match="update_instance"):
         update.create_instance()
+
+
+# Taylor, 2026-12-07: "Yes, narrow story 46 and simplify both". A model input
+# validates in Python mode, as FastAPI does: create_instance merges the
+# client's values with the server values and calls model_validate once.
+
+import datetime as _dt
+
+from pydantic import BaseModel as _BaseModel
+from pydantic import PrivateAttr as _PrivateAttr
+from pydantic import SecretStr as _SecretStr
+from pydantic import field_serializer as _field_serializer
+from pydantic import field_validator, model_validator
+
+AT = _dt.datetime(2026, 3, 1, 15, 0, tzinfo=_dt.UTC)
+NUMBER = "4111111111111111"
+SEEN: list = []
+
+
+class MaskedCard(_BaseModel):
+    number: str
+
+    @_field_serializer("number")
+    def _mask(self, value):
+        return "****" + value[-4:]
+
+
+class SeamRow(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    at: _dt.datetime | None = Field(default=None, strict=True)
+    token: _SecretStr | None = None
+    card: MaskedCard | None = None
+    owner_id: int = Field(default=0, alias="ownerId")
+    _note: str = _PrivateAttr(default="n")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _shout(cls, data):
+        SEEN.append(("before", dict(data)))
+        return {**data, "title": data["title"].upper()}
+
+    @field_validator("owner_id")
+    @classmethod
+    def _sees(cls, value, info):
+        SEEN.append(("owner_id", dict(info.data)))
+        return value
+
+
+def _row_input(*fields):
+    module = importlib.import_module("ferro.model_input")
+    return module.ModelInput(SeamRow, "write", fields)
+
+
+def _state(instance):
+    return (
+        instance.model_dump(),
+        instance.__pydantic_fields_set__,
+        instance.__pydantic_private__,
+        instance.__pydantic_extra__,
+    )
+
+
+@pytest.mark.parametrize("raw", [b'{"title": "t"}', {"title": "t"}])
+def test_create_instance_validates_the_merged_row_once_as_the_constructor_does(raw):
+    server = {
+        "at": AT,
+        "token": _SecretStr("s3cret"),
+        "card": MaskedCard(number=NUMBER),
+        "owner_id": 9,
+    }
+    SEEN.clear()
+    try:
+        got = _row_input("title").accept(raw).create_instance(**server)
+    except ValidationError as error:
+        got = error
+    seen = list(SEEN)
+    SEEN.clear()
+    built = SeamRow(
+        title="t",
+        at=AT,
+        token=_SecretStr("s3cret"),
+        card=MaskedCard(number=NUMBER),
+        ownerId=9,
+    )
+
+    assert not isinstance(got, ValidationError), got
+    assert seen == SEEN
+    assert len([kind for kind, _ in seen if kind == "before"]) == 1
+    assert got == built
+    assert _state(got) == _state(built)
+    assert got.token.get_secret_value() == "s3cret"
+    assert got.card.number == NUMBER
+
+
+def test_a_strict_column_sent_as_json_text_is_refused_as_fastapi_refuses_it():
+    data = _row_input("title", "at").accept(
+        b'{"title": "t", "at": "2026-03-01T15:00:00Z"}'
+    )
+
+    with pytest.raises(ValidationError) as refused:
+        data.create_instance()
+
+    assert refused.value.errors()[0]["type"] == "datetime_type"
