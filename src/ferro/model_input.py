@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from pydantic import ValidationError
 
+M = TypeVar("M")
 
-class InputData:
+
+class InputData(Generic[M]):
     """A body bound to a model input, after the key check."""
 
     def __init__(self, model_input: ModelInput, values: dict[str, Any]) -> None:
@@ -46,11 +48,27 @@ class InputData:
 class ModelInput:
     """The resolved form of a write or update DTO: the keys a client may send."""
 
-    def __init__(self, model: type, kind: str, fields: tuple[str, ...]) -> None:
+    def __init__(
+        self, model: type, kind: str, fields: tuple[str, ...], name: str | None = None
+    ) -> None:
         self.model = model
         self.kind = kind
         self.fields = frozenset(fields)
-        self.name = f"{model.__name__}{'Create' if kind == 'write' else 'Update'}"
+        self.name = name or f"{model.__name__}{'Create' if kind == 'write' else 'Update'}"
+
+    def json_schema(self) -> dict[str, Any]:
+        """The model's own JSON schema cut to the listed properties (stub of #1101's)."""
+        schema = self.model.model_json_schema()
+        props = {k: v for k, v in schema["properties"].items() if k in self.fields}
+        cut: dict[str, Any] = {"properties": props, "title": self.name, "type": "object"}
+        required = [k for k in schema.get("required", []) if k in self.fields]
+        if required:
+            cut["required"] = required
+        text = json.dumps(props)
+        defs = {k: v for k, v in schema.get("$defs", {}).items() if f'/{k}"' in text}
+        if defs:
+            cut["$defs"] = defs
+        return cut
 
     def accept(self, raw: Mapping[str, Any] | bytes) -> InputData:
         values = dict(json.loads(raw) if isinstance(raw, bytes) else raw)
