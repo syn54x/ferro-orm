@@ -18,7 +18,6 @@ from enum import StrEnum
 from types import SimpleNamespace
 
 import pytest
-from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
@@ -139,7 +138,6 @@ async def test_patch_title_then_save_names_only_title(db_url, statement_records)
         (update,) = [r.sql for r in statement_records if r.sql.startswith("UPDATE")]
         assert _set_columns(update) == ["title"]
         assert not [r for r in statement_records if r.sql.startswith("INSERT")]
-
 
 
 def test_a_two_field_model_validator_sees_the_whole_row():
@@ -618,8 +616,6 @@ def test_a_core_schema_patch_cannot_read_is_refused_naming_the_node_it_found():
     assert wrapped.title == "old"
 
 
-
-
 def test_an_after_model_validator_sees_the_stored_extras_in_a_patch():
     seen = []
 
@@ -957,4 +953,3 @@ def test_a_recorded_snapshot_with_a_column_named_patch_still_builds(recwarn):
     assert sorted(models.Ledger.model_fields) == ["id", "patch"]
     assert models.Ledger(id=1, patch=7).patch == 7
     assert not [w for w in recwarn if "patch" in str(w.message)]
-

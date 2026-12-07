@@ -82,6 +82,12 @@ A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary
 
 A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
 
+### `patch` is a model method
+
+Every model now has [`patch`][ferro.Model.patch], which applies a partial update. A field named `patch` would hide the method, so a model with one is refused when Python defines the class.
+
+A model with a field named `patch` raises `TypeError: Release.patch: patch is the method that applies a partial update and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="patch"` so that your next migration renames the column and keeps its values.
+
 ### A nested dump of an unloaded instance lists its key
 
 Through `0.30`, a model that nested an unloaded instance (a forward relation nothing loaded), or a `TypeAdapter` or response model that dumped one, raised `PydanticSerializationError`. It now returns the key alone, `{'id': 1}`, and raises nothing. The instance's own `model_dump()` and `model_dump_json()` still raise `InstanceNotLoaded`.
