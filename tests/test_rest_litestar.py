@@ -388,3 +388,22 @@ def test_one_dto_on_two_routes_is_one_component_and_starts():
 def test_create_instance_refusal_is_a_plain_validation_error_by_hand():
     with pytest.raises(ValidationError):
         LsArticleCreate(title=5).create_instance()
+
+
+def test_the_plugin_recognises_the_refusal_by_the_model_inputs_marker_alone():
+    """A refusal whose traceback was dropped is still a model input's refusal."""
+    import asyncio
+
+    from litestar import Litestar, post
+
+    @post("/threaded", signature_namespace={"LsArticleCreate": LsArticleCreate})
+    async def threaded(data: LsArticleCreate) -> None:
+        try:
+            await asyncio.to_thread(data.create_instance, id=7)
+        except ValidationError as error:
+            raise error.with_traceback(None)
+
+    with _client(Litestar([threaded], plugins=[_plugin()])) as client:
+        response = client.post("/threaded", json={"title": 5})
+    assert response.status_code == 400, response.text
+    assert response.json()["extra"] == [{"message": "Input should be a valid string", "key": "title"}]
