@@ -12,9 +12,12 @@ class Article(Model):
     body: str
 
 
-class ArticleRead(ModelReader, of=Article):
+class ArticleRead(ModelReader[Article]):
     id: int
     title: str
+
+
+assert_type(ArticleRead.dto_columns, tuple[str, ...])
 
 
 async def reads() -> list[ArticleRead]:

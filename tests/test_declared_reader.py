@@ -1,6 +1,6 @@
 """PROTOTYPE proof (#1100): a declared reader class is the reader the one builder makes.
 
-Claim: `class ArticleRead(ModelReader, of=Article)` with annotated fields is,
+Claim: `class ArticleRead(ModelReader[Article])` with annotated fields is,
 at run time, the reader `make_reader` builds for the same columns (same
 metaclass, same field definitions, same schema, same rows), and to the
 repo's pinned `ty` a fetch through it returns it and a list fetch a list of it.
@@ -32,7 +32,7 @@ def cleanup():
 def _declare(model):
     try:
 
-        class ArticleRead(ModelReader, of=model):
+        class ArticleRead(ModelReader[model]):
             id: int
             title: str
 
@@ -52,6 +52,8 @@ async def test_a_declared_reader_is_the_reader_the_builder_makes(db_url):
     built = make_reader("ArticleRead", Article, ("id", "title"))
 
     assert issubclass(ArticleRead, ModelReader)
+    assert ArticleRead.dto_model is Article and ArticleRead.dto_columns == ("id", "title")
+    assert ArticleRead.__name__ == "ArticleRead"
     assert type(ArticleRead) is type(built)
     assert ArticleRead.__ferro_reader_columns__ == built.__ferro_reader_columns__
     assert {n: repr(f) for n, f in ArticleRead.model_fields.items()} == {
@@ -66,6 +68,18 @@ async def test_a_declared_reader_is_the_reader_the_builder_makes(db_url):
         [twin] = await built.where(lambda article: article.body == "x").all()
     assert type(row) is ArticleRead
     assert row.model_dump() == twin.model_dump() == {"id": 1, "title": "Hello"}
+
+
+def test_a_field_declared_differently_is_refused_with_the_line_to_write():
+    class Article(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    with pytest.raises(TypeError, match="write `id: int`"):
+
+        class ArticleRead(ModelReader[Article]):
+            id: int | None
+            title: str
 
 
 def test_a_declared_reader_is_a_real_type_to_ty():
