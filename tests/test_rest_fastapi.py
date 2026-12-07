@@ -258,3 +258,50 @@ def test_a_clash_is_refused_at_startup_when_the_app_has_its_own_lifespan():
     with pytest.raises(TypeError, match="RestArticleCreate"):
         with TestClient(_app([], extra=own_lifespan)):
             pass
+
+
+def _own_handler(app, body):
+    from fastapi.responses import JSONResponse
+
+    async def teapot(request, error):
+        return JSONResponse({"own": True}, status_code=418)
+
+    app.add_exception_handler(ValidationError, teapot)
+
+
+def test_install_delegates_every_other_validation_error_to_the_apps_own_handler():
+    with _client(_app([], extra=_own_handler)) as client:
+        assert client.post("/own-error").status_code == 418
+        assert client.post("/articles/own-error", json={"title": "t"}).status_code == 418
+        refused = client.post("/articles", json={"title": "t", "is_admin": True})
+    assert refused.status_code == 422
+    assert refused.json()["detail"][0]["loc"] == ["body", "is_admin"]
+
+
+def test_a_validation_error_handler_added_after_install_is_refused_at_startup():
+    app = _app([])
+    _own_handler(app, None)
+    with pytest.raises(TypeError, match=r"before ferro\.rest\.fastapi\.install\(app\)"):
+        with _client(app):
+            pass
+
+
+def test_a_lifespan_set_after_install_is_refused_on_the_first_body_request():
+    from contextlib import asynccontextmanager
+
+    app = _app([])
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+
+    app.router.lifespan_context = lifespan
+    with _client(app) as client:
+        with pytest.raises(RuntimeError, match=r"install\(app\) last"):
+            client.post("/articles", json={"title": "t"})
+
+
+def test_an_app_served_without_its_lifespan_is_refused_naming_the_fix():
+    client = _client(_app([]))
+    with pytest.raises(RuntimeError, match=r"with TestClient\(app\)"):
+        client.post("/articles", json={"title": "t"})
