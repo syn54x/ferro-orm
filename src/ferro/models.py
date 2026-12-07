@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from enum import Enum
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,6 +18,7 @@ from typing import (
 if TYPE_CHECKING:
     from .checks import Check
     from .columns import ColumnSpec, RelationSpec, ReverseSpec
+    from .dto import Dto
     from .query import Predicate, ProjectedQuery, RowSelector
     from .rowsecurity import RowSecurity
     from .session import Session
@@ -438,6 +440,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     #: Each generated column (ADR-0058) and the columns its expression reads,
     #: refreshed at the same compile choke point.
     __ferro_generated__: ClassVar[dict[str, frozenset[str]]] = {}
+    #: The class's own DTOs, resolved from its ``__ferro_dtos__`` at definition.
+    __ferro_dto_map__: ClassVar[Mapping[str, "Dto"]] = MappingProxyType({})
     _enum_fields: ClassVar[dict[str, type[Enum]]] = {}
     #: Field → ``(kind, convert)``: the conversion hydration applies to each
     #: non-null decoded value (an enum class, or a secret type's wrapper).
@@ -1110,6 +1114,41 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             ```
         """
         return Query(cls, session=session).select(*selectors)
+
+    @classmethod
+    def dtos(cls) -> Mapping[str, "Dto"]:
+        """Return the DTOs this model declares in its own `__ferro_dtos__`.
+
+        Each entry is resolved through [`create_dto`][ferro.create_dto] when
+        the class is defined, so a refused one stops the class there. A
+        subclass inherits none of its parent's DTOs.
+
+        Returns:
+            A read-only mapping from each DTO's name to its
+                [`Dto`][ferro.Dto], in declaration order; empty when the class
+                declares none.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from ferro import Field, Model, Read, Update
+
+
+            class Article(Model):
+                __ferro_dtos__ = {
+                    "ArticleRead": Read(lambda article: (article.id, article.title)),
+                    "ArticleUpdate": Update(lambda article: (article.title,)),
+                }
+
+                id: int | None = Field(default=None, primary_key=True)
+                title: str
+
+
+            assert list(Article.dtos()) == ["ArticleRead", "ArticleUpdate"]
+            assert Article.dtos()["ArticleUpdate"].columns == ("title",)
+            assert Author.dtos() == {}
+            ```
+        """
+        return cls.__ferro_dto_map__
 
     @classmethod
     def using(cls, name: str) -> "ModelConnection[Self]":
