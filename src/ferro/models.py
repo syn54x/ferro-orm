@@ -865,10 +865,6 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     def patch(self, sent: Mapping[str, Any]) -> frozenset[str]:
         """Prototype: apply a partial update (carried over from the PR #1055 branch)."""
         from pydantic import ValidationError as _VE  # noqa: F401
-
-        return self._apply_patch(sent)
-
-    def _apply_patch(self, sent: Any, *, json_mode: bool = False) -> frozenset[str]:
         from ._patch import validate_patch
 
         _unloaded.require_loaded(self)
@@ -884,11 +880,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             if name in self.__dict__
         }
         validated = validate_patch(
-            model_cls,
-            stored,
-            values,
-            extra=self.__pydantic_extra__,
-            json_mode=json_mode,
+            model_cls, stored, values, extra=self.__pydantic_extra__
         )
         for name, value in validated.items():
             self.__dict__[name] = value
