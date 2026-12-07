@@ -422,12 +422,10 @@ async def test_a_reader_pages_after_a_key(db_url):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         await _three_articles(Article)
-        page = await (
-            ArticlePublicRead.where(lambda article: article.id > 0)
-            .order_by(lambda article: article.id)
-            .after((1,))
-            .all()
+        by_key = ArticlePublicRead.where(lambda article: article.id > 0).order_by(
+            lambda article: article.id
         )
+        page = await by_key.after((1,)).all()
 
     assert [type(row) for row in page] == [ArticlePublicRead, ArticlePublicRead]
     assert [row.id for row in page] == [2, 3]

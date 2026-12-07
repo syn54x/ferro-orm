@@ -1998,7 +1998,7 @@ class ProjectedQuery(Query[T]):
             assert by_views.position_of(top) == (1843, 1)
             ```
         """
-        if isinstance(row, (Row, self._record_cls)):
+        if isinstance(row, Row):
             self._assert_position_order_keys()
             return tuple(
                 self._read_projected_order_value(row, entry)
@@ -2055,7 +2055,8 @@ class ProjectedQuery(Query[T]):
         if self._before is not None:
             records.reverse()
         if self._record_cls is not Row:
-            return records
+            # A model reader's rows, a plain list, which the reader types.
+            return cast("Rows[Row]", records)
         return _ROWS_OF_ROW._wrap(records)
 
     @terminal
