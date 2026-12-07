@@ -13,6 +13,11 @@ is rebuilt:
   it runs the model's `@model_validator`s once, in Pydantic's order (wrap,
   before, the sent fields, after), on the whole resulting row.
 
+A refusal reports only what the caller sent. An error located at a sent
+field keeps its own input; any other, such as a model validator's at the
+row, carries the sent mapping as its input, never the merged row, so a
+route that returns `error.errors()` sends no column the client did not.
+
 Pydantic does not promise the layout of a core schema. A node this module
 does not expect raises `TypeError` naming what it found, and
 `tests/test_patch_grid.py` pins the mechanism on the Pydantic floor and the
@@ -73,22 +78,27 @@ def validate_patch(
 
     Raises:
         ValidationError: A sent field or a model validator refuses the row;
-            every sent field refused is named, with its own error.
+            every sent field refused is named, with its own error. An
+            error at a sent field keeps its own input; any other carries
+            `dict(sent)`, so no unsent column leaves in a refusal.
         TypeError: The model's core schema has a layout this module does
             not read; the message names the node it found.
     """
     validated = model_cls.__new__(model_cls)
-    _validator(model_cls).validate_python(
-        {**stored, **sent},
-        self_instance=validated,
-        context={
-            _PATCH: (
-                dict(stored),
-                frozenset(sent),
-                None if extra is None else dict(extra),
-            )
-        },
-    )
+    try:
+        _validator(model_cls).validate_python(
+            {**stored, **sent},
+            self_instance=validated,
+            context={
+                _PATCH: (
+                    dict(stored),
+                    frozenset(sent),
+                    None if extra is None else dict(extra),
+                )
+            },
+        )
+    except ValidationError as refused:
+        raise _rebuilt(refused.title, [refused], sent) from None
     return {name: validated.__dict__[name] for name in sent}
 
 
@@ -151,7 +161,7 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
             except ValidationError as refused:
                 refusals.append(refused)
         if refusals:
-            raise _merged(title, refusals)
+            raise _rebuilt(title, refusals)
         return row, extra, set(sent)
 
     inner: Any = core_schema.with_info_plain_validator_function(assign_sent)
@@ -161,10 +171,18 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
     return SchemaValidator(inner, config)
 
 
-def _merged(title: str, refusals: list[ValidationError]) -> ValidationError:
-    """One refusal naming every refused sent field, each error with its type, message and context."""
-    if len(refusals) == 1:
-        return refusals[0]
+def _rebuilt(
+    title: str,
+    refusals: list[ValidationError],
+    sent: Mapping[str, Any] | None = None,
+) -> ValidationError:
+    """One refusal holding every error of `refusals`, each with its type, loc, message and context.
+
+    With `sent`, each error's input is cut to what the caller sent: an
+    error located at a sent field keeps its input, part of that field's
+    value, and any other (a model validator's, at the row) carries the
+    sent mapping in place of the merged row.
+    """
     line_errors: list[Any] = []
     for refused in refusals:
         for error in refused.errors(include_url=False):
@@ -175,7 +193,11 @@ def _merged(title: str, refusals: list[ValidationError]) -> ValidationError:
                 # as it did; the context rides along as the error's own.
                 kind = PydanticCustomError(kind, error["msg"], context)
                 context = None
-            line = {"type": kind, "loc": error["loc"], "input": error["input"]}
+            loc = error["loc"]
+            given = error["input"]
+            if sent is not None and not (loc and loc[0] in sent):
+                given = dict(sent)
+            line = {"type": kind, "loc": loc, "input": given}
             if context is not None:
                 line["ctx"] = context
             line_errors.append(line)
