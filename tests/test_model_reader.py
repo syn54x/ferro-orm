@@ -432,6 +432,71 @@ async def test_a_reader_pages_after_a_key(db_url):
 
 
 @pytest.mark.asyncio
+async def test_a_reader_pages_from_its_own_rows(db_url):
+    Article = _article()
+    ArticlePublicRead = Article.dtos()["ArticlePublicRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await _three_articles(Article)
+        by_title = (
+            ArticlePublicRead.where(lambda article: article.id > 0)
+            .order_by(lambda article: article.title)
+            .order_by(lambda article: article.id)
+        )
+        first = await by_title.limit(1).all()
+        rest = await by_title.after(first[-1]).all()
+        earlier = await by_title.before(rest[-1]).all()
+
+    assert by_title.position_of(first[-1]) == ("Again", 3)
+    assert [row.title for row in first] == ["Again"]
+    assert [type(row) for row in rest] == [ArticlePublicRead, ArticlePublicRead]
+    assert [row.title for row in rest] == ["Draft", "Hello"]
+    assert [row.title for row in earlier] == ["Again", "Draft"]
+
+
+@pytest.mark.asyncio
+async def test_paging_from_a_reader_row_without_an_order_key_names_the_fix(db_url):
+    Article = _article()
+    ArticlePublicRead = Article.dtos()["ArticlePublicRead"]
+    ArticleTitle = create_dto(
+        "ArticleTitle", Article, Read(lambda article: (article.title,))
+    )
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await _three_articles(Article)
+        by_body = (
+            ArticlePublicRead.where(lambda article: article.id > 0)
+            .order_by(lambda article: article.body)
+            .order_by(lambda article: article.id)
+        )
+        [row, *_] = await by_body.all()
+        by_key = ArticleTitle.where(lambda article: article.id > 0).order_by(
+            lambda article: article.id
+        )
+        [keyless, *_] = await by_key.all()
+
+    for query, held, missing, row_name in (
+        (by_body, row, "body", "article"),
+        (by_key, keyless, "id", "article"),
+    ):
+        for call in (
+            lambda: query.after(held),
+            lambda: query.before(held),
+            lambda: query.position_of(held),
+        ):
+            with pytest.raises(ValueError) as refused:
+                call()
+            message = str(refused.value)
+            assert (
+                f"{type(held).__name__} does not list {row_name}.{missing}" in message
+            )
+            assert (
+                f"list {row_name}.{missing} in {type(held).__name__}'s Read lambda, "
+                "or pass the position tuple"
+            ) in message
+
+
+@pytest.mark.asyncio
 async def test_a_row_the_validator_now_refuses_still_reads(db_url):
     Article = _article()
     ArticlePublicRead = Article.dtos()["ArticlePublicRead"]

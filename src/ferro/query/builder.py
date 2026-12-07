@@ -1184,6 +1184,10 @@ class Query(Generic[T]):
                         f"aggregate order key {entry.column!r}"
                     )
 
+    def _is_own_row(self, value: object) -> bool:
+        """Whether `value` is a row this query returns, so `position_of` can read it."""
+        return isinstance(value, self.model_cls)
+
     def position_of(self, row: T) -> tuple[Any, ...]:
         """Read an instance's values for this query's sort keys.
 
@@ -1247,11 +1251,11 @@ class Query(Generic[T]):
                     f"(one per order_by key), got {len(position)}"
                 )
             bound = position
-        elif isinstance(position, (self.model_cls, Row)):
+        elif self._is_own_row(position):
             bound = self.position_of(position)
         else:
             raise TypeError(
-                f"{op}() expected a position tuple or a model instance, "
+                f"{op}() expected a position tuple or a row this query returns, "
                 f"got {type(position).__name__}"
             )
         pk = getattr(self.model_cls, "__ferro_pk__", None)
@@ -1272,8 +1276,9 @@ class Query(Generic[T]):
         [Keyset (cursor) pagination](../howto/pagination.md#keyset-cursor-pagination).
 
         Args:
-            position: An instance of the queried model, or the tuple of its
-                sort-key values that
+            position: A row this query returns (an instance of the queried
+                model, or the record a projected query or a model reader
+                returns), or the tuple of its sort-key values that
                 [`position_of`][ferro.query.builder.Query.position_of]
                 returns. Any value but the primary key's may be `None`.
 
@@ -1281,8 +1286,8 @@ class Query(Generic[T]):
             A new query that starts after `position`.
 
         Raises:
-            TypeError: `position` is neither a tuple nor an instance of the
-                queried model.
+            TypeError: `position` is neither a tuple nor a row this query
+                returns.
             ValueError: The sort keys do not include the primary key, the
                 tuple has the wrong length, its primary key value is `None`,
                 or `offset()` or `before()` is already set.
@@ -1312,8 +1317,9 @@ class Query(Generic[T]):
         [`after`][ferro.query.builder.Query.after].
 
         Args:
-            position: An instance of the queried model, or the tuple of its
-                sort-key values that
+            position: A row this query returns (an instance of the queried
+                model, or the record a projected query or a model reader
+                returns), or the tuple of its sort-key values that
                 [`position_of`][ferro.query.builder.Query.position_of]
                 returns. Any value but the primary key's may be `None`.
 
@@ -1321,8 +1327,8 @@ class Query(Generic[T]):
             A new query that ends before `position`.
 
         Raises:
-            TypeError: `position` is neither a tuple nor an instance of the
-                queried model.
+            TypeError: `position` is neither a tuple nor a row this query
+                returns.
             ValueError: The sort keys do not include the primary key, the
                 tuple has the wrong length, its primary key value is `None`,
                 or `offset()` or `after()` is already set.
@@ -1743,6 +1749,10 @@ class ProjectedQuery(Query[T]):
                     "after the select()."
                 )
 
+    def _is_own_row(self, value: object) -> bool:
+        """Whether `value` is a record this query returns, or an instance of its model."""
+        return isinstance(value, (self._record_cls, self.model_cls))
+
     def _records_of(self, record_cls: type) -> Self:
         """Clone the query to return instances of a model reader in place of `Row`."""
         new = self._clone()
@@ -1974,22 +1984,23 @@ class ProjectedQuery(Query[T]):
         """Read a record's values for this query's sort keys.
 
         Every sort key must be among the selected fields, under its own name
-        or an output name. Otherwise build the tuple yourself for `after()`
-        or `before()`.
+        or an output name; for a model reader's row, among the columns the
+        reader lists. Otherwise build the tuple yourself for `after()` or
+        `before()`.
 
         Args:
-            row: A record this query returned, or an instance of the queried
-                model.
+            row: A record this query returned (a [`Row`][ferro.query.Row],
+                or a model reader's row), or an instance of the queried model.
 
         Returns:
             One value per sort key, in the order the keys were added.
 
         Raises:
-            TypeError: `row` is neither a [`Row`][ferro.query.Row] nor an
+            TypeError: `row` is neither a record this query returns nor an
                 instance of the queried model.
-            ValueError: A sort key is not selected, the sort keys do not
-                include the primary key, or a key reaches into a relation the
-                instance does not have loaded.
+            ValueError: A sort key is not selected or not listed by the
+                reader, the sort keys do not include the primary key, or a key
+                reaches into a relation the instance does not have loaded.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -1998,7 +2009,7 @@ class ProjectedQuery(Query[T]):
             assert by_views.position_of(top) == (1843, 1)
             ```
         """
-        if isinstance(row, Row):
+        if isinstance(row, Row) or isinstance(row, self._record_cls):
             self._assert_position_order_keys()
             return tuple(
                 self._read_projected_order_value(row, entry)
@@ -2018,8 +2029,19 @@ class ProjectedQuery(Query[T]):
                 name_match = field.name
         return name_match
 
-    def _read_projected_order_value(self, row: Row, entry: OrderByEntry) -> Any:
+    def _read_projected_order_value(self, row: Any, entry: OrderByEntry) -> Any:
         name = self._projected_name_for_order_key(entry)
+        if name is None and self._record_cls is not Row:
+            reader = self._record_cls.__name__
+            dotted = ".".join(
+                (_snake(self.model_cls.__name__), *entry.path, entry.column)
+            )
+            raise ValueError(
+                f"position_of() cannot read order key {dotted} from a {reader} "
+                f"row: {reader} does not list {dotted}. Fix it: list {dotted} "
+                f"in {reader}'s Read lambda, or pass the position tuple to "
+                "after() or before()"
+            )
         if name is None:
             dotted = _dotted_order_key(entry)
             raise ValueError(
