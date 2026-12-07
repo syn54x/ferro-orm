@@ -590,3 +590,34 @@ def test_a_bare_model_annotation_passes_pyright_strict():
     assert '"generalDiagnostics"' in result.stdout, result.stderr
     assert "reportMissingTypeArgument" not in result.stdout, result.stdout
     assert "reportArgumentType" not in result.stdout, result.stdout
+
+
+def test_a_declared_model_input_is_built_by_typed_keywords():
+    """A declared write DTO's constructor takes its fields as typed keywords,
+    `create_instance()` returns the model, a `**` of `dict[str, Any]` passes,
+    and `body.title` types as the field (the known limit: only the run time
+    refuses it)."""
+    result = _run_ty(FIXTURES / "good_model_input.py")
+    assert result.returncode == 0, (
+        f"model input constructions must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_a_model_input_misuse_fails_the_type_checker():
+    """`title=5`, a misspelt key, a declared key left out and `body.nope`
+    are each flagged, on their own lines."""
+    result = _run_ty(FIXTURES / "bad_model_input.py")
+    assert result.returncode != 0, "bad_model_input.py must fail ty"
+    found = sorted(
+        (int(line.split(":")[1]), line.split("error[")[1].split("]")[0])
+        for line in result.stdout.splitlines()
+        if "bad_model_input.py:" in line and "error[" in line
+    )
+    assert found == [
+        (20, "invalid-argument-type"),
+        (21, "missing-argument"),
+        (21, "unknown-argument"),
+        (22, "missing-argument"),
+        (23, "unresolved-attribute"),
+    ], result.stdout
