@@ -19,7 +19,7 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, dataclass_transform, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler
-from pydantic import GetJsonSchemaHandler
+from pydantic import GetJsonSchemaHandler, ValidationError
 from pydantic_core import SchemaValidator, core_schema
 
 M = TypeVar("M")
@@ -128,7 +128,17 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
         """Build an unsaved row: the model validates client and server values once."""
         model = type(self).__ferro_model__
         server = {_validation_key(model, n): v for n, v in server_values.items()}
-        return model.model_validate({**self._values, **server})
+        try:
+            return model.model_validate({**self._values, **server})
+        except ValidationError as error:
+            setattr(error, "_ferro_model_input", type(self))  # read by refused_by_model_input
+            error.add_note(
+                f"{type(self).__name__} refused this body. To answer it as the "
+                "framework's validation response, call ferro.rest.fastapi.install(app) "
+                "on FastAPI, or add FerroPlugin() from ferro.rest.litestar to your "
+                "Litestar app."
+            )
+            raise
 
     # Hidden from the type checker, or every misspelt attribute would read as Any.
     if not TYPE_CHECKING:
@@ -160,3 +170,8 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._values!r})"
+
+
+def refused_by_model_input(error: BaseException) -> type[ModelInput[Any]] | None:
+    """The model input whose body the model refused, or None for any other error."""
+    return getattr(error, "_ferro_model_input", None)
