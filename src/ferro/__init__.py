@@ -40,6 +40,7 @@ from .exceptions import (
 )
 from .dto import Dto, Read, Update, Write, create_dto
 from .model_input import ModelInput, ModelUpdate
+from .reader import ModelReader
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
 from .serializers import (
     PlainSerializer,
@@ -642,6 +643,7 @@ __all__ = [
     "Dto",
     "ModelInput",
     "ModelUpdate",
+    "ModelReader",
     "FerroError",
     "InterfaceError",
     "OperationalError",

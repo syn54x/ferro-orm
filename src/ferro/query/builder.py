@@ -1717,6 +1717,8 @@ class ProjectedQuery(Query[T]):
         self.__dict__.update(source._clone().__dict__)
         # Immutable, so chained clones share it safely.
         self._projection: tuple[_ProjectedField, ...] = fields
+        # The class the core fills each record as: `Row`, or a model reader.
+        self._record_cls: type = Row
         for field in fields:
             if field.path:
                 self._joins.setdefault(field.path, "inner")
@@ -1740,6 +1742,12 @@ class ProjectedQuery(Query[T]):
                     "Project it as a group key, or sort by an output field "
                     "after the select()."
                 )
+
+    def _records_of(self, record_cls: type) -> Self:
+        """Clone the query to return instances of a model reader in place of `Row`."""
+        new = self._clone()
+        new._record_cls = record_cls
+        return new
 
     def _has_aggregate(self) -> bool:
         """True when this is an AGGREGATE PROJECTION (GLOSSARY.md): at least
@@ -1990,7 +1998,7 @@ class ProjectedQuery(Query[T]):
             assert by_views.position_of(top) == (1843, 1)
             ```
         """
-        if isinstance(row, Row):
+        if isinstance(row, (Row, self._record_cls)):
             self._assert_position_order_keys()
             return tuple(
                 self._read_projected_order_value(row, entry)
@@ -2040,12 +2048,14 @@ class ProjectedQuery(Query[T]):
             self.model_cls,
             compiled.wire_json,
             route,
-            record_cls=Row,
+            record_cls=self._record_cls,
             hop_classes=compiled.hop_classes,
             secret_values=compiled.secret_values,
         )
         if self._before is not None:
             records.reverse()
+        if self._record_cls is not Row:
+            return records
         return _ROWS_OF_ROW._wrap(records)
 
     @terminal
