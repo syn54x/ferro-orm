@@ -631,3 +631,14 @@ def test_a_model_input_misuse_fails_the_type_checker():
         (22, "missing-argument"),
         (23, "unresolved-attribute"),
     ], result.stdout
+
+
+def test_model_dtos_types_each_entry_as_what_it_resolves_to():
+    """`Model.dtos()[name]` is a read DTO's `Dto` or a write or update DTO's
+    model input class, and a caller narrows it with `isinstance` and
+    `issubclass` before reading `dto_columns` or building a body."""
+    result = _run_ty(FIXTURES / "good_model_dtos.py")
+    assert result.returncode == 0, (
+        f"Model.dtos() entries must type-check once narrowed:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
