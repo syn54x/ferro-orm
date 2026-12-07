@@ -186,7 +186,9 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
         return row
 
     @classmethod
-    async def get_or_none(cls, pk: Any, *, session: Session | None = None) -> Self | None:
+    async def get_or_none(
+        cls, pk: Any, *, session: Session | None = None
+    ) -> Self | None:
         """Fetch one row by primary key, or `None` when no row has it.
 
         Args:

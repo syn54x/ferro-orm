@@ -136,7 +136,9 @@ async def test_reader_rows_are_filled_by_the_core_and_dump_as_the_model(db_url):
         SpecimenRead = create_dto(
             "SpecimenRead",
             Specimen,
-            Read(lambda specimen: tuple(getattr(specimen, c) for c in reversed(listed))),
+            Read(
+                lambda specimen: tuple(getattr(specimen, c) for c in reversed(listed))
+            ),
         )
         [full] = await Specimen.all()
         VALIDATOR_RUNS.clear()
@@ -152,8 +154,12 @@ async def test_reader_rows_are_filled_by_the_core_and_dump_as_the_model(db_url):
     assert row.__pydantic_fields_set__ == set(listed)
     assert type(row.role) is Role and type(row.shade) is Shade
     assert row.model_dump() == full.model_dump(include=set(listed))
-    assert row.model_dump(mode="json") == full.model_dump(mode="json", include=set(listed))
-    assert row.model_dump(by_alias=True) == full.model_dump(by_alias=True, include=set(listed))
+    assert row.model_dump(mode="json") == full.model_dump(
+        mode="json", include=set(listed)
+    )
+    assert row.model_dump(by_alias=True) == full.model_dump(
+        by_alias=True, include=set(listed)
+    )
     assert row.model_dump_json() == full.model_dump_json(include=set(listed))
     assert VALIDATOR_RUNS == []
 
@@ -192,7 +198,9 @@ async def test_every_column_kind_dumps_as_the_model_dumps_it(db_url):
     await ferro.connect(db_url, auto_migrate=True, identity_map=False)
     async with ferro.engines.session():
         await Kinds(
-            aware_at=datetime.datetime(2024, 3, 15, 13, 45, 30, 123456, tzinfo=datetime.UTC),
+            aware_at=datetime.datetime(
+                2024, 3, 15, 13, 45, 30, 123456, tzinfo=datetime.UTC
+            ),
             naive_at=datetime.datetime(2024, 3, 15, 13, 45, 30, 123456),
             day=datetime.date(2024, 3, 15),
             opens_at=datetime.time(9, 30, 15, 250000),
@@ -214,7 +222,9 @@ async def test_every_column_kind_dumps_as_the_model_dumps_it(db_url):
         [kinds] = await Kinds.all()
         [blob] = await Blob.all()
 
-        cases = [(Kinds, kinds, column) for column in Kinds.model_fields if column != "id"]
+        cases = [
+            (Kinds, kinds, column) for column in Kinds.model_fields if column != "id"
+        ]
         cases.append((Blob, blob, "data"))
         for model, full, column in cases:
             reader = create_dto(
@@ -231,7 +241,9 @@ async def test_every_column_kind_dumps_as_the_model_dumps_it(db_url):
             assert row.model_dump(by_alias=True) == full.model_dump(
                 by_alias=True, include=include
             ), column
-            assert row.model_dump_json() == full.model_dump_json(include=include), column
+            assert row.model_dump_json() == full.model_dump_json(include=include), (
+                column
+            )
 
     assert kinds.note is None
 
@@ -347,11 +359,13 @@ async def test_a_reader_reads_through_every_entry_point(db_url, tmp_path):
         missing = await ArticlePublicRead.get_or_none(99)
         every = await ArticlePublicRead.all()
         first = (
-            await ArticlePublicRead.where(lambda article: article.is_draft == False)
+            await ArticlePublicRead.where(lambda article: article.is_draft == False)  # noqa: E712
             .order_by(lambda article: article.id, "desc")
             .first()
         )
-        counted = await ArticlePublicRead.where(lambda article: article.is_draft == True).count()
+        counted = await ArticlePublicRead.where(
+            lambda article: article.is_draft == True  # noqa: E712
+        ).count()
         exists = await ArticlePublicRead.where(lambda article: article.id > 2).exists()
         with pytest.raises(ModelDoesNotExist) as raised:
             await ArticlePublicRead.get(99)
@@ -360,9 +374,11 @@ async def test_a_reader_reads_through_every_entry_point(db_url, tmp_path):
         archived = await ArticlePublicRead.using("archive").all()
         archived_one = await ArticlePublicRead.using("archive").get(1)
         archived_none = await ArticlePublicRead.using("archive").get_or_none(2)
-        archived_where = await ArticlePublicRead.using("archive").where(
-            lambda article: article.body == "archived"
-        ).all()
+        archived_where = (
+            await ArticlePublicRead.using("archive")
+            .where(lambda article: article.body == "archived")
+            .all()
+        )
 
     assert type(got) is ArticlePublicRead
     assert got.model_dump() == {"id": 1, "title": "Hello"}
@@ -389,7 +405,7 @@ async def test_a_reader_selects_only_its_columns_and_filters_on_any(db_url):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         rendered = await ArticlePublicRead.where(
-            lambda article: article.is_draft == False
+            lambda article: article.is_draft == False  # noqa: E712
         ).all.sql()
 
     select_list, where = rendered.sql.split(" WHERE ", 1)
@@ -477,7 +493,9 @@ async def test_a_reader_row_is_frozen(db_url):
 async def test_writing_a_reader_row_is_refused_naming_the_model_fetch(db_url):
     Article = _article()
     ArticlePublicRead = Article.dtos()["ArticlePublicRead"]
-    ArticleTitle = create_dto("ArticleTitle", Article, Read(lambda article: (article.title,)))
+    ArticleTitle = create_dto(
+        "ArticleTitle", Article, Read(lambda article: (article.title,))
+    )
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         await _three_articles(Article)
@@ -574,7 +592,9 @@ def test_a_read_only_column_is_refused_for_a_reader_and_resolves_for_a_body(make
     with pytest.raises(TypeError) as made:
         create_dto("ArticleRead", Article, Read(lambda post: (post.token,)))
     message = str(made.value)
-    assert message.startswith("create_dto('ArticleRead', Article, ...) lists post.token")
+    assert message.startswith(
+        "create_dto('ArticleRead', Article, ...) lists post.token"
+    )
     assert fix.format(row="post") in message
 
     with pytest.raises(TypeError) as declared:
@@ -583,7 +603,9 @@ def test_a_read_only_column_is_refused_for_a_reader_and_resolves_for_a_body(make
             __ferro_dtos__ = {"ArticleRead": Read(lambda article: (article.token,))}
 
     message = str(declared.value)
-    assert message.startswith("Declared.__ferro_dtos__['ArticleRead'] lists article.token")
+    assert message.startswith(
+        "Declared.__ferro_dtos__['ArticleRead'] lists article.token"
+    )
     assert fix.format(row="article") in message
 
     assert create_dto("ArticleWrite", Article, Write(lambda article: (article.token,)))
@@ -600,7 +622,9 @@ async def test_readers_change_neither_the_registry_nor_a_migration(db_url):
     before = dict(REGISTRY.models())
 
     create_dto("ArticleOne", Article, Read(lambda article: (article.id,)))
-    create_dto("ArticleTwo", Article, Read(lambda article: (article.title, article.body)))
+    create_dto(
+        "ArticleTwo", Article, Read(lambda article: (article.title, article.body))
+    )
     report = await ferro.migrate(destructive=True)
 
     assert dict(REGISTRY.models()) == before

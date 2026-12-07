@@ -18,7 +18,9 @@ def facts(reader: type[ModelReader[Article]]) -> None:
     assert_type(reader.dto_name, str)
 
 
-made = create_dto("ArticleRead", Article, Read(lambda article: (article.id, article.title)))
+made = create_dto(
+    "ArticleRead", Article, Read(lambda article: (article.id, article.title))
+)
 assert_type(made, type[ModelReader[Any]])
 assert_type(made.dto_columns, tuple[str, ...])
 assert_type(made.dto_name, str)
