@@ -33,7 +33,7 @@ from pydantic import AliasChoices, AliasPath, ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_core import SchemaValidator, core_schema
 
-from .dto import Dto, Write, declared_field_refusal, resolve_dto
+from .dto import Dto, Write, declared_field_refusal, field_line, resolve_dto
 
 if TYPE_CHECKING:
     from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
@@ -237,8 +237,8 @@ def _declared_dto(
         first = next((f for f in model.model_fields if f != key), key)
         raise TypeError(
             f"{name} lists no column: declare each column it takes by annotation, "
-            f"written as {model.__name__} declares it, such as `"
-            f"{_first_line(model, first)}`."
+            f"written as {model.__name__} declares it, such as "
+            f"`{field_line(first, model.model_fields[first])}`."
         )
     columns = tuple(annotations)
     dto = resolve_dto(
@@ -263,19 +263,6 @@ def _declared_dto(
         if refusal is not None:
             raise TypeError(refusal)
     return dto
-
-
-def _first_line(model: type[Model], field: str) -> str:
-    """The line a declared class writes for `field`, as the refusal shows it."""
-    refusal = declared_field_refusal(
-        "",
-        field,
-        FieldInfo.from_annotation(object),
-        model.model_fields[field],
-        source="",
-    )
-    assert refusal is not None
-    return refusal.rsplit("Write `", 1)[1].removesuffix("`.")
 
 
 def _refuse_not_a_column(name: str, key: str, model: type[Model], what: str) -> None:

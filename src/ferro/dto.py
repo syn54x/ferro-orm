@@ -569,7 +569,7 @@ def declared_field_refusal(
         `None` when the two match, else the refusal, which ends with the
         line to write in place of the declared field.
     """
-    line = f"Write `{field}: {_annotation_text(expected)}`."
+    line = f"Write `{field_line(field, expected)}`."
     if _carries_option(declared):
         return (
             f"{where} carries an option or a default; {source} holds the "
@@ -581,6 +581,19 @@ def declared_field_refusal(
             f"types it {_annotation_text(expected)}. {line}"
         )
     return None
+
+
+def field_line(field: str, info: FieldInfo) -> str:
+    """The line a DTO class writes for a field, options set aside, as `title: str`.
+
+    Args:
+        field: The field's name.
+        info: The field it restates.
+
+    Returns:
+        Python to paste into the class body.
+    """
+    return f"{field}: {_annotation_text(info)}"
 
 
 def _is_option(piece: Any) -> bool:
