@@ -308,3 +308,16 @@ def test_a_clash_is_refused_at_startup_with_the_apps_own_lifespan():
     with pytest.raises(TypeError, match="RestArticleCreate"):
         with _client(_app(extra=own_lifespan)):
             pass
+
+
+def test_a_422_never_sends_a_server_value():
+    """`create_instance(owner_id=9)` validates the merged row; a missing field's
+    error carries that row as its `input`. The 422 shows what the client sent,
+    as FastAPI's own answer for the same body does."""
+    with _client(_app()) as client:
+        response = client.post("/articles", json={"body": "b"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {"type": "missing", "loc": ["body", "title"], "msg": "Field required", "input": {"body": "b"}}
+    ]
+    assert "owner_id" not in response.text
