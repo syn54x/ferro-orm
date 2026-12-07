@@ -349,15 +349,58 @@ pub fn hydrate_record_instance<'py>(
     {
         let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
         let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+        // PROTOTYPE (#1099): a nested forward reader's columns arrive in the
+        // same row as `<rel>__<col>`, its related key as `<rel>__`. The core
+        // builds the nested reader from them (None when the key is NULL).
+        let nested_attr = record_cls.getattr_opt(pyo3::intern!(py, "__ferro_nested__"))?;
+        let nested: Vec<(String, Bound<'py, PyAny>)> = match nested_attr {
+            Some(n) if !n.is_none() => n
+                .cast::<pyo3::types::PyDict>()?
+                .iter()
+                .map(|(k, v)| Ok((k.extract::<String>()?, v)))
+                .collect::<PyResult<_>>()?,
+            _ => Vec::new(),
+        };
+        let mut own = Vec::new();
+        let mut groups: Vec<(bool, Vec<(String, RustValue)>, FieldConverters<'py>)> = nested
+            .iter()
+            .map(|_| (false, Vec::new(), FieldConverters::new()))
+            .collect();
+        'field: for (col, val) in fields {
+            for (i, (rel, _)) in nested.iter().enumerate() {
+                let prefix = format!("{rel}__");
+                if let Some(rest) = col.strip_prefix(&prefix) {
+                    if rest.is_empty() {
+                        groups[i].0 = !val.into_py_any(py)?.is_none();
+                    } else {
+                        if let Some(c) = converters.get(&col) {
+                            groups[i].2.insert(rest.to_string(), c.clone());
+                        }
+                        groups[i].1.push((rest.to_string(), val));
+                    }
+                    continue 'field;
+                }
+            }
+            own.push((col, val));
+        }
         apply_decoded_fields(
             py,
             record_cls,
             dict,
             &fields_set,
-            fields,
+            own,
             py_col_names,
             converters,
         )?;
+        for ((rel, reader), (present, cols, convs)) in nested.iter().zip(groups) {
+            let value = if present {
+                hydrate_record_instance(py, reader, cols, py_col_names, &convs)?.unbind()
+            } else {
+                py.None()
+            };
+            dict.set_item(rel, value)?;
+            fields_set.add(rel)?;
+        }
         init_handled_slots(py, record_cls, &instance, &fields_set)?;
         return Ok(instance);
     }
