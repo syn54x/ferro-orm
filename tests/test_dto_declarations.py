@@ -182,8 +182,18 @@ def test_each_kind_lists_what_the_table_allows(make, wrapper, columns):
     assert create_dto("ArticleMade", make(), wrapper).columns == columns
 
 
+def _simple_article(dtos: Any) -> type[Model]:
+    class Article(Model):
+        __ferro_dtos__ = dtos
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+
+    return Article
+
+
 def test_a_model_without_a_declaration_and_a_subclass_list_no_dtos():
-    Article = _article(dict(_DECLARED))
+    Article = _simple_article({"ArticleRead": Read(lambda article: (article.id,))})
 
     class Plain(Model):
         id: int | None = Field(default=None, primary_key=True)
@@ -194,7 +204,7 @@ def test_a_model_without_a_declaration_and_a_subclass_list_no_dtos():
     assert Plain.dtos() == {}
     assert Featured.dtos() == {}
     assert Model.dtos() == {}
-    assert list(Article.dtos()) == list(_DECLARED)
+    assert list(Article.dtos()) == ["ArticleRead"]
 
 
 _REMOVE_UPDATE = "remove {row}.{name} from the Update lambda"
@@ -254,7 +264,7 @@ def test_a_refused_listing_names_where_the_column_and_the_fix(make, kind, name, 
         ({"not a name": Read(lambda article: (article.id,))}, "Article.__ferro_dtos__['not a name'] ", "name each DTO with a Python identifier that is not a keyword"),
         ({"class": Read(lambda article: (article.id,))}, "Article.__ferro_dtos__['class'] ", "name each DTO with a Python identifier that is not a keyword"),
         ({"ArticleRead": lambda article: (article.id,)}, "Article.__ferro_dtos__['ArticleRead'] ", "wrap the lambda in Read, Write or Update, as Read(lambda article: (article.id,))"),
-        ({"ArticleRead": Read(lambda article: article.id)}, "Article.__ferro_dtos__['ArticleRead'] ", "return a tuple of columns, as (article.id,) for one"),
+        ({"ArticleRead": Read(lambda article: article.id)}, "Article.__ferro_dtos__['ArticleRead'] ", "return a tuple of columns, as (article.id, article.title), or (article.id,) for one"),
         ({"ArticleRead": Read(lambda article: ())}, "Article.__ferro_dtos__['ArticleRead'] ", "list at least one column"),
         ({"ArticleRead": Read(lambda article: (article.id, article.id))}, "Article.__ferro_dtos__['ArticleRead'] ", "list each column once"),
         ({"ArticleRead": Read(lambda article: (article.title + "x",))}, "Article.__ferro_dtos__['ArticleRead'] ", "list each column bare"),
@@ -275,9 +285,9 @@ def test_a_malformed_declaration_names_where_and_the_fix(declared, where, fix):
 def test_a_wrapper_refuses_what_is_not_a_lambda_when_built(value):
     with pytest.raises(TypeError) as refusal:
         Read(value)
-    assert str(refusal.value).startswith(f"Read({value!r}): ")
-    assert "pass a lambda that lists columns, as Read(lambda article:" in str(
-        refusal.value
+    assert str(refusal.value) == (
+        f"Read({value!r}) needs a lambda that lists columns: pass one, as "
+        "Read(lambda article: (article.id, article.title))"
     )
 
 
@@ -288,8 +298,8 @@ def test_create_dto_refuses_a_name_the_model_declares():
         create_dto("ArticleUpdate", Article, Read(lambda article: (article.id,)))
 
     assert str(refusal.value) == (
-        "create_dto('ArticleUpdate', Article, ...): Article.__ferro_dtos__ "
-        "already declares ArticleUpdate; give this DTO another name"
+        "create_dto('ArticleUpdate', Article, ...) takes the name ArticleUpdate, "
+        "which Article.__ferro_dtos__ already declares: give this DTO another name"
     )
 
 
@@ -319,10 +329,10 @@ def test_a_refused_declaration_leaves_the_registry_and_a_corrected_class_defines
     before = REGISTRY.snapshot()
 
     with pytest.raises(TypeError):
-        _article({"ArticleUpdate": Update(lambda article: (article.id,))})
+        _simple_article({"ArticleUpdate": Update(lambda article: (article.id,))})
 
     assert REGISTRY.snapshot() == before
-    Article = _article({"ArticleUpdate": Update(lambda article: (article.title,))})
+    Article = _simple_article({"ArticleUpdate": Update(lambda article: (article.title,))})
     assert Article.dtos()["ArticleUpdate"].columns == ("title",)
     assert REGISTRY.models()[Article.__ferro_identity__] is Article
 

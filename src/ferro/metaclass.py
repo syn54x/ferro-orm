@@ -40,6 +40,7 @@ from .base import (
     ForwardRelation,
 )
 from .columns import RelationSpec, RetiredField, build_column_specs
+from .dto import declared_dtos
 from .fields import (
     Field,
     Forward,
@@ -102,15 +103,23 @@ def _type_name(annotation: Any) -> str:
     return getattr(annotation, "__name__", None) or repr(annotation)
 
 
-def _refuse_pk_field(name: str, bases: tuple, annotations: dict) -> None:
-    """Refuse a field named `pk`, the primary-key accessor's name on every model."""
-    if "pk" in annotations or any(
-        "pk" in getattr(base, "__pydantic_fields__", ()) for base in bases
-    ):
-        raise TypeError(
-            f"{name}.pk: pk is the primary-key accessor and cannot be a field. "
-            "Rename the field."
-        )
+_RESERVED_FIELDS = {
+    "pk": "the primary-key accessor",
+    "dtos": "the method that returns the model's DTOs",
+}
+"""Each name every model defines, which a field would hide, and what it names."""
+
+
+def _refuse_reserved_field(name: str, bases: tuple, annotations: dict) -> None:
+    """Refuse a field named as something every model defines, such as `pk`."""
+    for field, what in _RESERVED_FIELDS.items():
+        if field in annotations or any(
+            field in getattr(base, "__pydantic_fields__", ()) for base in bases
+        ):
+            raise TypeError(
+                f"{name}.{field}: {field} is {what} and cannot be a field. "
+                "Rename the field."
+            )
 
 
 def _key_type(annotation: Any) -> Any:
@@ -570,7 +579,7 @@ class ModelMetaclass(type(BaseModel)):
         # snapshot cannot rename one: its `pk` column is a field there.
         historical = namespace.get("__ferro_historical__") is True
         if name != "Model" and not historical:
-            _refuse_pk_field(name, bases, annotations)
+            _refuse_reserved_field(name, bases, annotations)
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
@@ -627,6 +636,8 @@ class ModelMetaclass(type(BaseModel)):
             cls.__ferro_query_columns__ = frozenset(cls.__ferro_columns__)
             mcs._register_enum_fields(cls)
             mcs._register_hydration_converters(cls)
+            # Last, so every fact a DTO's checks read is set on the class.
+            cls.__ferro_dto_map__ = declared_dtos(cls)
         except BaseException:
             REGISTRY.restore(before)
             raise

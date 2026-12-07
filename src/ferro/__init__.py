@@ -38,6 +38,7 @@ from .exceptions import (
     OperationalError,
     UniqueViolationError,
 )
+from .dto import Dto, Read, Update, Write, create_dto
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
 from .serializers import (
     PlainSerializer,
@@ -633,6 +634,11 @@ __all__ = [
     "connect",
     "PoolConfig",
     "Model",
+    "Read",
+    "Write",
+    "Update",
+    "create_dto",
+    "Dto",
     "FerroError",
     "InterfaceError",
     "OperationalError",
