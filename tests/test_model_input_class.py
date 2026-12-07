@@ -265,3 +265,45 @@ def test_construction_by_keyword_is_typed():
         (22, "unknown-argument"),
         (23, "missing-argument"),
     ], bad.stdout
+
+
+# 8. Reading a declared field as an attribute is refused naming the fix.
+from ferro.model_input import ModelInput as _ModelInput  # noqa: E402
+
+
+class IcArticleDraft(_ModelInput[IcArticle]):
+    title: str
+    body: str
+
+
+def test_reading_a_field_as_an_attribute_names_the_fix():
+    import copy
+    import pickle
+
+    from pydantic import TypeAdapter
+
+    body = IcArticleDraft(title="Hi", body="b")
+    with pytest.raises(AttributeError) as refused:
+        body.title
+    assert str(refused.value) == (
+        'IcArticleDraft.title is not validated yet. Read body["title"] for the '
+        "value sent, or body.create_instance().title for the validated one."
+    )
+    assert not hasattr(body, "title")
+    with pytest.raises(AttributeError) as other:
+        body.nope
+    assert "is not validated yet" not in str(other.value)
+    # Real attributes and the machinery that probes attributes still work.
+    assert body["title"] == "Hi" and list(body.items()) == [("title", "Hi"), ("body", "b")]
+    for twin in (copy.copy(body), copy.deepcopy(body), pickle.loads(pickle.dumps(body))):
+        assert type(twin) is IcArticleDraft and dict(twin) == dict(body)
+    assert dict(TypeAdapter(IcArticleDraft).validate_python({"title": "Hi"})) == {"title": "Hi"}
+    assert body.create_instance(owner_id=9).title == "Hi!"
+
+
+def test_the_type_checker_still_refuses_an_unknown_attribute():
+    found = _ty("tests/static_fixtures/model_input_attribute.py")
+    lines = [line for line in found.stdout.splitlines() if "model_input_attribute.py:" in line]
+    assert [(int(line.split(":")[1]), line.split("[")[1].split("]")[0]) for line in lines] == [
+        (10, "unresolved-attribute")
+    ], found.stdout
