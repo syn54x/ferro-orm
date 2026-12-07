@@ -78,17 +78,20 @@ def validate_patch(
             not read; the message names the node it found.
     """
     validated = model_cls.__new__(model_cls)
-    _validator(model_cls).validate_python(
-        {**stored, **sent},
-        self_instance=validated,
-        context={
-            _PATCH: (
-                dict(stored),
-                frozenset(sent),
-                None if extra is None else dict(extra),
-            )
-        },
-    )
+    try:
+        _validator(model_cls).validate_python(
+            {**stored, **sent},
+            self_instance=validated,
+            context={
+                _PATCH: (
+                    dict(stored),
+                    frozenset(sent),
+                    None if extra is None else dict(extra),
+                )
+            },
+        )
+    except ValidationError as refused:
+        raise _sent_only(refused, sent) from None
     return {name: validated.__dict__[name] for name in sent}
 
 
@@ -180,3 +183,26 @@ def _merged(title: str, refusals: list[ValidationError]) -> ValidationError:
                 line["ctx"] = context
             line_errors.append(line)
     return ValidationError.from_exception_data(title, line_errors)
+
+
+def _sent_only(refused: ValidationError, sent: Mapping[str, Any]) -> ValidationError:
+    """The refusal with each error's input cut to what the caller sent.
+
+    An error located at a sent field keeps its input, part of that field's
+    value; any other (a model validator's, at the row) gets the sent mapping
+    in place of the merged row, so no unsent column leaves in an error.
+    """
+    line_errors: list[Any] = []
+    for error in refused.errors(include_url=False):
+        kind: Any = error["type"]
+        context = error.get("ctx")
+        if kind not in _STANDARD_ERRORS:
+            kind = PydanticCustomError(kind, error["msg"], context)
+            context = None
+        loc = error["loc"]
+        given = error["input"] if loc and loc[0] in sent else dict(sent)
+        line = {"type": kind, "loc": loc, "input": given}
+        if context is not None:
+            line["ctx"] = context
+        line_errors.append(line)
+    return ValidationError.from_exception_data(refused.title, line_errors)
