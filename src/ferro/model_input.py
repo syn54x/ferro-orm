@@ -16,7 +16,7 @@ from __future__ import annotations
 import inspect
 from abc import ABCMeta
 from collections.abc import Iterator, Mapping
-from typing import Any, ClassVar, Generic, TypeVar, dataclass_transform, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, dataclass_transform, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler
 from pydantic import GetJsonSchemaHandler
@@ -129,6 +129,25 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
         model = type(self).__ferro_model__
         server = {_validation_key(model, n): v for n, v in server_values.items()}
         return model.model_validate({**self._values, **server})
+
+    # Hidden from the type checker, or every misspelt attribute would read as Any.
+    if not TYPE_CHECKING:
+
+        def __getattr__(self, name: str) -> Any:
+            # Called only when normal lookup fails; reads class state only, so copy
+            # and pickle (which probe attributes before _values is set) are safe.
+            cls = type(self)
+            if name in cls.__dict__.get("__ferro_dto_columns__", ()):
+                raise AttributeError(
+                    f"{cls.__name__}.{name} is not validated yet. Read body[{name!r}] "
+                    f"for the value sent, or body.create_instance().{name} for the "
+                    "validated one.".replace("'", '"'),
+                    name=name,
+                    obj=self,
+                )
+            raise AttributeError(
+                f"{cls.__name__!r} object has no attribute {name!r}", name=name, obj=self
+            )
 
     def __getitem__(self, key: str) -> Any:
         return self._values[key]
