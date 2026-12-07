@@ -19,7 +19,7 @@ from abc import ABCMeta
 from collections.abc import Iterator, Mapping
 from typing import Any, ClassVar, Generic, NoReturn, TypeVar, get_args, get_origin
 
-from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler
+from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler, ValidationError
 from pydantic import GetJsonSchemaHandler
 from pydantic_core import SchemaValidator, core_schema
 
@@ -49,6 +49,21 @@ def refuse_without_ferro_plugin(target_type: Any) -> NoReturn:
     # Litestar answers a bare 500 and logs it only in debug mode.
     logging.getLogger("ferro.rest").error(message)
     raise RuntimeError(message)  # not a ValueError: msgspec would make that a 400
+
+
+def _mark(error: ValidationError, cls: type) -> None:
+    """Stub of #1101: mark the model's refusal and note its fix."""
+    setattr(error, "_ferro_model_input", cls)
+    error.add_note(
+        f"{cls.__name__} refused this body. To answer it as the framework's validation "
+        "response, call ferro.rest.fastapi.install(app) on FastAPI, or add FerroPlugin() "
+        "from ferro.rest.litestar to your Litestar app."
+    )
+
+
+def refused_by_model_input(error: BaseException) -> Any:
+    """Stub of #1101: the DTO class whose body the model refused, else None."""
+    return getattr(error, "_ferro_model_input", None)
 
 
 class _ModelInputMeta(ABCMeta):
@@ -147,7 +162,11 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
         """Build an unsaved row: the model validates client and server values once."""
         model = type(self).__ferro_model__
         server = {_validation_key(model, n): v for n, v in server_values.items()}
-        return model.model_validate({**self._values, **server})
+        try:
+            return model.model_validate({**self._values, **server})
+        except ValidationError as error:
+            _mark(error, type(self))
+            raise
 
     def __getitem__(self, key: str) -> Any:
         return self._values[key]

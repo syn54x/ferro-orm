@@ -33,8 +33,7 @@ from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
 from litestar.typing import FieldDefinition
 from pydantic import TypeAdapter, ValidationError
 
-from ferro.model_input import ModelInput, refuse_without_ferro_plugin
-from ferro.rest import raised_by_model_input
+from ferro.model_input import ModelInput, refuse_without_ferro_plugin, refused_by_model_input
 from ferro.rest._openapi import clash_message, input_components, owner_of_body, owner_of_nested
 
 _SCHEMA_FIELDS = {_normalize_key(f.name): f.name for f in fields(Schema)}
@@ -160,7 +159,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
         original = dict(app_config.exception_handlers)
 
         def handle(request: Request, error: Exception) -> Response:
-            if isinstance(error, ValidationError) and raised_by_model_input(error):
+            if isinstance(error, ValidationError) and refused_by_model_input(error) is not None:
                 return create_exception_response(request, _as_litestar_400(request, error))
             for key in (*type(error).__mro__, 500):
                 if key in original:
