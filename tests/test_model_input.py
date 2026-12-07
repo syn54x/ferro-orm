@@ -110,7 +110,9 @@ def test_a_route_body_and_a_hand_bound_body_create_the_same_row(framework):
     by_hand = create.accept({"title": "t", "body": "b"})
 
     assert response.status_code in (200, 201), response.text
-    assert response.json()["sent"] == by_hand.as_builtins() == {"title": "t", "body": "b"}
+    assert (
+        response.json()["sent"] == by_hand.as_builtins() == {"title": "t", "body": "b"}
+    )
     constructed = SeamArticle(title="t", body="b", owner_id=9)
     assert by_hand.create_instance(owner_id=9) == constructed
     assert response.json()["row"] == constructed.model_dump()
@@ -151,3 +153,128 @@ def test_the_wrong_method_for_the_kind_is_refused_naming_the_fix():
         create.update_instance(SeamArticle(id=1, title="old"))
     with pytest.raises(TypeError, match="update_instance"):
         update.create_instance()
+
+
+# Taylor's "B" (2026-12-07): create_instance writes the server values into the
+# JSON body and the model validates the whole row once with
+# model_validate_json; a mapping body goes through model_validate.
+
+import datetime as _dt
+import enum as _enum
+import uuid as _uuid
+
+from pydantic import field_validator, model_validator
+
+AT = _dt.datetime(2026, 3, 1, 15, 0, tzinfo=_dt.UTC)
+TOKEN = _uuid.UUID("12345678-1234-5678-1234-567812345678")
+SEEN: list = []
+
+
+class Tier(_enum.Enum):
+    GOLD = "gold"
+
+
+class SeamEvent(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    at: _dt.datetime = Field(strict=True)
+    token: _uuid.UUID | None = Field(default=None, strict=True)
+    tier: Tier | None = Field(default=None, strict=True)
+    owner_id: int = 0
+
+    @field_validator("owner_id")
+    @classmethod
+    def _sees_earlier_fields(cls, value, info):
+        SEEN.append(dict(info.data))
+        return value
+
+
+class SeamShout(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    owner_id: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _shout(cls, data):
+        SEEN.append(dict(data))
+        return {**data, "title": data["title"].upper()}
+
+
+def _created(data, **server_values):
+    try:
+        return data.create_instance(**server_values)
+    except Exception as error:
+        return error
+
+
+def _input(model, *fields):
+    module = importlib.import_module("ferro.model_input")
+    return module.ModelInput(model, "write", fields)
+
+
+RAW = (
+    b'{"title": "t", "at": "2026-03-01T15:00:00Z",'
+    b' "token": "12345678-1234-5678-1234-567812345678", "tier": "gold"}'
+)
+
+
+def test_json_bytes_and_a_server_value_validate_once_in_json_mode():
+    SEEN.clear()
+    got = _created(
+        _input(SeamEvent, "title", "at", "token", "tier").accept(RAW), owner_id=9
+    )
+    seen = list(SEEN)
+
+    complete = RAW[:-1] + b', "owner_id": 9}'
+    assert got == SeamEvent.model_validate_json(complete)
+    assert got == SeamEvent(title="t", at=AT, token=TOKEN, tier=Tier.GOLD, owner_id=9)
+    assert seen == [
+        {"id": None, "title": "t", "at": AT, "token": TOKEN, "tier": Tier.GOLD}
+    ]
+
+
+def test_a_strict_server_value_is_written_into_the_json_body():
+    got = _created(
+        _input(SeamEvent, "title").accept(b'{"title": "t"}'), at=AT, owner_id=9
+    )
+
+    assert got == SeamEvent(title="t", at=AT, owner_id=9)
+
+
+def test_a_before_model_validator_sees_and_rewrites_the_whole_row():
+    SEEN.clear()
+    got = _created(_input(SeamShout, "title").accept(b'{"title": "t"}'), owner_id=9)
+    seen = list(SEEN)
+
+    assert seen == [{"title": "t", "owner_id": 9}]
+    assert got == SeamShout(title="t", owner_id=9)
+    assert got.title == "T"
+
+
+def test_a_mapping_body_validates_the_merged_row_with_model_validate():
+    SEEN.clear()
+    data = _input(SeamEvent, "title", "at").accept({"title": "t", "at": AT})
+    got = _created(data, owner_id=9)
+    seen = list(SEEN)
+
+    assert got == SeamEvent.model_validate({"title": "t", "at": AT, "owner_id": 9})
+    assert seen == [{"id": None, "title": "t", "at": AT, "token": None, "tier": None}]
+    text = _input(SeamEvent, "title", "at").accept(
+        {"title": "t", "at": "2026-03-01T15:00:00Z"}
+    )
+    refused = _created(text)
+    assert isinstance(refused, ValidationError)
+    assert refused.errors()[0]["type"] == "datetime_type"
+
+
+def test_a_server_value_that_cannot_be_written_as_json_is_refused_naming_the_fix():
+    data = _input(SeamEvent, "title", "at").accept(
+        b'{"title": "t", "at": "2026-03-01T15:00:00Z"}'
+    )
+
+    refused = _created(data, owner_id=object())
+
+    assert isinstance(refused, TypeError), refused
+    assert "owner_id" in str(refused) and "JSON" in str(refused)
+    assert "Fix" in str(refused)
