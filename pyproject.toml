@@ -57,7 +57,7 @@ ci-test = [
     "greenlet>=3.3.1",
     "cyclopts>=5,<6",
     "fastapi>=0.165.1",
-    "httpx>=0.28.1",
+    "httpx2>=2.18.1",
 ]
 docs = [
     "zensical>=0.0.71",
@@ -94,7 +94,7 @@ dev = [
     "cyclopts>=5,<6",
     "griffe-inherited-docstrings>=1.1.4",
     "fastapi>=0.165.1",
-    "httpx>=0.28.1",
+    "httpx2>=2.18.1",
 ]
 
 [tool.pytest.ini_options]

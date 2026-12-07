@@ -160,6 +160,7 @@ SENT = {
 }
 
 
+@pytest.mark.asyncio
 @pytest.mark.backend_matrix
 async def test_an_instance_from_a_body_saves_and_fetches_back_equal(db_url):
     await ferro.connect(db_url, auto_migrate=True)
@@ -269,7 +270,8 @@ def test_a_bad_value_is_refused_with_the_constructors_errors(sent):
     with pytest.raises(ValidationError) as constructed:
         Article(**sent, owner_id=9)
 
-    assert through_body.value.errors() == constructed.value.errors()
+    # A validator's ValueError is a new object each time; compare it as text.
+    assert through_body.value.json() == constructed.value.json()
 
 
 # create_instance validates the merged row once, as the constructor does.
@@ -477,16 +479,33 @@ def test_a_key_is_accepted_exactly_when_the_models_constructor_takes_it(model, k
         assert body.as_builtins() == {"owner_id": 7}
 
 
+class AliasByNameLoose(Model):
+    model_config = ConfigDict(validate_by_name=True, extra="ignore")
+
+    id: int | None = Field(default=None, primary_key=True)
+    owner_id: int = Field(default=0, alias="ownerId")
+
+
 def test_two_keys_of_one_field_give_the_value_the_model_takes():
-    owner_input = create_dto(
+    strict_input = create_dto(
         "AliasByNameInput", AliasByName, Write(lambda row: (row.owner_id,))
     )
+    loose_input = create_dto(
+        "AliasByNameLooseInput", AliasByNameLoose, Write(lambda row: (row.owner_id,))
+    )
 
-    body = owner_input(ownerId=1, owner_id=2)
+    loose = loose_input(ownerId=1, owner_id=2)
+    strict = strict_input(ownerId=1, owner_id=2)
 
-    assert body.as_builtins() == {"owner_id": 1}
-    assert AliasByName(ownerId=1, owner_id=2).owner_id == 1
-    assert body.create_instance().owner_id == 1
+    assert loose.as_builtins() == strict.as_builtins() == {"owner_id": 1}
+    assert AliasByNameLoose(ownerId=1, owner_id=2).owner_id == 1
+    assert loose.create_instance().owner_id == 1
+    # A model that forbids extra keys refuses the second one itself.
+    with pytest.raises(ValidationError) as through_body:
+        strict.create_instance()
+    with pytest.raises(ValidationError) as constructed:
+        AliasByName(ownerId=1, owner_id=2)
+    assert through_body.value.errors() == constructed.value.errors()
 
 
 class Tangled(Model):
@@ -501,15 +520,16 @@ class Tangled(Model):
     [
         (
             "nested",
-            "Tangled.nested is read from the nested path a.b, which no key check "
-            "can follow: drop that alias form from Tangled.nested, or leave nested "
-            "out of {dto} and set it as a server value, create_instance(nested=...).",
+            "Tangled.nested, which Tangled reads from the nested path a.b, and no "
+            "key check can follow a nested path: drop that alias form from "
+            "Tangled.nested, or leave nested out of {dto} and set it as a server "
+            "value, create_instance(nested=...).",
         ),
         (
             "shared",
-            "Tangled.shared is read from the key 'title', which Tangled.title "
-            "reads too, so no key check can tell them apart: drop that alias form "
-            "from Tangled.shared, or leave shared out of {dto} and set it as a "
+            "Tangled.shared, which Tangled reads from the key 'title', as it reads "
+            "Tangled.title, so no key check can tell them apart: drop that alias "
+            "form from Tangled.shared, or leave shared out of {dto} and set it as a "
             "server value, create_instance(shared=...).",
         ),
     ],
@@ -518,7 +538,9 @@ def test_an_alias_no_key_check_can_honour_is_refused_when_the_dto_is_made(field,
     with pytest.raises(TypeError) as declared:
         _declared("TangledDraft", Tangled, {field: int})
     with pytest.raises(TypeError) as made:
-        create_dto("TangledMade", Tangled, Write(eval(f"lambda tangled: (tangled.{field},)")))
+        create_dto(
+            "TangledMade", Tangled, Write(eval(f"lambda tangled: (tangled.{field},)"))
+        )
 
     assert str(declared.value) == f"TangledDraft lists {fix.format(dto='TangledDraft')}"
     assert str(made.value) == f"TangledMade lists {fix.format(dto='TangledMade')}"
@@ -801,7 +823,9 @@ BODIES = {
 def test_a_declared_class_body_holds_annotated_columns_only(body):
     source, message = BODIES[body]
 
-    assert _refusal_of(f"class SheetDraft(ModelInput[Sheet]):\n    {source}\n") == message
+    assert (
+        _refusal_of(f"class SheetDraft(ModelInput[Sheet]):\n    {source}\n") == message
+    )
 
 
 @pytest.mark.parametrize(

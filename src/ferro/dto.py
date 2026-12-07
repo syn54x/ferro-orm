@@ -1,27 +1,49 @@
 """DTOs a model declares in `__ferro_dtos__`, and `create_dto`, the one resolver that checks them.
 
 A model lists its read, write and update DTOs as `Read`, `Write` or `Update`
-around a lambda that names columns. `create_dto` turns one declaration into a
-`Dto` record and raises every refusal; the metaclass calls it once per entry
-of a class's own `__ferro_dtos__`, so a declared DTO and a made one pass the
-same checks.
+around a lambda that names columns. `create_dto` checks one declaration and
+raises every refusal; the metaclass calls it once per entry of a class's own
+`__ferro_dtos__`, so a declared DTO and a made one pass the same checks. A
+write DTO resolves to a model input class (`ferro.model_input`), and a class
+declared on `ModelInput` runs the same checks through `resolve_dto`.
+
+`declared_field_refusal` is the one comparison of a field a developer
+declares on a DTO class with the field it must match.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import inspect
 import keyword
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from types import MappingProxyType, NoneType, UnionType
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    Union,
+    get_args,
+    cast,
+    get_origin,
+    overload,
+)
 
-from .base import ForwardRelation, ManyToManyRelation
+import annotated_types
+import pydantic
+from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
+
+from .base import FerroField, ForwardRelation, ManyToManyRelation
 from .columns import retired_clause
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
+    from .model_input import ModelInput
     from .models import Model
 
 FERRO_DTOS = "__ferro_dtos__"
@@ -81,7 +103,8 @@ class Write(_Declaration):
     """A write DTO's declaration: the columns a client may send to make a row.
 
     A write DTO may list the primary key, which makes it an upsert. It may
-    not list a generated column, which the database computes.
+    not list a generated column, which the database computes. It resolves to
+    a model input: a class whose instance is a body a client sent.
 
     Args:
         columns: A lambda over the model, its parameter named after the
@@ -97,7 +120,7 @@ class Write(_Declaration):
         draft = create_dto(
             "PostDraft", Post, Write(lambda post: (post.title, post.author_id))
         )
-        assert (draft.kind, draft.columns) == ("write", ("title", "author_id"))
+        assert (draft.dto_kind, draft.dto_columns) == ("write", ("title", "author_id"))
         ```
     """
 
@@ -139,9 +162,10 @@ class Update(_Declaration):
 class Dto:
     """One resolved DTO: its name, its kind, its model and the columns it lists.
 
-    [`Model.dtos`][ferro.Model.dtos] returns one for each entry of the
-    model's `__ferro_dtos__`, and [`create_dto`][ferro.create_dto] returns
-    one for a declaration of your own.
+    [`Model.dtos`][ferro.Model.dtos] returns one for each read or update
+    entry of the model's `__ferro_dtos__`, and [`create_dto`][ferro.create_dto]
+    returns one for a read or update declaration of your own. A write DTO
+    resolves to a model input class instead.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -247,9 +271,15 @@ class _Row:
         return _Listed(name, self.__row)
 
 
+@overload
+def create_dto(
+    name: str, model: type[Model], declaration: Write
+) -> type[ModelInput[Any]]: ...
+@overload
+def create_dto(name: str, model: type[Model], declaration: Read | Update) -> Dto: ...
 def create_dto(
     name: str, model: type[Model], declaration: Read | Write | Update
-) -> Dto:
+) -> Dto | type[ModelInput[Any]]:
     """Make one DTO of a model, checked as a declared one is.
 
     Use it for a model you cannot edit, such as one from a shared package.
@@ -262,14 +292,18 @@ def create_dto(
             [`Update`][ferro.Update] around a lambda naming the columns.
 
     Returns:
-        The DTO, its columns in the order the model declares them.
+        For a `Write`, the model input: a class named `name` that subclasses
+        `ModelInput[model]`, whose instance is a body a client sent. For a
+        `Read` or an `Update`, the DTO's [`Dto`][ferro.Dto] record. Either
+        gives the columns in the order the model declares them.
 
     Raises:
         TypeError: The name is not an identifier or is one the model's own
             `__ferro_dtos__` declares, the declaration is not a `Read`,
-            `Write` or `Update`, its lambda does more than name columns, or
-            it lists something its kind may not carry. The message names
-            the DTO, the column and the fix.
+            `Write` or `Update`, its lambda does more than name columns, it
+            lists something its kind may not carry, or a write DTO lists a
+            field whose alias no key check can follow. The message names the
+            DTO, the column and the fix.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -280,16 +314,47 @@ def create_dto(
         assert Post.dtos() == {}
         ```
     """
+    dto = resolve_dto(name, model, declaration)
+    if dto.kind == "write":
+        from .model_input import input_from_dto
+
+        return cast("type[ModelInput[Any]]", input_from_dto(dto))
+    return dto
+
+
+def resolve_dto(
+    name: str,
+    model: type[Model],
+    declaration: Read | Write | Update,
+    *,
+    where: str | None = None,
+) -> Dto:
+    """Run every check of `create_dto` and return the DTO's `Dto` record.
+
+    Args:
+        name: The DTO's name.
+        model: The model whose columns the DTO lists.
+        declaration: The `Read`, `Write` or `Update` to check.
+        where: What a refusal names as the place it was made. Defaults to
+            the `__ferro_dtos__` entry, or the `create_dto(...)` call.
+
+    Returns:
+        The DTO's record, its columns in the order the model declares them.
+
+    Raises:
+        TypeError: As `create_dto` raises it.
+    """
     declared = model.__dict__.get(FERRO_DTOS)
     declared = declared if isinstance(declared, dict) else {}
     # The metaclass resolves each entry of the class's own declaration here,
     # and its messages then say where in the class the entry is.
     own = any(key == name and value is declaration for key, value in declared.items())
-    where = (
-        f"{model.__name__}.{FERRO_DTOS}[{name!r}]"
-        if own
-        else f"create_dto({name!r}, {model.__name__}, ...)"
-    )
+    if where is None:
+        where = (
+            f"{model.__name__}.{FERRO_DTOS}[{name!r}]"
+            if own
+            else f"create_dto({name!r}, {model.__name__}, ...)"
+        )
     if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
         raise TypeError(
             f"{where} names the DTO {name!r}, which is not a Python identifier "
@@ -324,15 +389,15 @@ def create_dto(
     )
 
 
-def declared_dtos(model: type[Model]) -> Mapping[str, Dto]:
+def declared_dtos(model: type[Model]) -> Mapping[str, Dto | type[ModelInput[Any]]]:
     """Resolve each entry of `model`'s own `__ferro_dtos__` through `create_dto`.
 
     Args:
         model: The model class being defined.
 
     Returns:
-        A read-only mapping from each DTO's name to its `Dto`, in
-        declaration order; empty when the class body declares none.
+        A read-only mapping from each DTO's name to what `create_dto` makes
+        of it, in declaration order; empty when the class body declares none.
 
     Raises:
         TypeError: `__ferro_dtos__` is not a dict, or `create_dto` refuses
@@ -468,3 +533,131 @@ def _check_column(
             f"frozen=True, so an update never changes it: {drop}, or remove "
             f"frozen=True from {model_name}'s model_config"
         )
+
+
+# A declared field restates the model's type and nothing else.
+
+_NAMED_TYPES = {
+    name: FieldInfo.from_annotation(getattr(pydantic, name))
+    for name in ("Base64Bytes", "Base64Str", "Base64UrlBytes", "Base64UrlStr")
+}
+"""Pydantic's named types a line to write spells by name, not by expansion."""
+
+_JSON = cast(type, pydantic.Json)
+"""The piece `Json[...]` leaves in a field's metadata, an instance of `Json`."""
+
+
+def declared_field_refusal(
+    where: str, field: str, declared: FieldInfo, expected: FieldInfo, *, source: str
+) -> str | None:
+    """Compare a field declared on a DTO class with the field it must match.
+
+    Options are set aside: Ferro's `Field` and `FerroField`, Pydantic's
+    `Field` arguments, annotated-types constraints such as `max_length`, and
+    `Strict` belong to the model and are not repeated. Every other piece of
+    an `Annotated` (a validator, an encoder, `Json`) changes the value and
+    must be written as the model writes it.
+
+    Args:
+        where: The declared field, as `ArticleDraft.title`.
+        field: The field's name.
+        declared: The field as the DTO class declares it.
+        expected: The field it must match.
+        source: What declares `expected`, as `Article`.
+
+    Returns:
+        `None` when the two match, else the refusal, which ends with the
+        line to write in place of the declared field.
+    """
+    line = f"Write `{field}: {_annotation_text(expected)}`."
+    if _carries_option(declared):
+        return (
+            f"{where} carries an option or a default; {source} holds the "
+            f"field's options. {line}"
+        )
+    if _value_type(declared) != _value_type(expected):
+        return (
+            f"{where} is declared {_annotation_text(declared)}, but {source} "
+            f"types it {_annotation_text(expected)}. {line}"
+        )
+    return None
+
+
+def _is_option(piece: Any) -> bool:
+    """Whether an `Annotated` piece is an option rather than part of the value."""
+    # Pydantic's own field options (`Strict`, a pattern) subclass BaseMetadata.
+    return isinstance(piece, (FerroField, annotated_types.BaseMetadata))
+
+
+def _value_type(info: FieldInfo) -> tuple[Any, tuple[Any, ...]]:
+    """The bare type and every piece of the annotation that changes a value."""
+    return info.annotation, tuple(m for m in info.metadata if not _is_option(m))
+
+
+def _carries_option(info: FieldInfo) -> bool:
+    """Whether a declared field carries a default or an option of its own."""
+    return (
+        info.default is not PydanticUndefined
+        or info.default_factory is not None
+        or any(_is_option(piece) for piece in info.metadata)
+        # Each Pydantic `Field` argument given, such as `description`.
+        or bool(set(info._attributes_set) - {"annotation"})
+    )
+
+
+def _annotation_text(info: FieldInfo) -> str:
+    """A field's annotation, options set aside, as Python to paste in a class."""
+    annotation, pieces = _value_type(info)
+    return _annotated_text(annotation, pieces)
+
+
+def _annotated_text(annotation: Any, pieces: tuple[Any, ...]) -> str:
+    if not pieces:
+        return _type_text(annotation)
+    for name, named in _NAMED_TYPES.items():
+        if (annotation, pieces) == (named.annotation, tuple(named.metadata)):
+            return name
+    if len(pieces) == 1 and isinstance(pieces[0], _JSON):
+        return f"Json[{_type_text(annotation)}]"
+    shown = ", ".join(_value_text(piece) for piece in pieces)
+    return f"Annotated[{_type_text(annotation)}, {shown}]"
+
+
+def _type_text(annotation: Any) -> str:
+    """A type as written in Python: `int | None`, `list[str]`, `Card`."""
+    if annotation is None or annotation is NoneType:
+        return "None"
+    if annotation is Ellipsis:
+        return "..."
+    if isinstance(annotation, list):
+        return f"[{', '.join(_type_text(arg) for arg in annotation)}]"
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated:
+        return _annotated_text(args[0], tuple(annotation.__metadata__))
+    if origin is Union or origin is UnionType:
+        return " | ".join(_type_text(arg) for arg in args)
+    if origin is Literal:
+        return f"Literal[{', '.join(repr(arg) for arg in args)}]"
+    if origin is not None:
+        name = getattr(annotation, "__name__", None) or _type_text(origin)
+        return f"{name}[{', '.join(_type_text(arg) for arg in args)}]" if args else name
+    if isinstance(annotation, str):
+        return annotation
+    return _value_text(annotation)
+
+
+def _value_text(value: Any) -> str:
+    """A value as Python: a class or function by its name, a dataclass as its call."""
+    if isinstance(value, type) or (callable(value) and hasattr(value, "__name__")):
+        return value.__name__
+    if not dataclasses.is_dataclass(value):
+        return repr(value)
+    shown = []
+    for position, spec in enumerate(f for f in dataclasses.fields(value) if f.init):
+        held = getattr(value, spec.name)
+        if spec.default is not dataclasses.MISSING and held is spec.default:
+            continue
+        text = _value_text(held)
+        shown.append(text if position == 0 else f"{spec.name}={text}")
+    return f"{type(value).__name__}({', '.join(shown)})"

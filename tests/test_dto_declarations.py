@@ -17,6 +17,7 @@ from ferro import (
     Forward,
     ManyToMany,
     Model,
+    ModelInput,
     Read,
     Relation,
     Reverse,
@@ -108,9 +109,18 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
     Article = _article(dict(_DECLARED))
 
     dtos = Article.dtos()
+    write = dtos["ArticleWrite"]
 
     assert isinstance(dtos, MappingProxyType)
-    assert list(dtos.items()) == [
+    assert list(dtos) == list(_DECLARED)
+    assert issubclass(write, ModelInput)
+    assert (
+        write.dto_name,
+        write.dto_kind,
+        write.dto_model,
+        write.dto_columns,
+    ) == ("ArticleWrite", "write", Article, ("id", "title", "body"))
+    assert [(name, dto) for name, dto in dtos.items() if name != "ArticleWrite"] == [
         (
             "ArticlePublicRead",
             Dto(
@@ -127,15 +137,6 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
                 kind="read",
                 model=Article,
                 columns=("id", "title", "word_count"),
-            ),
-        ),
-        (
-            "ArticleWrite",
-            Dto(
-                name="ArticleWrite",
-                kind="write",
-                model=Article,
-                columns=("id", "title", "body"),
             ),
         ),
         (
@@ -190,8 +191,13 @@ def test_create_dto_makes_a_dto_the_model_does_not_list():
 )  # fmt: skip
 def test_each_kind_lists_what_the_table_allows(make, wrapper, columns):
     declared = make({"ArticleDto": wrapper})
-    assert declared.dtos()["ArticleDto"].columns == columns
-    assert create_dto("ArticleMade", make(), wrapper).columns == columns
+    assert _columns(declared.dtos()["ArticleDto"]) == columns
+    assert _columns(create_dto("ArticleMade", make(), wrapper)) == columns
+
+
+def _columns(made: Any) -> tuple[str, ...]:
+    """A read or update DTO's columns, or a write DTO's model input's."""
+    return made.dto_columns if isinstance(made, type) else made.columns
 
 
 def _simple_article(dtos: Any) -> Any:
