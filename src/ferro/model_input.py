@@ -16,7 +16,7 @@ from __future__ import annotations
 import inspect
 from abc import ABCMeta
 from collections.abc import Iterator, Mapping
-from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
+from typing import Any, ClassVar, Generic, TypeVar, dataclass_transform, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler
 from pydantic import GetJsonSchemaHandler
@@ -38,6 +38,8 @@ def _validation_key(model: Any, name: str) -> str:
     return alias
 
 
+# The editor reads a declared DTO's annotations as its constructor's keywords.
+@dataclass_transform(kw_only_default=True)
 class _ModelInputMeta(ABCMeta):
     @property
     def dto_columns(cls) -> tuple[str, ...]:
@@ -59,8 +61,7 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
     __ferro_model__: ClassVar[Any]
     __ferro_dto_columns__: ClassVar[tuple[str, ...]]
     __ferro_keys__: ClassVar[SchemaValidator]
-
-    _values: dict[str, Any]
+    __slots__ = ("_values",)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
