@@ -29,6 +29,7 @@ COUNTED: list[str] = []
 
 
 class Article(Model):
+    __ferro_table__ = "update_article"
     __ferro_dtos__ = {
         "ArticleUpdate": Update(
             lambda article: (article.title, article.summary, article.published_at)
@@ -55,6 +56,8 @@ class ArticleRetitle(ModelUpdate[Article]):
 
 
 class Player(Model):
+    __ferro_table__ = "update_player"
+
     id: int | None = Field(default=None, primary_key=True)
     name: str = ""
 
@@ -119,7 +122,7 @@ async def test_a_null_for_a_nullable_column_clears_it_and_saves_null(db_url):
     async with ferro.engines.session():
         fresh = await Article.get(saved.id)
         raw = await ferro.raw.fetch_one(
-            f"SELECT summary FROM article WHERE id = {saved.id}"
+            f"SELECT summary FROM update_article WHERE id = {saved.id}"
         )
     assert fresh.summary is None
     assert raw == {"summary": None}
@@ -169,6 +172,8 @@ def test_every_way_of_making_an_update_body_gives_an_instance_of_the_class(way):
 
 
 class Sheet(Model):
+    __ferro_table__ = "update_sheet"
+
     id: int | None = Field(default=None, primary_key=True)
     title: str = ""
     body: str = ""
@@ -325,6 +330,8 @@ def test_a_null_for_a_non_nullable_column_is_refused_as_patch_refuses_it():
 
 
 class Event(Model):
+    __ferro_table__ = "update_event"
+
     id: int | None = Field(default=None, primary_key=True)
     starts: int = 0
     ends: int = 0
@@ -377,6 +384,8 @@ def test_a_refused_cross_field_rule_runs_once_and_reports_what_was_sent():
 
 
 class Entry(Model):
+    __ferro_table__ = "update_entry"
+
     id: int | None = Field(default=None, primary_key=True)
     title: str = ""
     t: str = Field(default="", alias="tt")
@@ -464,6 +473,8 @@ def test_create_instance_on_an_update_body_is_refused_naming_the_fix():
 
 
 class Note(Model):
+    __ferro_table__ = "update_note"
+
     id: int | None = Field(default=None, primary_key=True)
     title: str
     summary: str | None = None
