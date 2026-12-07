@@ -1,0 +1,204 @@
+"""How `Model.patch` validates: each sent field once, the model's rules once, no unsent column.
+
+`validate_patch` is the one entry point, and this module is the only one in
+Ferro that reads a model's `__pydantic_core_schema__`. From it, it builds two
+`pydantic_core.SchemaValidator`s per model, cached until the model's schema
+is rebuilt:
+
+- the model's `model-fields` node alone, whose `validate_assignment` runs one
+  field's type, constraints, type-level validators and `@field_validator`s,
+  with `info.data` holding the rest of the row, and no model validator;
+- the model's whole schema with that node swapped for a function that assigns
+  each sent field through the first, in field order. One `validate_python` on
+  it runs the model's `@model_validator`s once, in Pydantic's order (wrap,
+  before, the sent fields, after), on the whole resulting row.
+
+A refusal reports only what the caller sent. An error located at a sent
+field keeps its own input; any other, such as a model validator's at the
+row, carries the sent mapping as its input, never the merged row, so a
+route that returns `error.errors()` sends no column the client did not.
+
+Pydantic does not promise the layout of a core schema. A node this module
+does not expect raises `TypeError` naming what it found, and
+`tests/test_patch_grid.py` pins the mechanism on the Pydantic floor and the
+locked version.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, get_args
+
+from pydantic import ValidationError
+from pydantic_core import ErrorType, PydanticCustomError, SchemaValidator, core_schema
+
+if TYPE_CHECKING:
+    from .models import Model
+
+_PATCH = "ferro_patch"
+"""The validation context key that carries the stored row and the sent names to the swapped node."""
+
+_WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
+"""The core schema nodes a model's validators and its `model` node wrap its fields in."""
+
+_OWN = "__ferro_patch_validator__"
+"""The class attribute a model keeps its patch validator in, beside the core schema it was built from.
+
+The validator holds the class (its schema names it), so the class owns it:
+a cache keyed by the class would keep every patched class alive.
+"""
+
+_STANDARD_ERRORS = frozenset(get_args(ErrorType))
+"""Pydantic's own error types, which a merged refusal names as they are."""
+
+
+def validate_patch(
+    model_cls: type[Model],
+    stored: Mapping[str, Any],
+    sent: Mapping[str, Any],
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the validated value of each sent field, as the model would store it.
+
+    Each sent field is validated once, as an assignment, in the model's
+    field order; then the model's `@model_validator`s run once on the row
+    the sent fields make with `stored`. No unsent column is validated.
+
+    Args:
+        model_cls: The model the row belongs to.
+        stored: The instance's current value of each column.
+        sent: The new value of each sent column, by field name.
+        extra: The instance's extra fields, on a model that allows them, so
+            a model validator sees what the instance holds. Defaults to
+            none.
+
+    Returns:
+        Each sent field's validated value, by field name.
+
+    Raises:
+        ValidationError: A sent field or a model validator refuses the row;
+            every sent field refused is named, with its own error. An
+            error at a sent field keeps its own input; any other carries
+            `dict(sent)`, so no unsent column leaves in a refusal.
+        TypeError: The model's core schema has a layout this module does
+            not read; the message names the node it found.
+    """
+    validated = model_cls.__new__(model_cls)
+    try:
+        _validator(model_cls).validate_python(
+            {**stored, **sent},
+            self_instance=validated,
+            context={
+                _PATCH: (
+                    dict(stored),
+                    frozenset(sent),
+                    None if extra is None else dict(extra),
+                )
+            },
+        )
+    except ValidationError as refused:
+        raise _rebuilt(refused.title, [refused], sent) from None
+    return {name: validated.__dict__[name] for name in sent}
+
+
+def _validator(model_cls: type[Model]) -> SchemaValidator:
+    """The model's patch validator, built again when the model's schema is."""
+    schema = model_cls.__pydantic_core_schema__
+    # The class's own attribute: a subclass builds its own.
+    cached = model_cls.__dict__.get(_OWN)
+    if cached is None or cached[0] is not schema:
+        cached = (schema, _build(model_cls, schema))
+        setattr(model_cls, _OWN, cached)
+    return cached[1]
+
+
+def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
+    definitions: list[Any] = []
+    path: list[Any] = []
+    node = schema
+    if node["type"] == "definitions":
+        definitions = list(node["definitions"])
+        node = node["schema"]
+    if node["type"] == "definition-ref":  # a model that refers to itself
+        node = next(d for d in definitions if d.get("ref") == node["schema_ref"])
+    config = None
+    while node["type"] in _WRAPPERS:
+        if node["type"] == "model":
+            config = node.get("config")
+        path.append(node)
+        node = node["schema"]
+    if node["type"] != "model-fields" or not any(n["type"] == "model" for n in path):
+        raise TypeError(
+            f"patch() cannot read {model_cls.__name__}'s pydantic schema: it "
+            "expected the model's validators around a model node around its "
+            f"fields, and found {node['type']!r}; patch the row by assigning "
+            "its fields and saving it"
+        )
+    fields = SchemaValidator(
+        core_schema.definitions_schema(node, definitions) if definitions else node,
+        config,
+    )
+    order = list(node["fields"])
+    title = model_cls.__name__
+
+    def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
+        stored, sent, extra = info.context[_PATCH]
+        if not isinstance(data, dict) or not sent <= data.keys():
+            raise ValueError(
+                "a before model validator must return the row as a dict holding "
+                "every field patch() sends"
+            )
+        row = dict(stored)
+        refusals: list[ValidationError] = []
+        for name in order:
+            if name not in sent:
+                continue
+            try:
+                row, _, _ = fields.validate_assignment(
+                    row, name, data[name], context=info.context
+                )
+            except ValidationError as refused:
+                refusals.append(refused)
+        if refusals:
+            raise _rebuilt(title, refusals)
+        return row, extra, set(sent)
+
+    inner: Any = core_schema.with_info_plain_validator_function(assign_sent)
+    for wrapper in reversed(path):
+        inner = {**wrapper, "schema": inner}
+        inner.pop("ref", None)
+    return SchemaValidator(inner, config)
+
+
+def _rebuilt(
+    title: str,
+    refusals: list[ValidationError],
+    sent: Mapping[str, Any] | None = None,
+) -> ValidationError:
+    """One refusal holding every error of `refusals`, each with its type, loc, message and context.
+
+    With `sent`, each error's input is cut to what the caller sent: an
+    error located at a sent field keeps its input, part of that field's
+    value, and any other (a model validator's, at the row) carries the
+    sent mapping in place of the merged row.
+    """
+    line_errors: list[Any] = []
+    for refused in refusals:
+        for error in refused.errors(include_url=False):
+            kind: Any = error["type"]
+            context = error.get("ctx")
+            if kind not in _STANDARD_ERRORS:
+                # The rendered message stands as the template, so it reads
+                # as it did; the context rides along as the error's own.
+                kind = PydanticCustomError(kind, error["msg"], context)
+                context = None
+            loc = error["loc"]
+            given = error["input"]
+            if sent is not None and not (loc and loc[0] in sent):
+                given = dict(sent)
+            line = {"type": kind, "loc": loc, "input": given}
+            if context is not None:
+                line["ctx"] = context
+            line_errors.append(line)
+    return ValidationError.from_exception_data(title, line_errors)
