@@ -862,6 +862,32 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             # The instance is transient again: a later save() re-INSERTs.
             _set_persisted(self, False)
 
+    def patch(self, sent: Mapping[str, Any]) -> frozenset[str]:
+        """Prototype: apply a partial update (carried over from the PR #1055 branch)."""
+        from pydantic import ValidationError as _VE  # noqa: F401
+        from ._patch import validate_patch
+
+        _unloaded.require_loaded(self)
+        model_cls = type(self)
+        if isinstance(sent, BaseModel) or not isinstance(sent, Mapping):
+            raise TypeError("patch() takes a mapping")
+        values = dict(sent)
+        if not values:
+            return frozenset()
+        stored = {
+            name: self.__dict__[name]
+            for name in model_cls.model_fields
+            if name in self.__dict__
+        }
+        validated = validate_patch(
+            model_cls, stored, values, extra=self.__pydantic_extra__
+        )
+        for name, value in validated.items():
+            self.__dict__[name] = value
+        self.__pydantic_fields_set__.update(values)
+        prune_cached_relations(self)
+        return frozenset(values)
+
     @classmethod
     async def all(
         cls, *, using: str | None = None, session: "Session | None" = None
