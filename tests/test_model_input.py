@@ -278,3 +278,86 @@ def test_a_server_value_that_cannot_be_written_as_json_is_refused_naming_the_fix
     assert isinstance(refused, TypeError), refused
     assert "owner_id" in str(refused) and "JSON" in str(refused)
     assert "Fix" in str(refused)
+
+
+# The server-value rule (Chief of Staff, 2026-12-07, from I-13 and ADR-0067):
+# each server value is written into the body exactly as save() writes a value.
+
+import ferro as _ferro
+from pydantic import BaseModel as _BaseModel
+from pydantic import SecretStr as _SecretStr
+from pydantic import field_serializer as _pydantic_field_serializer
+
+
+class SavedCard(_BaseModel):
+    number: str
+
+    @_ferro.field_serializer("number", skip_on_save=True)
+    def _mask(self, value):
+        return "****" + value[-4:]
+
+
+class MaskedCard(_BaseModel):
+    number: str
+
+    @_pydantic_field_serializer("number")
+    def _mask(self, value):
+        return "****" + value[-4:]
+
+
+class SeamVault(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    token: _SecretStr | None = None
+    saved: SavedCard | None = None
+    masked: MaskedCard | None = None
+
+
+class SeamAliased(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    owner_id: int = Field(default=0, alias="ownerId")
+
+
+NUMBER = "4111111111111111"
+
+
+def test_a_secret_server_value_is_stored_unmasked():
+    got = _created(
+        _input(SeamVault, "title").accept(b'{"title": "t"}'),
+        token=_SecretStr("s3cret"),
+    )
+
+    assert not isinstance(got, Exception), got
+    assert got.token.get_secret_value() == "s3cret"
+    assert got == SeamVault(title="t", token=_SecretStr("s3cret"))
+
+
+def test_a_nested_server_value_with_a_skip_on_save_serializer_is_stored_whole():
+    got = _created(
+        _input(SeamVault, "title").accept(b'{"title": "t"}'),
+        saved=SavedCard(number=NUMBER),
+    )
+
+    assert not isinstance(got, Exception), got
+    assert got.saved == SavedCard(number=NUMBER)
+    assert got == SeamVault(title="t", saved=SavedCard(number=NUMBER))
+
+
+def test_a_nested_server_value_whose_serializer_masks_it_is_refused_naming_the_fix():
+    refused = _created(
+        _input(SeamVault, "title").accept(b'{"title": "t"}'),
+        masked=MaskedCard(number=NUMBER),
+    )
+
+    assert isinstance(refused, _ferro.DataError), refused
+    assert "SeamVault.masked" in str(refused)
+    assert "skip_on_save=True" in str(refused)
+    assert NUMBER not in str(refused)
+
+
+def test_a_server_value_for_an_aliased_field_is_written_under_the_key_it_validates_by():
+    got = _created(_input(SeamAliased, "title").accept(b'{"title": "t"}'), owner_id=9)
+
+    assert not isinstance(got, Exception), got
+    assert got == SeamAliased(title="t", ownerId=9)
