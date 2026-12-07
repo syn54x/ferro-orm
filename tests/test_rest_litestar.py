@@ -56,11 +56,11 @@ ArticleRead = create_model(
 SEEN: list[object] = []
 
 
-def _app():
+def _app(plugin: bool = True):
     from litestar import Litestar, post
     from litestar.params import JSONBody
 
-    from ferro.rest.litestar import FerroDTO
+    from ferro.rest.litestar import FerroDTO, FerroPlugin
 
     create = ModelInput(LsArticle, "write", ("title", "body", "card"), name="ArticleCreate")
 
@@ -72,7 +72,12 @@ def _app():
             id=article.id, title=article.title, card=article.card
         )
 
-    return Litestar(route_handlers=[create_article])
+    @post("/plain")
+    async def plain() -> None:
+        LsCard(number=5)  # a ValidationError in a route with no FerroDTO
+
+    plugins = [FerroPlugin()] if plugin else []
+    return Litestar(route_handlers=[create_article, plain], plugins=plugins)
 
 
 def _client(app):
@@ -81,8 +86,8 @@ def _client(app):
     return TestClient(app)
 
 
-def _control_error():
-    """Litestar's own 400 for an extra key on a body it parses itself."""
+def _control_error(payload=None):
+    """Litestar's own 400 for a body it parses itself."""
     from litestar import Litestar, post
     from litestar.params import JSONBody
 
@@ -95,7 +100,7 @@ def _control_error():
         return None
 
     with _client(Litestar(route_handlers=[control])) as client:
-        return client.post("/control", json={"title": "t", "is_admin": True})
+        return client.post("/control", json=payload or {"title": "t", "is_admin": True})
 
 
 def test_a_handler_gets_input_data_and_returns_a_reader_row_unvalidated():
@@ -121,6 +126,56 @@ def test_a_refused_key_is_litestars_usual_400():
     ours, theirs = response.json(), control.json()
     assert ours == {**theirs, "detail": "Validation failed for POST /articles"}
     assert ours["extra"] == [{"message": "Extra inputs are not permitted", "key": "is_admin"}]
+
+
+def test_a_bad_value_raised_in_a_ferro_handler_is_litestars_usual_400():
+    control = _control_error({"title": 5})
+    with _client(_app()) as client:
+        response = client.post("/articles", json={"title": 5})
+    assert response.status_code == control.status_code == 400
+    ours, theirs = response.json(), control.json()
+    assert ours == {**theirs, "detail": "Validation failed for POST /articles"}
+    assert ours["extra"] == [{"message": "Input should be a valid string", "key": "title"}]
+
+
+def test_a_validation_error_in_a_route_without_ferro_dto_is_left_alone():
+    with _client(_app(plugin=False)) as client:
+        without = client.post("/plain")
+    with _client(_app()) as client:
+        with_plugin = client.post("/plain")
+    assert without.status_code == with_plugin.status_code == 500
+    assert with_plugin.json() == without.json()
+
+
+def test_a_ferro_dto_route_without_the_plugin_refuses_loudly():
+    import logging
+
+    class Keep(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.ERROR)
+            self.messages: list[str] = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    # Litestar replaces the root handlers at startup, so caplog sees nothing.
+    keep = Keep()
+    logging.getLogger("ferro.rest").addHandler(keep)
+    SEEN.clear()
+    try:
+        with _client(_app(plugin=False)) as client:
+            response = client.post("/articles", json={"title": "t"})
+    finally:
+        logging.getLogger("ferro.rest").removeHandler(keep)
+    assert response.status_code == 500
+    assert SEEN == []
+    assert any("plugins=[FerroPlugin()]" in message for message in keep.messages)
+
+
+def _innermost(error: BaseException) -> BaseException:
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    return error
 
 
 def _assert_ferro_components(document):
@@ -170,7 +225,7 @@ class ArticleCreate(BaseModel):
     other: int
 
 
-def test_a_class_of_the_same_name_never_replaces_the_dto_schema():
+def test_an_app_class_named_as_a_dto_is_refused_at_startup():
     from litestar import get
 
     app = _app()
@@ -180,13 +235,13 @@ def test_a_class_of_the_same_name_never_replaces_the_dto_schema():
         return ArticleCreate(other=1)
 
     app.register(other)
-    document = app.openapi_schema.to_schema()
-    _assert_ferro_components(document)
-    other_ref = document["paths"]["/other"]["get"]["responses"]["200"]["content"][
-        "application/json"
-    ]["schema"]["$ref"]
-    assert other_ref != "#/components/schemas/ArticleCreate"
-    assert "other" in str(document["components"]["schemas"][other_ref.rsplit("/", 1)[1]])
+    with pytest.raises(Exception) as refused:
+        with _client(app):
+            pass
+    message = str(_innermost(refused.value))
+    assert "'ArticleCreate'" in message
+    assert "tests.test_rest_litestar.ArticleCreate" in message
+    assert "Rename" in message
 
 
 def test_two_different_ferro_schemas_of_one_name_are_refused():
