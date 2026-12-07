@@ -604,6 +604,16 @@ def test_a_declared_model_input_is_built_by_typed_keywords():
     )
 
 
+def test_a_declared_model_update_takes_any_keywords():
+    """A declared update DTO's constructor is untyped, `(**values: Any)`, so a
+    partial body passes, and `update_instance` returns `frozenset[str]`."""
+    result = _run_ty(FIXTURES / "good_model_update.py")
+    assert result.returncode == 0, (
+        f"model update constructions must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
 def test_a_model_input_misuse_fails_the_type_checker():
     """`title=5`, a misspelt key, a declared key left out and `body.nope`
     are each flagged, on their own lines."""
