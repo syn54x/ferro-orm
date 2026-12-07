@@ -207,11 +207,12 @@ def test_the_body_is_documented_as_the_dto_component(framework):
     assert component["required"] == ["title"]
     assert component["additionalProperties"] is False
     assert component["properties"]["title"] == {"title": "Title", "type": "string"}
+    card = "IcCard-In" if framework == "fastapi" else "IcCard"  # #1103 names nested input definitions -In
     assert component["properties"]["card"]["anyOf"][0] == {
-        "$ref": "#/components/schemas/IcCard"
+        "$ref": f"#/components/schemas/{card}"
     }
-    assert tuple(schemas["IcCard"]["properties"]) == ("number", "brand")
-    assert schemas["IcCard"]["required"] == ["number"]
+    assert tuple(schemas[card]["properties"]) == ("number", "brand")
+    assert schemas[card]["required"] == ["number"]
     assert "is_admin" not in json.dumps(document)
     assert "owner_id" not in json.dumps(document)
 
