@@ -220,8 +220,14 @@ def test_without_install_keys_are_checked_but_a_model_refusal_is_a_500():
         assert client.post("/articles", json={"title": "t", "x": 1}).status_code == 422
         assert client.post("/articles", json={"title": 5}).status_code == 500
     with _client(app) as client:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as unanswered:
             client.post("/articles", json={"title": 5})
+    # #1101's note names the fix on the 500's error.
+    assert unanswered.value.__notes__ == [
+        "RestArticleCreate refused this body. To answer it as the framework's validation "
+        "response, call ferro.rest.fastapi.install(app) on FastAPI, or add FerroPlugin() "
+        "from ferro.rest.litestar to your Litestar app."
+    ]
     schemas = app.openapi()["components"]["schemas"]
     assert not [name for name in schemas if name.endswith("-In")]
 
@@ -321,3 +327,22 @@ def test_a_422_never_sends_a_server_value():
         {"type": "missing", "loc": ["body", "title"], "msg": "Field required", "input": {"body": "b"}}
     ]
     assert "owner_id" not in response.text
+
+
+def test_install_recognises_the_refusal_by_the_model_inputs_marker_alone():
+    """A refusal re-raised from a helper thread keeps no create_instance frame in
+    the route's traceback chain; the marker still identifies it."""
+    import asyncio
+
+    def extra(app):
+        @app.post("/articles/threaded")
+        async def threaded(body: RestArticleCreate):
+            try:
+                await asyncio.to_thread(body.create_instance, owner_id=9)
+            except ValidationError as error:
+                raise error.with_traceback(None)
+
+    with _client(_app(extra=extra)) as client:
+        response = client.post("/articles/threaded", json={"title": 5})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "title"]
