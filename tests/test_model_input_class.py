@@ -240,3 +240,28 @@ def test_direct_construction_is_the_accepted_body():
     assert [(e["type"], e["loc"]) for e in refused.value.errors()] == [
         ("extra_forbidden", ("is_admin",))
     ]
+
+
+# 7. ty sees typed keywords on a declared DTO's constructor.
+def _ty(fixture: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["uv", "run", "--no-sync", "ty", "check", "--output-format", "concise", fixture],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_construction_by_keyword_is_typed():
+    good = _ty("tests/static_fixtures/good_model_input_construction.py")
+    assert good.returncode == 0, good.stdout + good.stderr
+    bad = _ty("tests/static_fixtures/bad_model_input_construction.py")
+    lines = [line for line in bad.stdout.splitlines() if "bad_model_input_construction.py:" in line]
+    found = sorted(
+        (int(line.split(":")[1]), line.split("[")[1].split("]")[0]) for line in lines
+    )
+    assert found == [
+        (21, "invalid-argument-type"),
+        (22, "missing-argument"),
+        (22, "unknown-argument"),
+        (23, "missing-argument"),
+    ], bad.stdout
