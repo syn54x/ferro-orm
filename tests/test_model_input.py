@@ -147,6 +147,70 @@ def test_a_fastapi_route_takes_the_class_as_its_json_body():
         "$ref": "#/components/schemas/ArticleDraft"
     }
     assert not operation.get("parameters")
+    assert "ArticleDraft" in document["components"]["schemas"]
+    assert "Card" not in document["components"]["schemas"]
+
+
+class Secret(BaseModel):
+    pin: str
+    internal_score: int
+
+
+class Vault(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = ""
+    secret: Secret | None = None
+    card: Card | None = None
+
+
+class VaultName(ModelInput[Vault]):
+    name: str
+
+
+class VaultCard(ModelInput[Vault]):
+    card: Card | None
+
+
+def test_a_route_publishes_only_the_schemas_of_the_fields_its_body_lists():
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.post("/vaults")
+    async def create(body: VaultName) -> None: ...
+
+    @app.post("/cards")
+    async def attach(body: VaultCard) -> None: ...
+
+    schemas = app.openapi()["components"]["schemas"]
+
+    assert "Secret" not in schemas
+    assert "internal_score" not in str(schemas)
+    assert schemas["VaultName"]["properties"] == {
+        "name": Vault.model_json_schema()["properties"]["name"]
+    }
+    assert schemas["Card"] == Vault.model_json_schema()["$defs"]["Card"]
+
+
+# A body's attributes are its methods: its values change only by a new body.
+
+
+@pytest.mark.parametrize(
+    "made",
+    [ArticleDraft, Article.dtos()["ArticleCreate"]],
+    ids=["declared", "generated"],
+)
+def test_a_body_takes_no_attribute_so_its_values_cannot_drift(made):
+    body = made(title="t", body="b")
+
+    with pytest.raises(AttributeError):
+        body.title = "changed"
+    with pytest.raises(AttributeError):
+        body.anything = 1
+
+    assert not hasattr(body, "__dict__")
+    assert body["title"] == "t"
+    assert body.create_instance().title == "t"
 
 
 # A body made from a client's values saves and fetches back equal.
@@ -486,6 +550,31 @@ class AliasByNameLoose(Model):
     owner_id: int = Field(default=0, alias="ownerId")
 
 
+@pytest.mark.parametrize("model", ALIAS_MODELS, ids=lambda model: model.__name__)
+def test_the_json_schema_lists_a_field_under_a_key_the_body_accepts(model):
+    owner_input = create_dto(
+        f"{model.__name__}Input", model, Write(lambda row: (row.owner_id,))
+    )
+
+    [key] = TypeAdapter(owner_input).json_schema()["properties"]
+
+    assert key == owner_input.__ferro_accepted__["owner_id"][0]
+    assert owner_input(**{key: 7}).as_builtins() == {"owner_id": 7}
+    assert _constructor_takes(model, key)
+
+
+def test_a_body_that_takes_no_alias_documents_the_field_name():
+    owner_input = create_dto(
+        "AliasOffInput", AliasOff, Write(lambda row: (row.owner_id,))
+    )
+
+    schema = TypeAdapter(owner_input).json_schema()
+
+    assert schema["properties"] == {
+        "owner_id": {"default": 0, "title": "Owner Id", "type": "integer"}
+    }
+
+
 def test_two_keys_of_one_field_give_the_value_the_model_takes():
     strict_input = create_dto(
         "AliasByNameInput", AliasByName, Write(lambda row: (row.owner_id,))
@@ -679,6 +768,32 @@ def test_the_json_schema_is_cut_from_the_models_own():
     assert schema["$defs"] == {"Card": whole["$defs"]["Card"]}
     assert "is_admin" not in str(schema)
     assert "owner_id" not in str(schema)
+
+
+class Node(BaseModel):
+    children: list["Node"] = []
+
+
+class Hidden(BaseModel):
+    inner: list["Hidden"] = []
+
+
+class Tree(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    root: Node | None = None
+    hidden: Hidden | None = None
+
+
+class TreeRoot(ModelInput[Tree]):
+    root: Node | None
+
+
+def test_a_recursive_field_brings_its_own_definition_and_no_other():
+    schema = TypeAdapter(TreeRoot).json_schema()
+    whole = Tree.model_json_schema()
+
+    assert schema["properties"] == {"root": whole["properties"]["root"]}
+    assert schema["$defs"] == {"Node": whole["$defs"]["Node"]}
 
 
 # A declared class: each field restates the model's type, options set aside.

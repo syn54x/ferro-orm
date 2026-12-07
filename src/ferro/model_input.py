@@ -107,13 +107,17 @@ class _ModelBodyMeta(abc.ABCMeta):
         dto: Dto | None = None,
         **kwargs: Any,
     ) -> _ModelBodyMeta:
-        cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         declared_parent = next(
             (b for b in bases if "__ferro_dto__" in b.__dict__), None
         )
         form = next((b for b in bases if b in _FORMS), None)
         if dto is None and form is None and declared_parent is None:
-            return cls  # a base of the forms, or a form itself
+            # a base of the forms, or a form itself
+            return super().__new__(mcs, name, bases, namespace, **kwargs)
+        # No instance attribute: a body's values are its mapping, never set apart.
+        cls = super().__new__(
+            mcs, name, bases, {"__slots__": (), **namespace}, **kwargs
+        )
         if dto is None:
             dto = _declared_dto(cls, bases, namespace, form, declared_parent)
         paths = {field: _paths(dto.model, field) for field in dto.model.model_fields}
@@ -354,22 +358,23 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
     def __get_pydantic_json_schema__(
         cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
     ) -> dict[str, Any]:
-        model = cls.dto_model
-        whole = handler.resolve_ref_schema(handler(model.__pydantic_core_schema__))
-        properties = whole.get("properties", {})
-        listed = [
-            next(
-                key
-                for key in (*_schema_keys(model, column), column)
-                if key in properties
-            )
-            for column in cls.dto_columns
-        ]
+        fields, definitions = _model_fields(cls.dto_model)
+        listed: dict[str, Any] = {}
+        for column in cls.dto_columns:
+            # Listed under the first key the body accepts, so no alias is left on it.
+            field = {
+                k: v
+                for k, v in fields[column].items()
+                if k not in ("validation_alias", "serialization_alias")
+            }
+            listed[cls.__ferro_accepted__[column][0]] = field
+        body = core_schema.model_fields_schema(listed)
+        used = _referenced(body, definitions)
+        made = handler(core_schema.definitions_schema(body, used) if used else body)
         return {
             "title": cls.dto_name,
-            "type": "object",
-            "properties": {key: properties[key] for key in listed},
-            "required": [key for key in whole.get("required", ()) if key in listed],
+            **made,
+            "required": made.get("required", []),
             "additionalProperties": False,
         }
 
@@ -510,16 +515,38 @@ def _place(merged: dict[Any, Any], path: list[str], value: Any) -> None:
     merged[last] = value
 
 
-def _schema_keys(model: type[Model], field: str) -> tuple[str, ...]:
-    """The keys the model's JSON schema may list `field` under, its own choice first."""
-    info = model.model_fields[field]
-    alias = info.validation_alias if info.validation_alias is not None else info.alias
-    choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
-    return tuple(
-        c if isinstance(c, str) else str(c.path[0])
-        for c in choices
-        if isinstance(c, str) or (isinstance(c, AliasPath) and len(c.path) == 1)
-    )
+def _model_fields(
+    model: type[Model],
+) -> tuple[dict[str, Any], dict[str, core_schema.CoreSchema]]:
+    """The model's core schema of each field, and the definitions they may refer to."""
+    node: Any = model.__pydantic_core_schema__
+    definitions: dict[str, core_schema.CoreSchema] = {}
+    while node["type"] != "model-fields":
+        if node["type"] == "definitions":
+            definitions.update((d["ref"], d) for d in node["definitions"])
+        node = node["schema"]
+    return node["fields"], definitions
+
+
+def _referenced(
+    schema: Any, definitions: Mapping[str, core_schema.CoreSchema]
+) -> list[core_schema.CoreSchema]:
+    """The definitions `schema` refers to, directly or through another definition."""
+    found: dict[str, core_schema.CoreSchema] = {}
+    pending = [schema]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            ref = (
+                node.get("schema_ref") if node.get("type") == "definition-ref" else None
+            )
+            if ref in definitions and ref not in found:
+                found[ref] = definitions[ref]
+                pending.append(definitions[ref])
+            pending.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            pending.extend(node)
+    return list(found.values())
 
 
 @dataclass_transform(kw_only_default=True)
