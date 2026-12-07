@@ -2034,18 +2034,22 @@ class ProjectedQuery(Query[T]):
             assert [row.views for row in rows] == [1843, 952]
             ```
         """
+        # PROTOTYPE (#1098): a model reader's query hands the core its own class.
+        reader = getattr(self, "_reader", None)
         compiled = compile_query(self, "fetch")
         route = await self._transaction_or_using()
         records = await send(fetch_filtered, render_fetch)(
             self.model_cls,
             compiled.wire_json,
             route,
-            record_cls=Row,
+            record_cls=reader or Row,
             hop_classes=compiled.hop_classes,
             secret_values=compiled.secret_values,
         )
         if self._before is not None:
             records.reverse()
+        if reader is not None:
+            return records
         return _ROWS_OF_ROW._wrap(records)
 
     @terminal
