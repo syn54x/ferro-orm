@@ -12,12 +12,12 @@ from pydantic import ConfigDict, computed_field
 
 import ferro
 from ferro import (
-    Dto,
     Field,
     Forward,
     ManyToMany,
     Model,
     ModelInput,
+    ModelReader,
     ModelUpdate,
     Read,
     Relation,
@@ -130,30 +130,20 @@ def test_declared_dtos_resolve_in_declaration_order_with_model_ordered_columns()
         update.dto_model,
         update.dto_columns,
     ) == ("ArticleUpdate", "update", Article, ("title", "body"))
-    assert [(name, dto) for name, dto in dtos.items() if isinstance(dto, Dto)] == [
-        (
-            "ArticlePublicRead",
-            Dto(
-                name="ArticlePublicRead",
-                kind="read",
-                model=Article,
-                columns=("id", "title"),
-            ),
-        ),
+    assert [
+        (name, dto.dto_name, dto.dto_kind, dto.dto_model, dto.dto_columns)
+        for name, dto in dtos.items()
+        if issubclass(dto, ModelReader)
+    ] == [
+        ("ArticlePublicRead", "ArticlePublicRead", "read", Article, ("id", "title")),
         (
             "ArticleAdminRead",
-            Dto(
-                name="ArticleAdminRead",
-                kind="read",
-                model=Article,
-                columns=("id", "title", "word_count"),
-            ),
+            "ArticleAdminRead",
+            "read",
+            Article,
+            ("id", "title", "word_count"),
         ),
     ]
-    assert repr(dtos["ArticlePublicRead"]) == (
-        "Dto(name='ArticlePublicRead', kind='read', model=Article, "
-        "columns=('id', 'title'))"
-    )
 
 
 def test_create_dto_orders_columns_as_the_model_declares_them():
@@ -165,7 +155,7 @@ def test_create_dto_orders_columns_as_the_model_declares_them():
         Read(lambda article: (article.word_count, article.title, article.id)),
     )
 
-    assert made.columns == ("id", "title", "word_count")
+    assert made.dto_columns == ("id", "title", "word_count")
 
 
 def test_create_dto_makes_a_dto_the_model_does_not_list():
@@ -173,8 +163,12 @@ def test_create_dto_makes_a_dto_the_model_does_not_list():
 
     made = create_dto("ArticleSummary", Article, Read(lambda article: (article.id,)))
 
-    assert made == Dto(
-        name="ArticleSummary", kind="read", model=Article, columns=("id",)
+    assert issubclass(made, ModelReader)
+    assert (made.dto_name, made.dto_kind, made.dto_model, made.dto_columns) == (
+        "ArticleSummary",
+        "read",
+        Article,
+        ("id",),
     )
     assert list(Article.dtos()) == list(_DECLARED)
 
@@ -192,13 +186,8 @@ def test_create_dto_makes_a_dto_the_model_does_not_list():
 )  # fmt: skip
 def test_each_kind_lists_what_the_table_allows(make, wrapper, columns):
     declared = make({"ArticleDto": wrapper})
-    assert _columns(declared.dtos()["ArticleDto"]) == columns
-    assert _columns(create_dto("ArticleMade", make(), wrapper)) == columns
-
-
-def _columns(made: Any) -> tuple[str, ...]:
-    """A read DTO's columns, or a write or update DTO's model input's."""
-    return made.dto_columns if isinstance(made, type) else made.columns
+    assert declared.dtos()["ArticleDto"].dto_columns == columns
+    assert create_dto("ArticleMade", make(), wrapper).dto_columns == columns
 
 
 def _simple_article(dtos: Any) -> Any:
@@ -359,6 +348,12 @@ def test_a_refused_declaration_leaves_the_registry_and_a_corrected_class_defines
 
 
 def test_the_dto_names_are_exported():
-    assert {"Read", "Write", "Update", "create_dto", "Dto", "ModelUpdate"} <= set(
-        ferro.__all__
-    )
+    assert {
+        "Read",
+        "Write",
+        "Update",
+        "create_dto",
+        "Dto",
+        "ModelReader",
+        "ModelUpdate",
+    } <= set(ferro.__all__)

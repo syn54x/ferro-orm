@@ -37,7 +37,7 @@ from .exceptions import ModelDoesNotExist
 
 if TYPE_CHECKING:
     from .models import Model
-    from .query import Predicate, ProjectedQuery, Query
+    from .query import Predicate, Query
     from .session import Session
 
 M = TypeVar("M", bound="Model")
@@ -130,14 +130,15 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     @classmethod
     def _query(
         cls, *, using: str | None = None, session: Session | None = None
-    ) -> ProjectedQuery[Any]:
+    ) -> Query[Self]:
         """The model's query projected to the reader's columns, filling reader rows."""
         # The model's own select(), so a model a migration data step swapped
         # out refuses its readers as it refuses itself.
         query = cls.dto_model.select(*cls.dto_columns, session=session)
         if using is not None:
             query._using = using
-        return query._records_of(cls)
+        # A projected query, which the type checker reads as returning `Row`.
+        return cast("Query[Self]", query._records_of(cls))
 
     @classmethod
     async def _by_key(
@@ -268,7 +269,7 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
             ]
             ```
         """
-        return cast("Query[Self]", cls._query(session=session).where(predicate))
+        return cls._query(session=session).where(predicate)
 
     @classmethod
     def using(cls, name: str) -> ReaderConnection[Self]:
@@ -317,6 +318,8 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
                 await card.save()
             except TypeError as refused:
                 assert "`await Post.get(1)`" in str(refused)
+            else:
+                raise AssertionError("expected TypeError")
             ```
         """
         raise self._read_only("save")
@@ -341,6 +344,8 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
                 await card.delete()
             except TypeError as refused:
                 assert "call delete() on it" in str(refused)
+            else:
+                raise AssertionError("expected TypeError")
             ```
         """
         raise self._read_only("delete")
@@ -365,6 +370,8 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
                 card.patch({"title": "Renamed"})
             except TypeError as refused:
                 assert "call patch() on it" in str(refused)
+            else:
+                raise AssertionError("expected TypeError")
             ```
         """
         raise self._read_only("patch")
@@ -444,7 +451,7 @@ class ReaderConnection(Generic[R]):
         Returns:
             A query over the matching rows.
         """
-        return cast("Query[R]", self._reader._query(using=self._name).where(predicate))
+        return self._reader._query(using=self._name).where(predicate)
 
 
 def _key_field(info: FieldInfo) -> FieldInfo:
@@ -496,7 +503,7 @@ def reader_from_dto(dto: Dto) -> type[ModelReader[Any]]:
     }
     reader = types.new_class(
         dto.name,
-        (ModelReader[model],),  # ty: ignore[invalid-type-arguments]
+        (ModelReader[model],),  # ty: ignore[invalid-type-form]
         {},
         lambda body: body.update(namespace),
     )
