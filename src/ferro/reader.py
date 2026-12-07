@@ -6,6 +6,7 @@ the reader as the record class, so the Rust core writes each row.
 """
 
 import functools
+import warnings
 import operator
 from copy import copy
 from typing import get_args
@@ -19,8 +20,40 @@ from pydantic_core import PydanticUndefined
 from .query import Query
 
 
+def _own(cls: type, slot: str, name: str):
+    """A built reader's own value, else AttributeError.
+
+    Pydantic reads `getattr(cls, field)` as a bare field's default while it
+    builds the class, so a property must answer nothing until the builder
+    has set its slot, or a column named dto_kind would default to "read".
+    """
+    try:
+        return cls.__dict__[slot]
+    except KeyError:
+        raise AttributeError(name) from None
+
+
 class _ReaderMeta(ModelMetaclass):
-    """PROTOTYPE: `class R(ModelReader, of=Model)` returns the reader the one builder makes."""
+    """PROTOTYPE: `class R(ModelReader, of=Model)` returns the reader the one builder makes.
+
+    The dto_* properties live here, so the class answers and a row never does.
+    """
+
+    @property
+    def dto_name(cls) -> str:
+        return _own(cls, "__ferro_dto_name__", "dto_name")
+
+    @property
+    def dto_kind(cls) -> str:
+        return _own(cls, "__ferro_dto_kind__", "dto_kind")
+
+    @property
+    def dto_model(cls) -> type:
+        return _own(cls, "__ferro_of__", "dto_model")
+
+    @property
+    def dto_columns(cls) -> tuple[str, ...]:
+        return _own(cls, "__ferro_reader_columns__", "dto_columns")
 
     def __new__(mcs, name, bases, namespace, of=None, **kwargs):
         if of is None:
@@ -76,7 +109,12 @@ def make_reader(name: str, model: type, columns: tuple[str, ...]) -> type[ModelR
         info.annotation = functools.reduce(operator.or_, [a for a in get_args(info.annotation) if a is not type(None)] or [info.annotation])
         info.default = PydanticUndefined
         fields[key] = (info.annotation, info)
-    reader = create_model(name, __base__=ModelReader, __module__=model.__module__, **fields)
+    with warnings.catch_warnings():
+        # A column may share a dto_* property's name; it reads as the column on a row.
+        warnings.filterwarnings("ignore", message=r'Field name ".*" in ".*" shadows an attribute in parent "ModelReader"')
+        reader = create_model(name, __base__=ModelReader, __module__=model.__module__, **fields)
     reader.__ferro_of__ = model
     reader.__ferro_reader_columns__ = ordered
+    reader.__ferro_dto_name__ = name
+    reader.__ferro_dto_kind__ = "read"
     return reader
