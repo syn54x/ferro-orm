@@ -96,10 +96,14 @@ async def test_an_update_body_saves_only_the_columns_it_sent(
         else TypeAdapter(ArticleUpdate).validate_json(b'{"summary": "s"}')
     )
     async with ferro.engines.session():
+        twin = await Article.get(saved.id)
+        patched = twin.patch(body.as_builtins())
+    async with ferro.engines.session():
         row = await Article.get(saved.id)
         statement_records.clear()
 
         sent = body.update_instance(row)
+        assert (sent, _state(row)) == (patched, _state(twin))
         await row.save(only=sent)
 
         assert sent == frozenset({"summary"})
