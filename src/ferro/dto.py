@@ -5,7 +5,7 @@ around a lambda that names columns. `create_dto` checks one declaration and
 raises every refusal; the metaclass calls it once per entry of a class's own
 `__ferro_dtos__`, so a declared DTO and a made one pass the same checks. A
 write DTO resolves to a model input class (`ferro.model_input`), and a class
-declared on `ModelInput` runs the same checks through `resolve_dto`.
+declared on `ModelInput` runs the same checks through `_resolve_dto`.
 
 `declared_field_refusal` is the one comparison of a field a developer
 declares on a DTO class with the field it must match.
@@ -314,7 +314,7 @@ def create_dto(
         assert Post.dtos() == {}
         ```
     """
-    dto = resolve_dto(name, model, declaration)
+    dto = _resolve_dto(name, model, declaration)
     if dto.kind == "write":
         from .model_input import input_from_dto
 
@@ -322,7 +322,7 @@ def create_dto(
     return dto
 
 
-def resolve_dto(
+def _resolve_dto(
     name: str,
     model: type[Model],
     declaration: Read | Write | Update,
@@ -569,7 +569,7 @@ def declared_field_refusal(
         `None` when the two match, else the refusal, which ends with the
         line to write in place of the declared field.
     """
-    line = f"Write `{field_line(field, expected)}`."
+    line = f"Write `{_field_line(field, expected)}`."
     if _carries_option(declared):
         return (
             f"{where} carries an option or a default; {source} holds the "
@@ -583,7 +583,7 @@ def declared_field_refusal(
     return None
 
 
-def field_line(field: str, info: FieldInfo) -> str:
+def _field_line(field: str, info: FieldInfo) -> str:
     """The line a DTO class writes for a field, options set aside, as `title: str`.
 
     Args:

@@ -33,7 +33,7 @@ from pydantic import AliasChoices, AliasPath, ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_core import SchemaValidator, core_schema
 
-from .dto import Dto, Write, declared_field_refusal, field_line, resolve_dto
+from .dto import Dto, Write, declared_field_refusal, _field_line, _resolve_dto
 
 if TYPE_CHECKING:
     from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
@@ -238,10 +238,10 @@ def _declared_dto(
         raise TypeError(
             f"{name} lists no column: declare each column it takes by annotation, "
             f"written as {model.__name__} declares it, such as "
-            f"`{field_line(first, model.model_fields[first])}`."
+            f"`{_field_line(first, model.model_fields[first])}`."
         )
     columns = tuple(annotations)
-    dto = resolve_dto(
+    dto = _resolve_dto(
         name,
         model,
         Write(lambda *row: tuple(getattr(row[0], column) for column in columns)),
