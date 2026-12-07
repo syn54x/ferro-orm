@@ -25,13 +25,23 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, get_args
 
 from pydantic import ValidationError
-from pydantic_core import ErrorType, PydanticCustomError, SchemaValidator, core_schema
+from pydantic_core import (
+    ErrorType,
+    PydanticCustomError,
+    SchemaValidator,
+    core_schema,
+    from_json,
+    to_json,
+)
 
 if TYPE_CHECKING:
     from .models import Model
 
 _PATCH = "ferro_patch"
 """The validation context key that carries the stored row and the sent names to the swapped node."""
+
+_ROW = "ferro_patch_row"
+"""The validation context key that carries the row to a JSON-mode field validator's unsent fields."""
 
 _WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
 """The core schema nodes a model's validators and its `model` node wrap its fields in."""
@@ -53,6 +63,7 @@ def validate_patch(
     sent: Mapping[str, Any],
     *,
     extra: Mapping[str, Any] | None = None,
+    json_mode: bool = False,
 ) -> dict[str, Any]:
     """Return the validated value of each sent field, as the model would store it.
 
@@ -87,6 +98,7 @@ def validate_patch(
                     dict(stored),
                     frozenset(sent),
                     None if extra is None else dict(extra),
+                    json_mode,
                 )
             },
         )
@@ -136,7 +148,7 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
     title = model_cls.__name__
 
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
-        stored, sent, extra = info.context[_PATCH]
+        stored, sent, extra, json_mode = info.context[_PATCH]
         if not isinstance(data, dict) or not sent <= data.keys():
             raise ValueError(
                 "a before model validator must return the row as a dict holding "
@@ -148,14 +160,52 @@ def _build(model_cls: type[Model], schema: Any) -> SchemaValidator:
             if name not in sent:
                 continue
             try:
-                row, _, _ = fields.validate_assignment(
-                    row, name, data[name], context=info.context
-                )
+                if json_mode:
+                    row[name] = _json_field(name).validate_json(
+                        to_json(
+                            {**{n: None for n in order if n != name}, name: data[name]}
+                        ),
+                        context={**info.context, _ROW: row},
+                    )[0][name]
+                else:
+                    row, _, _ = fields.validate_assignment(
+                        row, name, data[name], context=info.context
+                    )
             except ValidationError as refused:
                 refusals.append(refused)
         if refusals:
             raise _merged(title, refusals)
         return row, extra, set(sent)
+
+    json_fields: dict[str, SchemaValidator] = {}
+
+    def _json_field(name: str) -> SchemaValidator:
+        # The model's fields node with `name` last, its alias dropped (the body
+        # is keyed by field name), and every other field read from the row
+        # unvalidated: one JSON-mode validation runs `name`'s own schema, its
+        # validators included, once, with info.data holding the rest of the row.
+        if name not in json_fields:
+            others = {
+                other: {
+                    **spec,
+                    "schema": core_schema.with_info_plain_validator_function(
+                        lambda _value, info, other=other: info.context[_ROW][other]
+                    ),
+                }
+                for other, spec in node["fields"].items()
+                if other != name
+            }
+            own = {
+                k: v for k, v in node["fields"][name].items() if k != "validation_alias"
+            }
+            one = {**node, "fields": {**others, name: own}}
+            json_fields[name] = SchemaValidator(
+                core_schema.definitions_schema(one, definitions)
+                if definitions
+                else one,
+                config,
+            )
+        return json_fields[name]
 
     inner: Any = core_schema.with_info_plain_validator_function(assign_sent)
     for wrapper in reversed(path):
@@ -206,3 +256,8 @@ def _sent_only(refused: ValidationError, sent: Mapping[str, Any]) -> ValidationE
             line["ctx"] = context
         line_errors.append(line)
     return ValidationError.from_exception_data(refused.title, line_errors)
+
+
+def patch_json(row: Model, raw: bytes) -> frozenset[str]:
+    """Prototype: `row.patch` for a JSON body, each sent field validated in JSON mode."""
+    return row._apply_patch(from_json(raw), json_mode=True)
