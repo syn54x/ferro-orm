@@ -548,6 +548,23 @@ async def test_todays_classes_are_unreachable_inside_models_at_and_restored_afte
         assert [a.slug for a in await author.all()] == ["ada"]
 
 
+async def test_a_reader_of_todays_model_is_unreachable_inside_models_at(connected, pkg):
+    h = harness()
+    await h.apply_through("0003")
+    author = todays(pkg, "Author")
+    reader = ferro.create_dto(
+        "AuthorRead", author, ferro.Read(lambda author: (author.id, author.name))
+    )
+
+    async with h.models_at("0002"):
+        with pytest.raises(SwappedOutModelError, match=r"models\.Author"):
+            await reader.all()
+
+    async with ferro.engines.session():
+        await author(name="Ada", slug="ada").save()
+        assert [row.name for row in await reader.all()] == ["Ada"]
+
+
 async def test_a_settings_error_inside_models_at_reaches_the_test_unchanged(
     connected,
 ):

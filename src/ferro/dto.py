@@ -4,9 +4,9 @@ A model lists its read, write and update DTOs as `Read`, `Write` or `Update`
 around a lambda that names columns. `create_dto` checks one declaration and
 raises every refusal; the metaclass calls it once per entry of a class's own
 `__ferro_dtos__`, so a declared DTO and a made one pass the same checks. A
-write or update DTO resolves to a model input class (`ferro.model_input`), and
-a class declared on `ModelInput` or `ModelUpdate` runs the same checks through
-`_resolve_dto`.
+read DTO resolves to a model reader class (`ferro.reader`), a write or update
+DTO to a model input class (`ferro.model_input`), and a class declared on
+`ModelInput` or `ModelUpdate` runs the same checks through `_resolve_dto`.
 
 `declared_field_refusal` is the one comparison of a field a developer
 declares on a DTO class with the field it must match.
@@ -41,12 +41,13 @@ from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
 from .base import FerroField, ForwardRelation, ManyToManyRelation
-from .columns import retired_clause
+from .columns import retired_clause, secret_class_from_annotation
 from .query.nodes import _row_name, _snake
 
 if TYPE_CHECKING:
     from .model_input import ModelInput, ModelUpdate
     from .models import Model
+    from .reader import ModelReader
 
 FERRO_DTOS = "__ferro_dtos__"
 """The class attribute a model declares its DTOs in."""
@@ -78,7 +79,10 @@ class Read(_Declaration):
     """A read DTO's declaration: the columns a saved row carries out.
 
     A read DTO may list any column of the model, the primary key and a
-    generated column included.
+    generated column included, except a secret column, a column the model
+    sends through a serializer method, and any column of a model with a
+    model serializer. It resolves to a model reader: a class that fetches
+    only the columns it lists.
 
     Args:
         columns: A lambda over the model, its parameter named after the
@@ -92,7 +96,7 @@ class Read(_Declaration):
         from ferro import Read, create_dto
 
         card = create_dto("PostCard", Post, Read(lambda post: (post.id, post.title)))
-        assert (card.kind, card.columns) == ("read", ("id", "title"))
+        assert (card.dto_kind, card.dto_columns) == ("read", ("id", "title"))
         ```
     """
 
@@ -165,19 +169,23 @@ class Update(_Declaration):
 @final
 @dataclass(frozen=True)
 class Dto:
-    """One resolved DTO: its name, its kind, its model and the columns it lists.
+    """One checked DTO: its name, its kind, its model and the columns it lists.
 
-    [`Model.dtos`][ferro.Model.dtos] returns one for each read entry of the
-    model's `__ferro_dtos__`, and [`create_dto`][ferro.create_dto] returns one
-    for a read declaration of your own. A write or update DTO resolves to a
-    model input class instead.
+    [`create_dto`][ferro.create_dto] checks a declaration into this record
+    and builds the DTO's class from it: a
+    [`ModelReader`][ferro.ModelReader] for a read DTO, a
+    [`ModelInput`][ferro.ModelInput] or [`ModelUpdate`][ferro.ModelUpdate]
+    for a write or update DTO. Each class answers the same four facts
+    through `dto_name`, `dto_kind`, `dto_model` and `dto_columns`.
 
     Examples:
         ```python {test=run prelude=reference}
-        from ferro import Dto, Read, create_dto
+        from ferro import Dto
 
-        card = create_dto("PostCard", Post, Read(lambda post: (post.title, post.id)))
-        assert card == Dto(name="PostCard", kind="read", model=Post, columns=("id", "title"))
+        card = Dto(name="PostCard", kind="read", model=Post, columns=("id", "title"))
+        assert repr(card) == (
+            "Dto(name='PostCard', kind='read', model=Post, columns=('id', 'title'))"
+        )
         ```
     """
 
@@ -285,10 +293,12 @@ def create_dto(
     name: str, model: type[Model], declaration: Update
 ) -> type[ModelUpdate[Any]]: ...
 @overload
-def create_dto(name: str, model: type[Model], declaration: Read) -> Dto: ...
+def create_dto(
+    name: str, model: type[Model], declaration: Read
+) -> type[ModelReader[Any]]: ...
 def create_dto(
     name: str, model: type[Model], declaration: Read | Write | Update
-) -> Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]:
+) -> type[ModelReader[Any]] | type[ModelInput[Any]] | type[ModelUpdate[Any]]:
     """Make one DTO of a model, checked as a declared one is.
 
     Use it for a model you cannot edit, such as one from a shared package.
@@ -301,12 +311,13 @@ def create_dto(
             [`Update`][ferro.Update] around a lambda naming the columns.
 
     Returns:
-        The model input of a `Write` or an `Update`, a class named `name`
-            that subclasses [`ModelInput`][ferro.ModelInput]`[model]` or
-            [`ModelUpdate`][ferro.ModelUpdate]`[model]` and whose instance is
-            a body a client sent, or the [`Dto`][ferro.Dto] record of a
-            `Read`. Each gives the columns in the order the model declares
-            them.
+        A class named `name`: for a `Read`, a subclass of
+            [`ModelReader`][ferro.ModelReader]`[model]` that fetches only the
+            listed columns; for a `Write` or an `Update`, a subclass of
+            [`ModelInput`][ferro.ModelInput]`[model]` or
+            [`ModelUpdate`][ferro.ModelUpdate]`[model]` whose instance is a
+            body a client sent. Each gives its columns, in the order the
+            model declares them, as `dto_columns`.
 
     Raises:
         TypeError: The name is not an identifier or is one the model's own
@@ -321,13 +332,15 @@ def create_dto(
         from ferro import Read, create_dto
 
         summary = create_dto("PostSummary", Post, Read(lambda post: (post.id, post.views)))
-        assert summary.columns == ("id", "views")
+        assert summary.dto_columns == ("id", "views")
         assert Post.dtos() == {}
         ```
     """
     dto = _resolve_dto(name, model, declaration)
     if dto.kind == "read":
-        return dto
+        from .reader import reader_from_dto
+
+        return reader_from_dto(dto)
     from .model_input import input_from_dto
 
     return cast("type[ModelInput[Any]] | type[ModelUpdate[Any]]", input_from_dto(dto))
@@ -402,7 +415,9 @@ def _resolve_dto(
 
 def declared_dtos(
     model: type[Model],
-) -> Mapping[str, Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]]:
+) -> Mapping[
+    str, type[ModelReader[Any]] | type[ModelInput[Any]] | type[ModelUpdate[Any]]
+]:
     """Resolve each entry of `model`'s own `__ferro_dtos__` through `create_dto`.
 
     Args:
@@ -522,6 +537,7 @@ def _check_column(
             f"{_RAILS}: {drop}, or write that class yourself."
         )
     if declaration.kind == "read":
+        _check_read_column(model, listed, field_info, name, row)
         return
     if name in model.__ferro_generated__:
         raise TypeError(
@@ -545,6 +561,42 @@ def _check_column(
             f"{listed}, a column of {model_name}, whose model_config sets "
             f"frozen=True, so an update never changes it: {drop}, or remove "
             f"frozen=True from {model_name}'s model_config"
+        )
+
+
+def _check_read_column(
+    model: type[Model], listed: str, field_info: FieldInfo, name: str, row: str
+) -> None:
+    """Refuse a column a reader cannot send as the model would, naming the fix."""
+    leave_out = f"leave {row}.{name} out of the Read lambda"
+    if secret_class_from_annotation(field_info.annotation) is not None:
+        raise TypeError(
+            f"{listed}, a secret column, which a reader would send as stars or "
+            f"as its value: {leave_out}"
+        )
+    decorators = model.__pydantic_decorators__
+    if decorators.model_serializers:
+        raise TypeError(
+            f"{listed}, a column of {model.__name__}, which declares a model "
+            "serializer, and a reader sends its columns without it: a model "
+            "serializer reads the whole row; write that class yourself and "
+            "fill it from the model's rows"
+        )
+    method = next(
+        (
+            serializer.cls_var_name
+            for serializer in decorators.field_serializers.values()
+            if name in serializer.info.fields or "*" in serializer.info.fields
+        ),
+        None,
+    )
+    if method is not None:
+        raise TypeError(
+            f"{listed}, which {model.__name__} sends through its serializer "
+            f"method {method}(), and a reader sends the column without it: move "
+            f"the rule into the column's type, `{name}: Annotated["
+            f"{_type_text(field_info.annotation)}, PlainSerializer(...)]`, or "
+            f"{leave_out}"
         )
 
 

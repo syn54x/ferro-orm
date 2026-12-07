@@ -633,10 +633,21 @@ def test_a_model_input_misuse_fails_the_type_checker():
     ], result.stdout
 
 
+def test_a_model_readers_class_facts_pass_the_type_checker():
+    """A reader class's `dto_columns` is `tuple[str, ...]` and its `dto_name`
+    is `str`, read from `type[ModelReader[Article]]` and from what
+    `create_dto` returns for a `Read`."""
+    result = _run_ty(FIXTURES / "good_model_readers.py")
+    assert result.returncode == 0, (
+        f"model reader class facts must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
 def test_model_dtos_types_each_entry_as_what_it_resolves_to():
-    """`Model.dtos()[name]` is a read DTO's `Dto` or a write or update DTO's
-    model input class, and a caller narrows it with `isinstance` and
-    `issubclass` before reading `dto_columns` or building a body."""
+    """`Model.dtos()[name]` is a read DTO's model reader or a write or update
+    DTO's model input class, and a caller narrows it with `issubclass` before
+    reading `dto_columns` or building a body."""
     result = _run_ty(FIXTURES / "good_model_dtos.py")
     assert result.returncode == 0, (
         f"Model.dtos() entries must type-check once narrowed:\n{result.stdout}\n"
