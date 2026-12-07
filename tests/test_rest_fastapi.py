@@ -11,7 +11,7 @@ import json
 from typing import Annotated, Literal
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 from pydantic import Field as PydanticField
 
 from ferro import Field, Model
@@ -63,7 +63,7 @@ class ControlBody(BaseModel):
     title: str
 
 
-def _app(seen: list):
+def _app(seen: list, install: bool = True, extra=None):
     from fastapi import FastAPI
 
     from ferro.model_input import InputData
@@ -92,6 +92,26 @@ def _app(seen: list):
     async def control(payload: ControlBody):
         return payload
 
+    @app.post("/own-error")
+    async def own_error():
+        return RestArticle(title=5)
+
+    @app.post("/articles/own-error")
+    async def body_route_own_error(data: Annotated[InputData, body(create)]):
+        return RestArticle(title=5)
+
+    @app.post("/articles/caught")
+    async def caught(data: Annotated[InputData, body(create)]):
+        try:
+            data.create_instance(owner_id=9)
+        except ValidationError as error:
+            return {"caught": error.errors(include_url=False)[0]["loc"]}
+        return {"caught": None}
+
+    if extra:
+        extra(app, body)
+    if install:
+        _adapter().install(app)
     return app
 
 
@@ -147,3 +167,94 @@ def test_a_body_the_model_refuses_after_the_key_check_is_not_a_server_error(miss
         response = client.post("/articles", json={"body": "b"})
     assert response.status_code == 422, response.text
     assert response.json()["detail"][0]["loc"] == ["body", missing]
+
+
+def test_a_validation_error_from_the_routes_own_code_is_left_alone():
+    from fastapi.testclient import TestClient
+
+    with TestClient(_app([]), raise_server_exceptions=False) as client:
+        assert client.post("/own-error").status_code == 500
+        assert client.post("/articles/own-error", json={"title": "t"}).status_code == 500
+
+
+def test_a_route_still_catches_the_models_own_validation_error():
+    with _client(_app([])) as client:
+        response = client.post("/articles/caught", json={"body": "b"})
+    assert response.json() == {"caught": ["title"]}
+
+
+def test_without_install_a_body_route_refuses_naming_install():
+    with _client(_app([], install=False)) as client:
+        with pytest.raises(RuntimeError, match=r"ferro\.rest\.fastapi\.install\(app\)"):
+            client.post("/articles", json={"title": "t"})
+
+
+def _clashing_response(app, body):
+    class RestArticleCreate(BaseModel):
+        other: int
+
+    @app.get("/clash", response_model=RestArticleCreate)
+    async def clash():
+        return RestArticleCreate(other=1)
+
+
+def test_an_app_class_named_like_a_dto_is_refused_at_startup_naming_it():
+    from fastapi.testclient import TestClient
+
+    app = _app([], extra=_clashing_response)
+    with pytest.raises(TypeError) as refused:
+        with TestClient(app):
+            pass
+    message = str(refused.value)
+    assert "RestArticleCreate" in message
+    assert "_clashing_response.<locals>.RestArticleCreate" in message
+    assert "rename" in message
+    with pytest.raises(TypeError):
+        app.openapi()
+
+
+OtherCard = create_model("Card", serial=(int, ...))
+
+
+class RestOther(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    card: OtherCard | None = None
+
+
+def _second_card(app, body):
+    from ferro.model_input import InputData, ModelInput
+
+    other = ModelInput(RestOther, "write", ("card",))
+
+    @app.post("/others")
+    async def create_other(data: Annotated[InputData, body(other)]):
+        return {}
+
+
+def test_two_different_nested_definitions_of_one_name_are_refused_at_startup():
+    from fastapi.testclient import TestClient
+
+    with pytest.raises(TypeError, match="Card-In"):
+        with TestClient(_app([], extra=_second_card)):
+            pass
+
+
+def test_a_clash_is_refused_at_startup_when_the_app_has_its_own_lifespan():
+    from contextlib import asynccontextmanager
+
+    from fastapi.testclient import TestClient
+
+    started = []
+
+    def own_lifespan(app, body):
+        @asynccontextmanager
+        async def lifespan(_app):
+            started.append(True)
+            yield
+
+        app.router.lifespan_context = lifespan
+        _clashing_response(app, body)
+
+    with pytest.raises(TypeError, match="RestArticleCreate"):
+        with TestClient(_app([], extra=own_lifespan)):
+            pass
