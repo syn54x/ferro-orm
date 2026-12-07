@@ -91,6 +91,14 @@ def body(model_input: Any) -> Any:
                 "its app was never registered: call ferro.rest.fastapi.install(app) once "
                 "after creating the app."
             )
+        if not getattr(request.app.state, "ferro_rest_checked", False):
+            raise RuntimeError(
+                f"The route {request.url.path} takes a Ferro body ({model_input.name}) but "
+                "the app is serving it without Ferro's startup check. Either its lifespan "
+                "was set after ferro.rest.fastapi.install(app): call install(app) last, "
+                "after the lifespan and every exception handler; or it is served without "
+                "running its lifespan: with TestClient, use `with TestClient(app) as client:`."
+            )
         try:
             data = model_input.accept(await request.body())
         except ValidationError as error:
@@ -198,10 +206,19 @@ def install(app: Any) -> None:
 
     app.openapi = openapi
     inner = app.router.lifespan_context
+    own = app.exception_handlers.get(ValidationError)
 
     @asynccontextmanager
     async def lifespan(running: Any):
+        if app.exception_handlers.get(ValidationError) is not refused:
+            raise TypeError(
+                "A pydantic ValidationError handler was added to the app after "
+                "ferro.rest.fastapi.install(app), replacing Ferro's. Add it before "
+                "ferro.rest.fastapi.install(app); Ferro passes it every error that is not "
+                "a Ferro body's."
+            )
         openapi()  # refuse a clash before the app serves anything
+        app.state.ferro_rest_checked = True
         async with inner(running) as state:
             yield state
 
@@ -209,6 +226,8 @@ def install(app: Any) -> None:
 
     async def refused(request: Request, error: Exception) -> Any:
         if not any(error is seen for seen in _refusals(request)):
+            if own is not None:
+                return await own(request, error)
             raise error
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
