@@ -25,7 +25,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ValidationError
 from starlette.routing import Match
 
-from ferro.model_input import ModelInput
+from ferro.model_input import ModelInput, refused_by_model_input
 from ferro.rest._openapi import (
     SchemaNameClash,
     clash_message,
@@ -35,7 +35,6 @@ from ferro.rest._openapi import (
 )
 
 _PREFIX = "#/components/schemas/"
-_INPUT_METHODS = frozenset({"create_instance", "update_instance"})
 
 
 def _model_input(annotation: Any) -> type | None:
@@ -59,26 +58,16 @@ def _bodies(route: Any) -> list[type]:
     return found
 
 
-def _model_input_frame(error: BaseException) -> Any:
-    """The create/update frame of a model input the error was raised out of."""
-    tb = error.__traceback__
-    while tb is not None:
-        frame = tb.tb_frame
-        if frame.f_code.co_name in _INPUT_METHODS and isinstance(
-            frame.f_locals.get("self"), ModelInput
-        ):
-            return frame
-        tb = tb.tb_next
-    return None
-
-
-def _client_input(error: dict[str, Any], body: Any, server: dict[str, Any]) -> dict[str, Any]:
+def _client_input(error: dict[str, Any], sent: Any) -> dict[str, Any]:
     """Show the client's body where an error's input is the merged row."""
-    sent = error.get("input")
-    if isinstance(sent, Mapping) and any(
-        sent.get(key) is value for key, value in server.items()
+    seen = error.get("input")
+    if (
+        isinstance(sent, dict)
+        and isinstance(seen, Mapping)
+        and set(seen) > set(sent)
+        and all(seen.get(k) == v for k, v in sent.items())
     ):
-        return {**error, "input": dict(body)}
+        return {**error, "input": sent}
     return error
 
 
@@ -197,13 +186,12 @@ def install(app: FastAPI) -> None:
     own = app.exception_handlers.get(ValidationError)
 
     async def refused(request: Request, error: Exception) -> Any:
-        frame = _model_input_frame(error)
-        if frame is None:
+        if refused_by_model_input(error) is None:
             if own is not None:
                 return await own(request, error)
             raise error
         assert isinstance(error, ValidationError)
-        body, server = frame.f_locals["self"], frame.f_locals.get("server_values", {})
+        sent = await request.json()  # Starlette keeps the body it already read
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
         )
@@ -211,7 +199,7 @@ def install(app: FastAPI) -> None:
             request,
             RequestValidationError(
                 [
-                    _client_input({**e, "loc": ("body", *e["loc"])}, body, server)
+                    _client_input({**e, "loc": ("body", *e["loc"])}, sent)
                     for e in error.errors(include_url=False)
                 ]
             ),
