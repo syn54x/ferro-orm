@@ -11,7 +11,27 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import AliasChoices, AliasPath, ValidationError
+
+
+def _validation_key(model: type, name: str) -> str:
+    """The key the model's validator takes for field `name`, by the alias rule."""
+    field = model.model_fields[name]
+    alias = (
+        field.validation_alias if field.validation_alias is not None else field.alias
+    )
+    if alias is None or not model.model_config.get("validate_by_alias", True):
+        return name
+    if isinstance(alias, AliasChoices):
+        alias = alias.choices[0]
+    if isinstance(alias, AliasPath):
+        if len(alias.path) == 1 and isinstance(alias.path[0], str):
+            return alias.path[0]
+        raise TypeError(
+            f"{model.__name__}.{name} is validated through a nested path, so a "
+            "server value cannot be given for it. Fix: give it a plain alias."
+        )
+    return alias
 
 
 class InputData:
@@ -30,7 +50,9 @@ class InputData:
                 f"{self._input.name} is an update DTO: apply its body to a fetched "
                 "row with update_instance(row)."
             )
-        return self._input.model(**self._values, **server_values)
+        model = self._input.model
+        server = {_validation_key(model, n): v for n, v in server_values.items()}
+        return model.model_validate({**self._values, **server})
 
     def update_instance(self, row: Any) -> dict[str, Any]:
         if self._input.kind != "update":
