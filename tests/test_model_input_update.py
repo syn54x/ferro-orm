@@ -21,7 +21,16 @@ import pytest
 from pydantic import TypeAdapter, ValidationError, model_validator
 
 import ferro
-from ferro import Field, Model, ModelInput, ModelUpdate, Update, create_dto, fn
+from ferro import (
+    Dto,
+    Field,
+    Model,
+    ModelInput,
+    ModelUpdate,
+    Update,
+    create_dto,
+    fn,
+)
 from ferro.model_input import refused_by_model_input
 
 COUNTED: list[str] = []
@@ -48,7 +57,15 @@ class Article(Model):
         return self
 
 
-ArticleUpdate: Any = Article.dtos()["ArticleUpdate"]
+def _update_dto(
+    made: Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]],
+) -> type[ModelUpdate[Any]]:
+    """An entry of `Model.dtos()`, narrowed to the update form as a caller narrows it."""
+    assert isinstance(made, type) and not issubclass(made, ModelInput)
+    return made
+
+
+ArticleUpdate = _update_dto(Article.dtos()["ArticleUpdate"])
 
 
 class ArticleRetitle(ModelUpdate[Article]):

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .checks import Check
     from .columns import ColumnSpec, RelationSpec, ReverseSpec
     from .dto import Dto
+    from .model_input import ModelInput, ModelUpdate
     from .query import Predicate, ProjectedQuery, RowSelector
     from .rowsecurity import RowSecurity
     from .session import Session
@@ -502,7 +503,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
     #: refreshed at the same compile choke point.
     __ferro_generated__: ClassVar[dict[str, frozenset[str]]] = {}
     #: The class's own DTOs, resolved from its ``__ferro_dtos__`` at definition.
-    __ferro_dto_map__: ClassVar[Mapping[str, "Dto"]] = MappingProxyType({})
+    __ferro_dto_map__: ClassVar[
+        Mapping[str, "Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]"]
+    ] = MappingProxyType({})
     _enum_fields: ClassVar[dict[str, type[Enum]]] = {}
     #: Field → ``(kind, convert)``: the conversion hydration applies to each
     #: non-null decoded value (an enum class, or a secret type's wrapper).
@@ -1264,7 +1267,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         return Query(cls, session=session).select(*selectors)
 
     @classmethod
-    def dtos(cls) -> Mapping[str, "Dto"]:
+    def dtos(
+        cls,
+    ) -> Mapping[str, "Dto | type[ModelInput[Any]] | type[ModelUpdate[Any]]"]:
         """Return the DTOs this model declares in its own `__ferro_dtos__`.
 
         Each entry is resolved through [`create_dto`][ferro.create_dto] when
@@ -1279,7 +1284,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
         Examples:
             ```python {test=run prelude=reference}
-            from ferro import Field, Model, Read, Update
+            from ferro import Field, Model, ModelUpdate, Read, Update
 
 
             class Article(Model):
@@ -1293,7 +1298,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
 
             assert list(Article.dtos()) == ["ArticleRead", "ArticleUpdate"]
-            assert Article.dtos()["ArticleUpdate"].dto_columns == ("title",)
+            update = Article.dtos()["ArticleUpdate"]
+            assert isinstance(update, type) and issubclass(update, ModelUpdate)
+            assert update.dto_columns == ("title",)
             assert Author.dtos() == {}
             ```
         """

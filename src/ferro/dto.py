@@ -30,6 +30,7 @@ from typing import (
     Union,
     get_args,
     cast,
+    final,
     get_origin,
     overload,
 )
@@ -161,6 +162,7 @@ class Update(_Declaration):
     """Always `"update"`: the DTO carries a change to a row."""
 
 
+@final
 @dataclass(frozen=True)
 class Dto:
     """One resolved DTO: its name, its kind, its model and the columns it lists.
