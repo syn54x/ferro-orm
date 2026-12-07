@@ -2,9 +2,9 @@
 
 import asyncio
 from collections.abc import Mapping
-from types import MappingProxyType
 from contextlib import asynccontextmanager
 from enum import Enum
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
