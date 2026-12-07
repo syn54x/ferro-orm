@@ -125,11 +125,8 @@ def _refusals(framework: str, response) -> list[tuple[str, str]]:
             for e in response.json()["detail"]
             if e["loc"][0] == "body"
         ]
-    return [
-        (e["key"], e["message"])
-        for e in response.json()["extra"]
-        if e.get("source") == "body"
-    ]
+    # Litestar's own answer for a Pydantic body carries no "source" (2.23, 2.25).
+    return [(e["key"], e["message"]) for e in response.json()["extra"]]
 
 
 # 1. A bare parameter is the JSON body.
@@ -207,7 +204,7 @@ def test_the_body_is_documented_as_the_dto_component(framework):
     assert component["required"] == ["title"]
     assert component["additionalProperties"] is False
     assert component["properties"]["title"] == {"title": "Title", "type": "string"}
-    card = "IcCard-In" if framework == "fastapi" else "IcCard"  # #1103 names nested input definitions -In
+    card = "IcCard-In"  # nested input definitions are -In on both frameworks
     assert component["properties"]["card"]["anyOf"][0] == {
         "$ref": f"#/components/schemas/{card}"
     }

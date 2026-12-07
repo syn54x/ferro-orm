@@ -14,9 +14,10 @@ no update half, no `-In` component naming.
 from __future__ import annotations
 
 import inspect
+import logging
 from abc import ABCMeta
 from collections.abc import Iterator, Mapping
-from typing import Any, ClassVar, Generic, TypeVar, get_args, get_origin
+from typing import Any, ClassVar, Generic, NoReturn, TypeVar, get_args, get_origin
 
 from pydantic import AliasChoices, AliasPath, GetCoreSchemaHandler
 from pydantic import GetJsonSchemaHandler
@@ -36,6 +37,18 @@ def _validation_key(model: Any, name: str) -> str:
     if isinstance(alias, AliasPath):
         return str(alias.path[0])
     return alias
+
+
+def refuse_without_ferro_plugin(target_type: Any) -> NoReturn:
+    """Refuse a body Litestar decodes with no FerroPlugin on its app."""
+    message = (
+        f"{target_type.__name__} is a Ferro model input, and this Litestar app has no "
+        "FerroPlugin to decode it. Fix it: Litestar(..., plugins=[FerroPlugin()]), "
+        "with FerroPlugin imported from ferro.rest.litestar."
+    )
+    # Litestar answers a bare 500 and logs it only in debug mode.
+    logging.getLogger("ferro.rest").error(message)
+    raise RuntimeError(message)  # not a ValueError: msgspec would make that a 400
 
 
 class _ModelInputMeta(ABCMeta):
@@ -122,6 +135,13 @@ class ModelInput(Mapping[str, Any], Generic[M], metaclass=_ModelInputMeta):
             "required": [k for k in whole.get("required", ()) if k in listed],
             "additionalProperties": False,
         }
+
+    # Litestar 2 reads a body type's `_decoder` before the app's type decoders
+    # (litestar/_signature/model.py `_deserializer`); FerroPlugin's decoder is set
+    # in its place on each class an app with the plugin serves.
+    @staticmethod
+    def _decoder(target_type: Any, value: Any) -> Any:
+        refuse_without_ferro_plugin(target_type)
 
     def create_instance(self, **server_values: Any) -> M:
         """Build an unsaved row: the model validates client and server values once."""

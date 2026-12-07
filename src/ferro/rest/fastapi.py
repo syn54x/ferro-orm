@@ -25,6 +25,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.routing import Match
 
 from ferro.model_input import ModelInput
+from ferro.rest import raised_by_model_input
 from ferro.rest._openapi import (
     SchemaNameClash,
     clash_message,
@@ -34,7 +35,6 @@ from ferro.rest._openapi import (
 )
 
 _PREFIX = "#/components/schemas/"
-_INPUT_METHODS = frozenset({"create_instance", "update_instance"})
 
 
 def _model_input(annotation: Any) -> type | None:
@@ -56,19 +56,6 @@ def _bodies(route: Any) -> list[type]:
     if isinstance(route, APIRoute):
         visit(route.dependant)
     return found
-
-
-def _from_model_input(error: BaseException) -> bool:
-    """Whether the error was raised out of a model input's create/update."""
-    tb = error.__traceback__
-    while tb is not None:
-        frame = tb.tb_frame
-        if frame.f_code.co_name in _INPUT_METHODS and isinstance(
-            frame.f_locals.get("self"), ModelInput
-        ):
-            return True
-        tb = tb.tb_next
-    return False
 
 
 def _app_classes(app: FastAPI, name: str) -> list[type]:
@@ -186,7 +173,7 @@ def install(app: FastAPI) -> None:
     own = app.exception_handlers.get(ValidationError)
 
     async def refused(request: Request, error: Exception) -> Any:
-        if not _from_model_input(error):
+        if not raised_by_model_input(error):
             if own is not None:
                 return await own(request, error)
             raise error

@@ -308,10 +308,10 @@ LsArticleCreateClash.__name__ = "LsArticleCreate"
 LsArticleCreateClash.__qualname__ = "LsArticleCreate"
 
 
-def _innermost(error: BaseException) -> BaseException:
+def _innermost(error: BaseException) -> str:
     while isinstance(error, BaseExceptionGroup):
         error = error.exceptions[0]
-    return error
+    return getattr(error, "detail", str(error))  # Litestar's str() prefixes "500: "
 
 
 def test_an_app_class_named_as_a_dto_is_refused_at_startup():
@@ -327,7 +327,7 @@ def test_an_app_class_named_as_a_dto_is_refused_at_startup():
     with pytest.raises(Exception) as refused:
         with _client(app):
             pass
-    assert str(_innermost(refused.value)) == (
+    assert _innermost(refused.value) == (
         "The OpenAPI schema name 'LsArticleCreate' belongs to two different schemas: "
         "the body of the DTO LsArticleCreate on LsArticle, and the class "
         "tests.test_rest_litestar.LsArticleCreate. Rename one of them: a DTO in its "
@@ -360,7 +360,7 @@ def test_two_different_nested_schemas_of_one_name_are_refused_at_startup():
     with pytest.raises(Exception) as refused:
         with _client(app):
             pass
-    assert str(_innermost(refused.value)) == (
+    assert _innermost(refused.value) == (
         "The OpenAPI schema name 'LsCard-In' belongs to two different schemas: the class "
         "LsCard nested in the body of the DTO LsArticleCreate on LsArticle, and the class "
         "LsCard nested in the body of the DTO LsOtherCreate on LsOther. Rename one of "
