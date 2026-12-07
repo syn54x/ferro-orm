@@ -1170,6 +1170,18 @@ field have no stored form and are refused, each naming its fix. Pinned by
 
 ---
 
+## I-20: A public interface is designed from the Ferro developer's wish code
+
+Before proposals for a public interface are compared, write the 5 to 10 lines
+the Ferro developer would wish to write, and measure each proposal by its
+distance from them. The developer, and what they assume coming from Pydantic
+and their web framework, are described in
+`docs/solutions/patterns/ferro-developer.md` (ADR-0068). Each assumption there
+is honoured or refused loudly (I-6). When a decision keeps or breaks such an
+assumption, the pull request that makes it adds a line to that list.
+
+---
+
 ## Agent skills
 
 ### Issue tracker
