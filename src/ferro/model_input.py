@@ -386,7 +386,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
 
         Returns:
             An unsaved model instance equal to the constructor's for the same
-            values.
+                values.
 
         Raises:
             ValidationError: The model refused a value. It is the model's own
@@ -440,8 +440,8 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
 
         Returns:
             Each sent field's value under its field's name, an aliased key
-            included; where a body sends two keys of one field, the value the
-            model's validator would take.
+                included; where a body sends two keys of one field, the value the
+                model's validator would take.
         """
         built: dict[str, Any] = {}
         for column, keys in type(self).__ferro_accepted__.items():
@@ -636,8 +636,8 @@ def refused_by_model_input(error: BaseException) -> type[_ModelBody[Any]] | None
 
     Returns:
         The DTO class, for a `ValidationError` that `create_instance` raised;
-        `None` for any other exception, the model's own constructor's
-        included.
+            `None` for any other exception, the model's own constructor's
+            included.
     """
     marked = getattr(error, _MARKER, None)
     return marked if isinstance(marked, _ModelBodyMeta) else None

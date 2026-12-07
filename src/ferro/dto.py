@@ -292,10 +292,11 @@ def create_dto(
             [`Update`][ferro.Update] around a lambda naming the columns.
 
     Returns:
-        For a `Write`, the model input: a class named `name` that subclasses
-        `ModelInput[model]`, whose instance is a body a client sent. For a
-        `Read` or an `Update`, the DTO's [`Dto`][ferro.Dto] record. Either
-        gives the columns in the order the model declares them.
+        The model input of a `Write`, a class named `name` that subclasses
+            [`ModelInput`][ferro.ModelInput]`[model]` and whose instance is a
+            body a client sent, or the [`Dto`][ferro.Dto] record of a `Read` or
+            an `Update`. Either gives the columns in the order the model
+            declares them.
 
     Raises:
         TypeError: The name is not an identifier or is one the model's own
@@ -397,7 +398,7 @@ def declared_dtos(model: type[Model]) -> Mapping[str, Dto | type[ModelInput[Any]
 
     Returns:
         A read-only mapping from each DTO's name to what `create_dto` makes
-        of it, in declaration order; empty when the class body declares none.
+            of it, in declaration order; empty when the class body declares none.
 
     Raises:
         TypeError: `__ferro_dtos__` is not a dict, or `create_dto` refuses
@@ -567,7 +568,7 @@ def declared_field_refusal(
 
     Returns:
         `None` when the two match, else the refusal, which ends with the
-        line to write in place of the declared field.
+            line to write in place of the declared field.
     """
     line = f"Write `{_field_line(field, expected)}`."
     if _carries_option(declared):
