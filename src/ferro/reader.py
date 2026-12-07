@@ -10,7 +10,7 @@ import warnings
 import operator
 from copy import copy
 from typing import get_args
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Generic, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, create_model
 from pydantic._internal._model_construction import ModelMetaclass
@@ -18,6 +18,13 @@ from pydantic._internal._model_construction import ModelMetaclass
 from pydantic_core import PydanticUndefined
 
 from .query import Query
+
+M = TypeVar("M")
+
+
+def _spell(annotation: Any) -> str:
+    """An annotation as the developer writes it: `int`, not `<class 'int'>`."""
+    return annotation.__name__ if isinstance(annotation, type) else repr(annotation)
 
 
 def _own(cls: type, slot: str, name: str):
@@ -34,7 +41,7 @@ def _own(cls: type, slot: str, name: str):
 
 
 class _ReaderMeta(ModelMetaclass):
-    """PROTOTYPE: `class R(ModelReader, of=Model)` returns the reader the one builder makes.
+    """PROTOTYPE: `class R(ModelReader[Model])` returns the reader the one builder makes.
 
     The dto_* properties live here, so the class answers and a row never does.
     """
@@ -48,14 +55,24 @@ class _ReaderMeta(ModelMetaclass):
         return _own(cls, "__ferro_dto_kind__", "dto_kind")
 
     @property
-    def dto_model(cls) -> type:
+    def dto_model(cls: "type[ModelReader[M]]") -> type[M]:
         return _own(cls, "__ferro_of__", "dto_model")
 
     @property
     def dto_columns(cls) -> tuple[str, ...]:
         return _own(cls, "__ferro_reader_columns__", "dto_columns")
 
-    def __new__(mcs, name, bases, namespace, of=None, **kwargs):
+    def __new__(mcs, name, bases, namespace, _ferro_built=False, **kwargs):
+        # ModelReader itself, Pydantic's parametrized ModelReader[Article] and the
+        # one builder's own class build as usual; a developer's class is rebuilt.
+        of = None if _ferro_built else next(
+            (
+                base.__pydantic_generic_metadata__["args"][0]
+                for base in bases
+                if base.__pydantic_generic_metadata__.get("origin") is ModelReader
+            ),
+            None,
+        ) if "__pydantic_generic_metadata__" not in kwargs and globals().get("ModelReader") else None
         if of is None:
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         # Read the declared fields as Pydantic reads them, then build from the columns.
@@ -65,14 +82,14 @@ class _ReaderMeta(ModelMetaclass):
             if info.annotation != reader.model_fields[field].annotation:
                 raise TypeError(
                     f"{name}.{field} is declared {info.annotation!r}; write "
-                    f"`{field}: {reader.model_fields[field].annotation!r}`."
+                    f"`{field}: {_spell(reader.model_fields[field].annotation)}`."
                 )
         reader.__module__ = namespace["__module__"]
         reader.__qualname__ = namespace["__qualname__"]
         return reader
 
 
-class ModelReader(BaseModel, metaclass=_ReaderMeta):
+class ModelReader(BaseModel, Generic[M], metaclass=_ReaderMeta):
     """PROTOTYPE: a read-only class over some of a model's columns."""
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
@@ -99,7 +116,7 @@ class ModelReader(BaseModel, metaclass=_ReaderMeta):
         return cls._read_query().where(predicate)
 
 
-def make_reader(name: str, model: type, columns: tuple[str, ...]) -> type[ModelReader]:
+def make_reader(name: str, model: type, columns: tuple[str, ...]) -> type[ModelReader[Any]]:
     """PROTOTYPE: build a reader of `model` over `columns`, in model order."""
     ordered = tuple(c for c in model.model_fields if c in columns)
     fields = {c: (model.model_fields[c].annotation, copy(model.model_fields[c])) for c in ordered}
@@ -111,8 +128,8 @@ def make_reader(name: str, model: type, columns: tuple[str, ...]) -> type[ModelR
         fields[key] = (info.annotation, info)
     with warnings.catch_warnings():
         # A column may share a dto_* property's name; it reads as the column on a row.
-        warnings.filterwarnings("ignore", message=r'Field name ".*" in ".*" shadows an attribute in parent "ModelReader"')
-        reader = create_model(name, __base__=ModelReader, __module__=model.__module__, **fields)
+        warnings.filterwarnings("ignore", message=r'Field name ".*" in ".*" shadows an attribute in parent "ModelReader')
+        reader = create_model(name, __base__=ModelReader[model], __module__=model.__module__, __cls_kwargs__={"_ferro_built": True}, **fields)
     reader.__ferro_of__ = model
     reader.__ferro_reader_columns__ = ordered
     reader.__ferro_dto_name__ = name
