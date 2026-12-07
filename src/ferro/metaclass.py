@@ -105,6 +105,7 @@ def _type_name(annotation: Any) -> str:
 
 _RESERVED_FIELDS = {
     "pk": "the primary-key accessor",
+    "patch": "the method that applies a partial update",
     "dtos": "the method that returns the model's DTOs",
 }
 """Each name every model defines, which a field would hide, and what it names."""
@@ -373,25 +374,31 @@ def generated_refusal(model_cls: type, name: str) -> str:
     )
 
 
-def _generated_setattr(inherited: Any):
-    """Refuse assigning a generated field; clear it when an input is assigned.
+def clear_stale_generated(instance: BaseModel, changed: Iterable[str]) -> None:
+    """Set to None each generated column that reads one of the `changed` columns.
 
     The instance holds the value the database returned. Once a column the
     expression reads changes, that value is stale, so the field reads `None`
-    until the next save reads it back (ADR-0058).
+    until the next save reads it back (ADR-0058). Assignment and
+    `Model.patch` both clear through here.
     """
+    changed = frozenset(changed)
+    for name, inputs in type(instance).__ferro_generated__.items():
+        if not inputs.isdisjoint(changed):
+            instance.__dict__[name] = None
+
+
+def _generated_setattr(inherited: Any):
+    """Refuse assigning a generated field; clear it when an input is assigned."""
 
     def __setattr__(self: BaseModel, name: str, value: Any) -> None:
-        generated = type(self).__ferro_generated__
-        if name in generated:
+        if name in type(self).__ferro_generated__:
             raise TypeError(
                 f"{generated_refusal(type(self), name)}; assign those columns "
                 "and save() instead"
             )
         inherited(self, name, value)
-        for field_name, inputs in generated.items():
-            if name in inputs:
-                self.__dict__[field_name] = None
+        clear_stale_generated(self, (name,))
 
     return __setattr__
 
@@ -585,10 +592,14 @@ class ModelMetaclass(type(BaseModel)):
         # Phase 2: Class Creation
         with warnings.catch_warnings():
             if historical:
-                # Pydantic warns that the recorded column hides `Model.pk`.
-                warnings.filterwarnings(
-                    "ignore", message='Field name "pk" in ', category=UserWarning
-                )
+                # Pydantic warns that a recorded column hides `Model.pk`, or
+                # another name every model defines.
+                for field in _RESERVED_FIELDS:
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=f'Field name "{field}" in ',
+                        category=UserWarning,
+                    )
             cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         _lift_inherited_relation_marks(cls)
 

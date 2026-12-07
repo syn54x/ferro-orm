@@ -371,6 +371,60 @@ Every column but `plan` and the primary key is in the `SET`.
 
 Two rules matter most. A partial save is an update, so it needs a persisted instance: on a transient one, `only=` and `exclude=` raise `ValueError`. And a call takes one write-set, not both. The [`Model.save`](../api/model.md#ferro.Model.save) reference lists the rest: which names count as columns, and which write-sets are empty and refused.
 
+### Partial updates from a mapping with `patch()`
+
+[`patch()`][ferro.Model.patch] applies a mapping of field names to new values, such as the JSON object a client sent, and returns the names it set, ready to pass to `save(only=...)`:
+
+```python
+--8<-- "docs/examples/mutations.py:patch"
+```
+
+The row now holds the new name and view count, and `plan` kept `"pro"`.
+
+The fetch, the save and the refresh send these statements:
+
+=== "SQLite"
+
+    ```sql
+    -- mutations.py:patch (sqlite)
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = ?
+    LIMIT ?;
+
+    UPDATE "customer"
+    SET "name" = ?, "views" = ?
+    WHERE "id" = ?;
+
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = ?
+    LIMIT ?;
+    ```
+
+=== "PostgreSQL"
+
+    ```sql
+    -- mutations.py:patch (postgres)
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = $1
+    LIMIT $2;
+
+    UPDATE "customer"
+    SET "name" = $1, "views" = $2
+    WHERE "id" = $3;
+
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = $1
+    LIMIT $2;
+    ```
+
+The `UPDATE` sets only `name` and `views`.
+
+`patch()` validates only the fields you send, so a row saved before a rule was tightened can still be patched as long as the patch leaves that column alone. When a cross-field rule such as a `@model_validator` refuses the result, the error reports only the mapping you sent as its input, never the stored row, so a route that returns `error.errors()` sends the client no column it did not send.
+
 ## Batch updates and deletes
 
 `update(**values)` and `delete()` on a query change every matching row in one statement, without loading instances. Each returns the number of rows it changed:
