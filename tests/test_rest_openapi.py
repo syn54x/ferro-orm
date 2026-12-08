@@ -6,7 +6,6 @@ input_components(ArticleCreate)
 ```
 """
 
-import json
 import subprocess
 import sys
 from typing import Annotated, Any, Literal
@@ -139,15 +138,19 @@ def _python(code: str) -> subprocess.CompletedProcess:
 
 
 def test_the_shared_module_imports_no_web_framework():
-    blocked = "import sys; sys.modules[\"fastapi\"] = None; sys.modules[\"litestar\"] = None; "
+    blocked = (
+        'import sys; sys.modules["fastapi"] = None; sys.modules["litestar"] = None; '
+    )
     assert _python(blocked + "import ferro.rest._openapi").returncode == 0
-    plain = _python("import sys, ferro; print(\"fastapi\" in sys.modules, \"litestar\" in sys.modules)")
+    plain = _python(
+        'import sys, ferro; print("fastapi" in sys.modules, "litestar" in sys.modules)'
+    )
     assert plain.stdout.split() == ["False", "False"], plain.stderr
 
 
 def test_the_fastapi_piece_without_fastapi_names_the_extra():
     result = _python(
-        "import sys; sys.modules[\"fastapi\"] = None; import ferro; import ferro.rest.fastapi"
+        'import sys; sys.modules["fastapi"] = None; import ferro; import ferro.rest.fastapi'
     )
     raised = result.stderr.strip().splitlines()[-1]
     assert raised.startswith("ImportError: "), result.stderr

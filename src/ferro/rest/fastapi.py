@@ -155,7 +155,9 @@ def _app_class_named(app: FastAPI, name: str) -> type | None:
             dependants = [route.dependant]
             while dependants:
                 dependant = dependants.pop()
-                todo.extend(param.field_info.annotation for param in dependant.body_params)
+                todo.extend(
+                    param.field_info.annotation for param in dependant.body_params
+                )
                 dependants.extend(dependant.dependencies)
     while todo:
         annotation = todo.pop()
@@ -255,7 +257,10 @@ def install(app: FastAPI) -> None:
     app.openapi = openapi  # ty: ignore[invalid-assignment]
 
     async def answer(request: Request, error: Exception) -> Any:
-        if not isinstance(error, ValidationError) or refused_by_model_input(error) is None:
+        if (
+            not isinstance(error, ValidationError)
+            or refused_by_model_input(error) is None
+        ):
             # Not Ferro's: the handler that would have taken it without Ferro's.
             if own is not None:
                 return await _answer_with(own, request, error)

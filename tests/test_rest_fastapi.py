@@ -28,7 +28,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    model_validator,
+)
 from pydantic import Field as PydanticField
 
 import ferro
@@ -154,7 +160,9 @@ def test_a_route_that_catches_the_refusal_gets_the_models_own_error():
 def test_a_validation_error_from_the_routes_own_code_stays_a_500():
     with TestClient(_app(), raise_server_exceptions=False) as client:
         assert client.post("/own-error").status_code == 500
-        assert client.post("/articles/own-error", json={"title": "t"}).status_code == 500
+        assert (
+            client.post("/articles/own-error", json={"title": "t"}).status_code == 500
+        )
 
 
 def _teapot(
@@ -181,7 +189,9 @@ def test_the_apps_own_handler_before_install_answers_every_other_validation_erro
 ):
     with TestClient(_app(extra=lambda app: _teapot(app, caught, sync=sync))) as client:
         assert client.post("/own-error").status_code == 418
-        assert client.post("/articles/own-error", json={"title": "t"}).status_code == 418
+        assert (
+            client.post("/articles/own-error", json={"title": "t"}).status_code == 418
+        )
         refused = client.post("/articles", json={"title": 5})
     assert refused.status_code == 422
     assert refused.json()["detail"][0]["loc"] == ["body", "title"]
