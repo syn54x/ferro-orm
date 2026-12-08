@@ -61,7 +61,7 @@ class Dog(BaseModel):
 Pet = Annotated[Cat | Dog, PydanticField(discriminator="kind")]
 
 
-class Article(Model):
+class RestArticle(Model):
     __ferro_table__ = "rest_article"
 
     id: int | None = Field(default=None, primary_key=True)
@@ -73,7 +73,7 @@ class Article(Model):
     is_admin: bool = False
 
 
-class ArticleCreate(ModelInput[Article]):
+class ArticleCreate(ModelInput[RestArticle]):
     title: str
     body: str
     card: Card | None
@@ -113,11 +113,11 @@ def _app(*, installed: bool = True, extra=None) -> FastAPI:
 
     @app.post("/own-error")
     async def own_error():
-        return Article(title=5)  # ty: ignore[invalid-argument-type]
+        return RestArticle(title=5)  # ty: ignore[invalid-argument-type]
 
     @app.post("/articles/own-error")
     async def body_route_own_error(body: ArticleCreate):
-        return Article(title=5)  # ty: ignore[invalid-argument-type]
+        return RestArticle(title=5)  # ty: ignore[invalid-argument-type]
 
     if extra is not None:
         extra(app)
@@ -282,7 +282,7 @@ def test_a_422_shows_the_clients_body_and_never_a_server_value():
     assert "owner_id" not in response.text
 
 
-class Note(Model):
+class RestNote(Model):
     __ferro_table__ = "rest_note"
 
     id: int | None = Field(default=None, primary_key=True)
@@ -298,7 +298,7 @@ class Note(Model):
         return row
 
 
-class NoteCreate(ModelInput[Note]):
+class NoteCreate(ModelInput[RestNote]):
     title: str
     body: str
 
@@ -361,14 +361,14 @@ class _App:
         serial: int
 
 
-class Shop(Model):
+class RestShop(Model):
     __ferro_table__ = "rest_shop"
 
     id: int | None = Field(default=None, primary_key=True)
     card: _App.Card | None = None
 
 
-class ShopCreate(ModelInput[Shop]):
+class ShopCreate(ModelInput[RestShop]):
     card: _App.Card | None
 
 
@@ -386,14 +386,14 @@ def _second_card(app: FastAPI) -> None:
 
 CLASH_WITH_AN_APP_CLASS = (
     "The OpenAPI schema name 'ArticleCreate' belongs to two different schemas: "
-    "the body of the DTO ArticleCreate on Article, and the class "
+    "the body of the DTO ArticleCreate on RestArticle, and the class "
     f"{__name__}._App.ArticleCreate. Rename one of them: a DTO in its model's "
     "__ferro_dtos__, a class where it is defined."
 )
 CLASH_OF_TWO_CARDS = (
     "The OpenAPI schema name 'Card-In' belongs to two different schemas: the class "
-    "Card nested in the body of the DTO ArticleCreate on Article, and the class Card "
-    "nested in the body of the DTO ShopCreate on Shop. Rename one of them: a DTO in "
+    "Card nested in the body of the DTO ArticleCreate on RestArticle, and the class Card "
+    "nested in the body of the DTO ShopCreate on RestShop. Rename one of them: a DTO in "
     "its model's __ferro_dtos__, a class where it is defined."
 )
 
@@ -433,7 +433,7 @@ def test_a_schema_name_clash_stops_startup_naming_both_owners(
     assert str(from_openapi.value) == message
 
 
-class ArticleEdit(ModelUpdate[Article]):
+class ArticleEdit(ModelUpdate[RestArticle]):
     title: str
     card: Card | None
 
@@ -442,7 +442,7 @@ def _edits(app: FastAPI) -> None:
     @app.patch("/articles/{pk}")
     async def update_article(pk: int, body: ArticleEdit) -> None:
         async with ferro.engines.session():
-            row = await Article.get(pk)
+            row = await RestArticle.get(pk)
             await row.save(only=body.update_instance(row))
 
 
@@ -452,7 +452,7 @@ def _edits(app: FastAPI) -> None:
 async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(db_url, title):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
-        saved = Article(title="kept")
+        saved = RestArticle(title="kept")
         await saved.save()
         with pytest.raises(ValidationError) as assigned:
             saved.patch({"title": title})
@@ -465,7 +465,7 @@ async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(db_url,
     ]
     assert response.json()["detail"][0]["loc"] == ["body", "title"]
     async with ferro.engines.session():
-        assert (await Article.get(saved.id)).title == "kept"
+        assert (await RestArticle.get(saved.id)).title == "kept"
 
 
 def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullability():
@@ -484,7 +484,7 @@ def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullab
 
 
 VALIDATED: list[str] = []
-"""Each run of `Post.title`'s validator."""
+"""Each run of `RestPost.title`'s validator."""
 
 
 def _count(value: str) -> str:
@@ -492,9 +492,11 @@ def _count(value: str) -> str:
     return value
 
 
-class Post(Model):
+class RestPost(Model):
     __ferro_table__ = "rest_post"
-    __ferro_dtos__ = {"PostRead": Read(lambda post: (post.id, post.title))}
+    __ferro_dtos__ = {
+        "PostRead": Read(lambda rest_post: (rest_post.id, rest_post.title))
+    }
 
     id: int | None = Field(default=None, primary_key=True)
     title: Annotated[str, AfterValidator(_count)] = Field(max_length=10)
@@ -507,7 +509,7 @@ def _reader(made: type) -> type[ModelReader[Any]]:
     return made
 
 
-post_read = _reader(Post.dtos()["PostRead"])
+post_read = _reader(RestPost.dtos()["PostRead"])
 
 
 def _posts(app: FastAPI) -> None:

@@ -39,7 +39,7 @@ class Dog(BaseModel):
     good: bool
 
 
-class Article(Model):
+class OpenApiArticle(Model):
     __ferro_table__ = "rest_openapi_article"
 
     id: int | None = Field(default=None, primary_key=True)
@@ -48,7 +48,7 @@ class Article(Model):
     pet: Annotated[Cat | Dog, PydanticField(discriminator="kind")]
 
 
-class ArticleCreate(ModelInput[Article]):
+class ArticleCreate(ModelInput[OpenApiArticle]):
     title: str
     card: Card
     pet: Cat | Dog
@@ -89,14 +89,14 @@ class _Elsewhere:
         serial: int
 
 
-class Shop(Model):
+class OpenApiShop(Model):
     __ferro_table__ = "rest_openapi_shop"
 
     id: int | None = Field(default=None, primary_key=True)
     card: _Elsewhere.Card
 
 
-class ShopCreate(ModelInput[Shop]):
+class ShopCreate(ModelInput[OpenApiShop]):
     card: _Elsewhere.Card
 
 
@@ -111,8 +111,8 @@ def test_two_different_schemas_under_one_name_are_refused_naming_both_owners():
         collect_input_components([ArticleCreate, ShopCreate])
     assert str(clash.value) == (
         "The OpenAPI schema name 'Card-In' belongs to two different schemas: the class "
-        "Card nested in the body of the DTO ArticleCreate on Article, and the class Card "
-        "nested in the body of the DTO ShopCreate on Shop. Rename one of them: a DTO in "
+        "Card nested in the body of the DTO ArticleCreate on OpenApiArticle, and the class Card "
+        "nested in the body of the DTO ShopCreate on OpenApiShop. Rename one of them: a DTO in "
         "its model's __ferro_dtos__, a class where it is defined."
     )
     assert clash.value.name == "Card-In"
@@ -125,7 +125,7 @@ def test_a_clash_with_an_app_class_names_it_by_module_and_qualified_name():
     )
     assert message == (
         "The OpenAPI schema name 'ArticleCreate' belongs to two different schemas: "
-        "the body of the DTO ArticleCreate on Article, and the class "
+        "the body of the DTO ArticleCreate on OpenApiArticle, and the class "
         "app.schemas.ArticleCreate. Rename one of them: a DTO in its model's "
         "__ferro_dtos__, a class where it is defined."
     )
