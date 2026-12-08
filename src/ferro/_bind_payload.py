@@ -564,10 +564,11 @@ def _keep_write_set(
 def save_writes_nothing(instance: Any, only: object) -> bool:
     """Tell whether `instance.save(only=only)` has no column to write.
 
-    The primary key is never written, so an `only` that is empty or names
-    only the primary key writes nothing: such a save sends no statement and
-    returns. A mixin that changes a column on every save asks this first, so
-    a save that writes nothing leaves the instance as the row holds it.
+    On a saved instance the primary key is never written, so an `only` that
+    is empty or names only the primary key writes nothing: such a save sends
+    no statement and returns. A mixin that changes a column on save asks this
+    first, so a save that writes nothing leaves the instance as the row holds
+    it.
 
     Args:
         instance: The model instance about to be saved.
@@ -576,7 +577,8 @@ def save_writes_nothing(instance: Any, only: object) -> bool:
     Returns:
         `True` when the save would write nothing. `False` for `None`, which
             writes every column, for a set of names with a column to write,
-            and for a value `save` refuses, which raises there.
+            for an instance not saved yet, whose save inserts it or refuses
+            `only=`, and for a value `save` refuses, which raises there.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -586,8 +588,18 @@ def save_writes_nothing(instance: Any, only: object) -> bool:
         assert save_writes_nothing(post, set())
         assert save_writes_nothing(post, {"id"})
         assert not save_writes_nothing(post, {"views"})
+
+        # A new instance inserts, and save refuses only= on it.
+        assert not save_writes_nothing(Post(title="Draft", author_id=1), set())
+        # save refuses a bare string and a name that is not a string.
+        assert not save_writes_nothing(post, "title")
+        assert not save_writes_nothing(post, [5])
         ```
     """
+    from .models import _is_persisted  # models imports this module
+
+    if not _is_persisted(instance):
+        return False
     try:
         names = normalize_save_columns(only, param="only")
     except TypeError:
