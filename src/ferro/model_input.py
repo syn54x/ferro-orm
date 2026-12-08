@@ -21,6 +21,7 @@ import inspect
 import logging
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -904,4 +905,80 @@ def server_values_refusal(
         f"{keys}, so they came from the server. Ferro answers this as a server "
         f"error rather than show them to the client in a {client_status}. Fix the "
         f"server values passed to {cls.__name__}.create_instance()."
+    )
+
+
+def _value_sent(sent: Mapping[str, Any], error: ErrorDetails) -> Any:
+    """The client's own value at an error's place; a missing field's is the mapping lacking it.
+
+    Read from what was sent and never from the model's error, whose input may
+    hold a server value.
+    """
+    node: Any = sent
+    loc = error["loc"]
+    for step in loc[:-1] if error["type"] == "missing" else loc:
+        if isinstance(node, Mapping):
+            # A step that is not a key is a union's tag: its value is this mapping.
+            node = node.get(step, node)
+        elif isinstance(node, list) and isinstance(step, int) and step < len(node):
+            node = node[step]
+        else:
+            break
+    return node
+
+
+@dataclass(frozen=True)
+class ClientRefusal:
+    """A model's refusal of values the client sent, for the framework's validation answer."""
+
+    body: _ModelBody[Any]
+    """The refused body, holding the keys and values the client sent."""
+    errors: tuple[ErrorDetails, ...]
+    """Each error at the key the client sent, its input the client's value there."""
+
+
+@dataclass(frozen=True)
+class ServerRefusal:
+    """A model's refusal of a value the client did not send, for a server error."""
+
+    body: _ModelBody[Any]
+    """The refused body."""
+    message: str
+    """The server error's message, naming the model, the places and the fix."""
+
+
+def classify_refusal(
+    error: BaseException, client_status: int
+) -> ClientRefusal | ServerRefusal | None:
+    """Decide whose error a model's refusal of a body is: the client's or the server's.
+
+    One error about a value the client did not send makes the whole refusal
+    the server's, so none of it is shown to the client.
+
+    Args:
+        error: Any exception.
+        client_status: The status the framework answers a client's refusal
+            with, which the server's message names.
+
+    Returns:
+        A `ClientRefusal` when every error is about a value the client sent;
+            a `ServerRefusal` when any is not; `None` when `error` is no
+            model refusal of a body.
+    """
+    body = refused_by_model_input(error)
+    if body is None or not isinstance(error, ValidationError):
+        return None
+    errors = error.errors(include_url=False)
+    placed = [as_sent(e, body) for e in errors]
+    servers = [e for e, at in zip(errors, placed) if at is None]
+    if servers:
+        return ServerRefusal(body, server_values_refusal(body, servers, client_status))
+    sent = {key: body[key] for key in body._sent or ()}
+    return ClientRefusal(
+        body,
+        tuple(
+            ErrorDetails(**{**at, "input": _value_sent(sent, at)})
+            for at in placed
+            if at is not None
+        ),
     )
