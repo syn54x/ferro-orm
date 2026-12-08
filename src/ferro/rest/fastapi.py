@@ -101,17 +101,26 @@ class _StartupCheckGuard:
         await self.app(scope, receive, send)
 
 
+def _sent_by_client(error: ErrorDetails, sent: Any, accepted: frozenset[str]) -> bool:
+    """Whether an error is at a value the client sent, or one it left out and may send.
+
+    The model validated the client's values merged with the server values. An
+    error at a key the client did not send is about a server value, unless it
+    is a key the DTO lists that nobody sent (a missing field).
+    """
+    loc = error["loc"]
+    if not loc or (isinstance(sent, Mapping) and loc[0] in sent):
+        return True
+    return error["type"] == "missing" and len(loc) == 1 and loc[0] in accepted
+
+
 def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[str, Any]:
     """One of the model's errors as a 422 entry: under `prefix`, showing what was sent.
 
-    The model validated the client's values merged with the server values, so
-    a container it reports as the input (the row, for a missing field or a
-    model-level rule) may hold a server value. The entry shows the client's
-    value at the same place instead, which holds none.
+    The entry's input is the client's own value at the error's place, read from
+    the request and never from the model's error, which may hold a server
+    value. A missing field's place is the mapping that lacks it.
     """
-    entry: dict[str, Any] = {**error, "loc": (*prefix, *error["loc"])}
-    if not isinstance(error["input"], Mapping):
-        return entry
     node = sent
     loc = error["loc"]
     for step in loc[:-1] if error["type"] == "missing" else loc:
@@ -121,8 +130,8 @@ def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[st
         elif isinstance(node, list) and isinstance(step, int) and step < len(node):
             node = node[step]
         else:
-            return entry
-    return {**entry, "input": node}
+            break
+    return {**error, "loc": (*prefix, *loc), "input": node}
 
 
 async def _answer_with(
@@ -297,9 +306,20 @@ def install(app: FastAPI) -> None:
         except ValueError:
             body = {}  # a body built by hand, in a request that sent no JSON
         prefix, sent = _where_sent(request.scope.get("route"), model_input, body)
-        refused = RequestValidationError(
-            [_in_body(e, prefix, sent) for e in error.errors(include_url=False)]
+        errors = error.errors(include_url=False)
+        accepted = frozenset(
+            key for keys in model_input.__ferro_accepted__.values() for key in keys
         )
+        servers = [e for e in errors if not _sent_by_client(e, sent, accepted)]
+        if servers:
+            keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
+            raise RuntimeError(
+                f"{model_input.dto_model.__name__} refused values the client did not "
+                f"send, at {keys}, so they came from the server. Ferro answers this "
+                "as a server error rather than show them to the client in a 422. Fix "
+                f"the server values passed to {model_input.__name__}.create_instance()."
+            ) from error
+        refused = RequestValidationError([_in_body(e, prefix, sent) for e in errors])
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
         )

@@ -318,6 +318,55 @@ def test_a_server_value_under_an_alias_never_reaches_a_422(sent):
     assert "ownerId" not in response.text and "owner_id" not in response.text
 
 
+class RestAccount(Model):
+    __ferro_table__ = "rest_account"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    summary: str = PydanticField(default="", max_length=3)
+    password_hash: str = PydanticField(default="", max_length=8)
+    owner_id: int = PydanticField(default=1, gt=0, alias="ownerId")
+
+
+class AccountCreate(ModelInput[RestAccount]):
+    title: str
+    summary: str
+
+
+SERVER_SECRET = "$2b$12$SERVERSECRETHASH"
+
+
+def _accounts(app: FastAPI) -> None:
+    @app.post("/accounts")
+    async def create_account(body: AccountCreate):
+        body.create_instance(password_hash=SERVER_SECRET, owner_id=-7)
+
+    @app.post("/accounts/listed")
+    async def create_account_listed(body: AccountCreate):
+        # A server value under a key the DTO lists and the client left out.
+        body.create_instance(summary=SERVER_SECRET)
+
+
+# The client sent nothing at these keys, so the values are the server's: a 422
+# would show them and blame the client.
+@pytest.mark.parametrize(
+    ("path", "keys"),
+    [("/accounts", "password_hash, ownerId"), ("/accounts/listed", "summary")],
+)
+def test_a_server_value_the_model_refuses_is_a_server_error_never_a_422(path, keys):
+    app = _app(extra=_accounts)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(path, json={"title": "t"})
+    assert response.status_code == 500
+    assert SERVER_SECRET not in response.text and "-7" not in response.text
+    with TestClient(app) as client:
+        with pytest.raises(RuntimeError) as raised:
+            client.post(path, json={"title": "t"})
+    assert f"at {keys}" in str(raised.value)
+    assert SERVER_SECRET not in str(raised.value)
+    assert isinstance(raised.value.__cause__, ValidationError)
+
+
 def test_the_body_is_the_dtos_component_and_nested_input_definitions_are_apart():
     document = _app().openapi()
     schemas = document["components"]["schemas"]
