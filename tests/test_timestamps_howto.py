@@ -149,7 +149,6 @@ async def _refusal(instance, only) -> Exception:
         lambda: 5,
         lambda: "text",
         lambda: b"text",
-        set,
         lambda: [["text"]],
         lambda: [{"text": 1}],
         lambda: [5],
@@ -163,7 +162,6 @@ async def _refusal(instance, only) -> Exception:
         "int",
         "string",
         "bytes",
-        "empty",
         "list-item",
         "dict-item",
         "int-item",
@@ -201,8 +199,8 @@ async def test_the_mixin_keeps_the_save_refusals(script, make_only, db_url):
 
 @SCRIPTS
 async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, caplog):
-    """``Model.save`` refuses ``only={"id"}`` as an empty write-set; the
-    mixin's stamp fills it, so the save touches the row and nothing else."""
+    """``Model.save`` writes nothing for ``only={"id"}``, an empty write-set;
+    the mixin's stamp fills it, so the save touches the row and nothing else."""
     Note = _load_note(script)
     await connect(db_url, auto_migrate=True)
     async with ferro.engines.session():

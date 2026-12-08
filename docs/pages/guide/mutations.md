@@ -369,7 +369,7 @@ The save and the refresh send these statements. PostgreSQL also casts the `datet
 
 Every column but `plan` and the primary key is in the `SET`.
 
-Two rules matter most. A partial save is an update, so it needs a persisted instance: on a transient one, `only=` and `exclude=` raise `ValueError`. And a call takes one write-set, not both. The [`Model.save`](../api/model.md#ferro.Model.save) reference lists the rest: which names count as columns, and which write-sets are empty and refused.
+Two rules matter most. A partial save is an update, so it needs a persisted instance: on a transient one, `only=` and `exclude=` raise `ValueError`. And a call takes one write-set, not both. An `only=` with no column to write, an empty set or one holding only the primary key, writes nothing and sends no statement, so the empty set an empty `patch()` returns saves as a no-op. The [`Model.save`](../api/model.md#ferro.Model.save) reference lists the rest: which names count as columns, and when `exclude=` is refused for leaving nothing to write.
 
 ### Partial updates from a mapping with `patch()`
 
