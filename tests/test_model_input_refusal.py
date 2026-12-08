@@ -509,6 +509,10 @@ class RefusalDropper(Model):
             return {key: value for key, value in data.items() if key != "title"}
         if isinstance(data, dict) and data.get("title") == "list":
             return list(data.items())
+        if isinstance(data, dict) and data.get("title") == "none":
+            return None  # the forgotten `return data`
+        if isinstance(data, dict) and data.get("title") == "int":
+            return 1
         return data
 
 
@@ -518,7 +522,12 @@ class RefusalDropperEdit(ModelUpdate[RefusalDropper]):
 
 @pytest.mark.parametrize(
     ("title", "returned"),
-    [("drop", "a dict without title"), ("list", "a list")],
+    [
+        ("drop", "a dict without title"),
+        ("list", "a list"),
+        ("none", "None"),
+        ("int", "an int"),
+    ],
 )
 def test_a_before_validator_that_breaks_the_patch_row_is_the_developers_type_error(
     title, returned

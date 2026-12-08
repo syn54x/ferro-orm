@@ -186,13 +186,15 @@ def _refuse_carried(
     )
 
 
-def _refuse_broken_row(found: list[Changer], data: Any, missing: list[str]) -> NoReturn:
+def _refuse_broken_row(found: list[Changer], data: Any, sent: list[str]) -> NoReturn:
     """Refuse the row a before model validator handed patch(), naming that validator."""
-    returned = (
-        f"a dict without {', '.join(missing)}"
-        if isinstance(data, dict)
-        else f"a {type(data).__name__}"
-    )
+    if isinstance(data, dict):
+        returned = f"a dict without {', '.join(n for n in sent if n not in data)}"
+    elif data is None:
+        returned = "None"
+    else:
+        kind = type(data).__name__
+        returned = f"{'an' if kind[0] in 'aeiou' else 'a'} {kind}"
     who, change = who_changed(
         [c for c in candidates(found, "before") if c.kind == "model validator"]
     )
@@ -452,8 +454,7 @@ def _build(
         held, stored, sent, extra = info.context[_PATCH]
         if not isinstance(data, dict) or not sent <= data.keys():
             # The developer's validator broke patch()'s row: never the client's.
-            missing = [name for name in order if name in sent and name not in data]
-            _refuse_broken_row(found, data, missing)
+            _refuse_broken_row(found, data, [name for name in order if name in sent])
         row = dict(held)
         refusals: list[ValidationError] = []
         for name in order:
