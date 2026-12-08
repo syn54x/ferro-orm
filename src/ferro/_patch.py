@@ -14,12 +14,18 @@ model, cached until the model's schema is rebuilt:
   it runs the model's `@model_validator`s once, in Pydantic's order (wrap,
   before, the sent fields, after), on the whole resulting row.
 
-A model validator that changes an unsent column changes the row the patch
-makes, so that column is part of what the patch changed: a `before` or
-`wrap` validator's new value for it is validated as a sent one is, and an
-`after` or `wrap` validator's is kept as it set it. A column patch may
-never write (the primary key, a generated column, a frozen field) is
-refused through `refuse_carried`.
+A validator that changes an unsent column changes the row the patch makes,
+so that column is part of what the patch changed. Four things can: a model
+validator, a validator that receives `info` (a sent field's validator
+reaches the unsent stored values through `info.data`), a type whose own
+core schema does the same, and an overridden `model_post_init`. A class
+whose core schema holds none of them changes only its sent fields, and its
+patch copies and compares nothing; `_reaches_unsent` decides that once per
+schema. On any other, validation runs over a deep copy of the stored row,
+and each unsent column whose result differs from the stored value is kept:
+a `before` or `wrap` model validator's new input for it is validated as a
+sent value is. A column patch never writes (`never_written`: the primary
+key, a generated column, a frozen field) is refused instead.
 
 A refusal reports only what the caller sent. An error located at a sent
 field keeps its own input; any other, such as a model validator's at the
@@ -35,7 +41,7 @@ locked version.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import ValidationError
@@ -51,7 +57,7 @@ _WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
 """The core schema nodes a model's validators and its `model` node wrap its fields in."""
 
 _OWN = "__ferro_patch_validator__"
-"""The class attribute a model keeps its patch validator in, beside the core schema it was built from.
+"""The class attribute a model keeps its patch validator in, with the schema it was built from and whether it reaches unsent columns.
 
 The validator holds the class (its schema names it), so the class owns it:
 a cache keyed by the class would keep every patched class alive.
@@ -69,7 +75,6 @@ def validate_patch(
     stored: Mapping[str, Any],
     sent: Mapping[str, Any],
     *,
-    refuse_carried: Callable[[str, Literal["before", "after"]], None],
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the validated value of each column the patch changes, as the model would store it.
@@ -83,17 +88,13 @@ def validate_patch(
         model_cls: The model the row belongs to.
         stored: The instance's current value of each column.
         sent: The new value of each sent column, by field name.
-        refuse_carried: Called with an unsent column a model validator
-            changed, and `"before"` (it changed the input, before the
-            fields are validated) or `"after"` (it changed the validated
-            row); raises when patch may not write that column.
         extra: The instance's extra fields, on a model that allows them, so
             a model validator sees what the instance holds. Defaults to
             none.
 
     Returns:
-        Each sent field's validated value, and each unsent column's whose
-            value a model validator changed, by field name in field order.
+        Each sent field's validated value, and each unsent column's that a
+            validator changed, by field name in field order.
 
     Raises:
         ValidationError: A sent field or a model validator refuses the row;
@@ -101,23 +102,24 @@ def validate_patch(
             error at a sent field keeps its own input; any other carries
             `dict(sent)`, so no unsent column leaves in a refusal.
         TypeError: The model's core schema has a layout this module does
-            not read, the message naming the node it found; or
-            `refuse_carried` refused a column.
+            not read, the message naming the node it found; or a validator
+            changed a column patch never writes, the message naming it.
     """
+    validator, reaches_unsent = _validator(model_cls)
     validated = model_cls.__new__(model_cls)
     # A copy, so a validator that changes a stored value in place changes the
-    # copy, which the comparison below then sees, and never the instance.
-    held = copy.deepcopy(dict(stored))
+    # copy, which the comparisons with `stored` then see, never the instance.
+    held = copy.deepcopy(dict(stored)) if reaches_unsent else dict(stored)
     try:
-        _validator(model_cls).validate_python(
+        validator.validate_python(
             {**held, **sent},
             self_instance=validated,
             context={
                 _PATCH: (
                     held,
+                    stored,
                     frozenset(sent),
                     None if extra is None else dict(extra),
-                    refuse_carried,
                 )
             },
         )
@@ -125,13 +127,69 @@ def validate_patch(
         raise _rebuilt(refused.title, [refused], sent) from None
     changed: dict[str, Any] = {}
     for name in model_cls.model_fields:
-        value = validated.__dict__.get(name, _ABSENT)
         if name in sent:
-            changed[name] = value
-        elif value is not _ABSENT and not _same(value, stored.get(name, _ABSENT)):
-            refuse_carried(name, "after")
-            changed[name] = value
+            changed[name] = validated.__dict__[name]
+        elif reaches_unsent:
+            value = validated.__dict__.get(name, _ABSENT)
+            if value is not _ABSENT and not _same(value, stored.get(name, _ABSENT)):
+                _refuse_carried(model_cls, name, "after")
+                changed[name] = value
     return changed
+
+
+def never_written(model_cls: type[Model], name: str) -> str | None:
+    """Return why `patch` never writes column `name`, or `None` when it may.
+
+    Args:
+        model_cls: The model the column belongs to.
+        name: The column's field name.
+
+    Returns:
+        The reason, a noun phrase that reads after "it is", such as "the
+            primary key, which patch never changes"; `None` for a column
+            `patch` may write.
+    """
+    if name == model_cls.__ferro_pk__:
+        return "the primary key, which patch never changes"
+    inputs = model_cls.__ferro_generated__.get(name)
+    if inputs is not None:
+        return (
+            "a generated column the database computes from "
+            f"{', '.join(sorted(inputs))}"
+        )
+    field = model_cls.model_fields.get(name)
+    if field is not None and field.frozen:
+        return "a frozen field, which keeps the value the instance was built with"
+    return None
+
+
+def _refuse_carried(
+    model_cls: type[Model], name: str, phase: Literal["before", "after"]
+) -> None:
+    """Refuse an unsent column a validator changed in a patch, when patch never writes it."""
+    reason = never_written(model_cls, name)
+    if reason is None:
+        return
+    model = model_cls.__name__
+    # Only the message reads the decorators, to name the model validators
+    # that may have made the change.
+    modes = ("before", "wrap") if phase == "before" else ("after", "wrap")
+    names = [
+        f"{model}.{validator}"
+        for validator, decorator in model_cls.__pydantic_decorators__.model_validators.items()
+        if decorator.info.mode in modes
+    ]
+    if len(names) == 1:
+        who, change = f"the model validator {names[0]}", f"Change {names[0]}"
+    elif names:
+        who = f"one of the model validators {', '.join(names)}"
+        change = "Change that validator"
+    else:
+        who, change = "a validator", "Change the validator"
+    raise TypeError(
+        f"patch() cannot keep {model}.{name}, which {who} changed: it is "
+        f"{reason}. {change} to leave {name} as it is."
+    )
 
 
 def fields_schema(
@@ -182,15 +240,44 @@ def _same(value: Any, stored: Any) -> bool:
         return False
 
 
-def _validator(model_cls: type[Model]) -> SchemaValidator:
-    """The model's patch validator, built again when the model's schema is."""
+def _validator(model_cls: type[Model]) -> tuple[SchemaValidator, bool]:
+    """The model's patch validator and whether it reaches unsent columns, built again when the model's schema is."""
     schema = model_cls.__pydantic_core_schema__
     # The class's own attribute: a subclass builds its own.
     cached = model_cls.__dict__.get(_OWN)
     if cached is None or cached[0] is not schema:
-        cached = (schema, _build(model_cls))
+        cached = (schema, _build(model_cls), _reaches_unsent(model_cls))
         setattr(model_cls, _OWN, cached)
-    return cached[1]
+    return cached[1], cached[2]
+
+
+def _reaches_unsent(model_cls: type[Model]) -> bool:
+    """Whether anything the model's validation runs can change a column it was not sent.
+
+    A model validator can, as can `model_post_init` (the `model` node's
+    `post_init`) and any validator that receives `info`, whose `info.data`
+    holds the unsent stored values. A validator without `info` sees only
+    its own field's new value. Read from the whole core schema, so a
+    validator a type's own `__get_pydantic_core_schema__` adds counts too.
+    """
+    _, _, path = fields_schema(
+        model_cls,
+        reader="patch()",
+        fix="patch the row by assigning its fields and saving it",
+    )
+    if any(n["type"] != "model" or n.get("post_init") for n in path):
+        return True
+    pending: list[Any] = [model_cls.__pydantic_core_schema__]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            function = node.get("function")
+            if isinstance(function, dict) and function.get("type") == "with-info":
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            pending.extend(node)
+    return False
 
 
 def _build(model_cls: type[Model]) -> SchemaValidator:
@@ -208,20 +295,21 @@ def _build(model_cls: type[Model]) -> SchemaValidator:
     title = model_cls.__name__
 
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
-        stored, sent, extra, refuse_carried = info.context[_PATCH]
+        held, stored, sent, extra = info.context[_PATCH]
         if not isinstance(data, dict) or not sent <= data.keys():
             raise ValueError(
                 "a before model validator must return the row as a dict holding "
                 "every field patch() sends"
             )
-        row = dict(stored)
+        row = dict(held)
         refusals: list[ValidationError] = []
         for name in order:
             if name not in sent:
-                # A before or wrap validator gave an unsent column a new value.
+                # A before or wrap validator gave an unsent column a new value,
+                # or changed the held copy of its stored one in place.
                 if name not in data or _same(data[name], stored.get(name, _ABSENT)):
                     continue
-                refuse_carried(name, "before")
+                _refuse_carried(model_cls, name, "before")
             try:
                 row, _, _ = fields.validate_assignment(
                     row, name, data[name], context=info.context

@@ -509,7 +509,9 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                 [`Model.patch`][ferro.Model.patch] raises, with a note naming
                 the framework hook that answers it.
             TypeError: The body is a write body, `row` is not a row of the
-                DTO's model, or `patch` refused a sent name.
+                DTO's model, `patch` refused a sent name, or a validator
+                changed a column `patch` never writes (the primary key, a
+                generated column or a frozen field).
         """
         cls = type(self)
         if cls.dto_kind == "write":

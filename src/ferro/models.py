@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
-from functools import partial
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -55,7 +54,7 @@ from . import _unloaded
 from ._key import CheckerGeneric, K, _Keyed, _Pk
 from .base import FerroField, ManyToManyRelation, ReverseRelation
 from .exceptions import ModelDoesNotExist
-from ._patch import validate_patch
+from ._patch import never_written, validate_patch
 from .metaclass import (
     ModelMetaclass,
     clear_stale_generated,
@@ -196,38 +195,6 @@ def _refuse_patch_input(sent: object) -> None:
     )
 
 
-def _refuse_carried(
-    model_cls: type, name: str, phase: Literal["before", "after"]
-) -> None:
-    """Refuse an unsent column a model validator changed in a patch, when patch may not write it."""
-    model = model_cls.__name__
-    if name == model_cls.__ferro_pk__:
-        reason = "the primary key, which patch never changes"
-    elif name in model_cls.__ferro_generated__:
-        reason = "a generated column, which the database computes"
-    elif model_cls.model_fields[name].frozen:
-        reason = "a frozen field, which keeps the value the instance was built with"
-    else:
-        return
-    modes = ("before", "wrap") if phase == "before" else ("after", "wrap")
-    names = [
-        f"{model}.{validator}"
-        for validator, decorator in model_cls.__pydantic_decorators__.model_validators.items()
-        if decorator.info.mode in modes
-    ]
-    if len(names) == 1:
-        who, change = f"the model validator {names[0]}", f"Change {names[0]}"
-    elif names:
-        who = f"one of the model validators {', '.join(names)}"
-        change = "Change that validator"
-    else:
-        who, change = "a model validator", "Change the validator"
-    raise TypeError(
-        f"patch() cannot keep {model}.{name}, which {who} changed: it is "
-        f"{reason}. {change} to leave {name} as it is."
-    )
-
-
 def _refuse_patch_name(model_cls: type, name: str) -> None:
     """Refuse a name `patch()` may not write, naming its fix."""
     where = f"patch() cannot write {model_cls.__name__}.{name}"
@@ -242,17 +209,14 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             f"{where}, a relation: patch sends columns only. "
             f"Drop {name!r} from the sent fields."
         )
-    if name == model_cls.__ferro_pk__:
-        raise TypeError(
-            f"{where}, the primary key: patch never changes a row's key. "
-            f"Drop {name!r} from the sent fields."
+    reason = never_written(model_cls, name)
+    if reason is not None:
+        fix = (
+            "Send those columns instead."
+            if name in model_cls.__ferro_generated__
+            else f"Drop {name!r} from the sent fields."
         )
-    inputs = model_cls.__ferro_generated__.get(name)
-    if inputs is not None:
-        raise TypeError(
-            f"{where}: it is a generated column the database computes from "
-            f"{', '.join(sorted(inputs))}. Send those columns instead."
-        )
+        raise TypeError(f"{where}: it is {reason}. {fix}")
     if name not in model_cls.model_fields:
         reason = (
             "it is retired in this release"
@@ -260,11 +224,6 @@ def _refuse_patch_name(model_cls: type, name: str) -> None:
             else "the model has no such column"
         )
         raise TypeError(f"{where}: {reason}. Drop {name!r} from the sent fields.")
-    if model_cls.model_fields[name].frozen:
-        raise TypeError(
-            f"{where}: it is a frozen field, which keeps the value the instance "
-            f"was built with. Drop {name!r} from the sent fields."
-        )
     if model_cls.model_config.get("frozen"):
         model = model_cls.__name__
         raise TypeError(
@@ -1076,11 +1035,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             if name in stored and not inputs.isdisjoint(values):
                 stored[name] = None
         validated = validate_patch(
-            model_cls,
-            stored,
-            values,
-            refuse_carried=partial(_refuse_carried, model_cls),
-            extra=self.__pydantic_extra__,
+            model_cls, stored, values, extra=self.__pydantic_extra__
         )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
