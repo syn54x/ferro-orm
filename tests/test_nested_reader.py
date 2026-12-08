@@ -51,6 +51,12 @@ def _models(dtos: Any = _NESTING, *, nullable: bool = True) -> Any:
     `dtos` becomes `Article.__ferro_dtos__`; `nullable` decides whether
     `Article.author_id` allows `None`.
     """
+    Author, Tag = _related()
+    return _article(Author, Tag, dtos, nullable=nullable), Author
+
+
+def _related() -> Any:
+    """`Author`, with read, write and nesting DTOs, and `Tag`."""
 
     class Publisher(Model):
         __ferro_dtos__ = {
@@ -90,6 +96,12 @@ def _models(dtos: Any = _NESTING, *, nullable: bool = True) -> Any:
 
         articles: Relation[list["Article"]] = Reverse("tags")
 
+    return Author, Tag
+
+
+def _article(Author: Any, Tag: Any, dtos: Any, *, nullable: bool = True) -> Any:
+    """`Article` over `Author` and `Tag`, and `Comment` over it."""
+
     class Article(Model):
         __ferro_dtos__ = dtos
 
@@ -114,7 +126,7 @@ def _models(dtos: Any = _NESTING, *, nullable: bool = True) -> Any:
 
         article: Relation[Article] = Forward("article_id")
 
-    return Article, Author
+    return Article
 
 
 async def _articles(Article: Any, Author: Any, using: str | None = None) -> None:
@@ -148,7 +160,7 @@ async def test_one_statement_loads_each_article_with_its_author(db_url, statemen
     await ferro.connect(db_url, auto_migrate=True, identity_map=False)
     async with ferro.engines.session():
         await _articles(Article, Author)
-        articles = await Article.order_by(lambda article: article.id).all()
+        articles = await Article.select().order_by(lambda article: article.id).all()
         [ada] = await Author.all()
         VALIDATOR_RUNS.clear()
         statement_records.clear()
@@ -231,7 +243,12 @@ async def test_count_and_paging_through_a_nesting_reader_count_article_rows(db_u
         for title in ("One", "Two", "Three"):
             await Article.create(title=title, author_id=ada.id)
         counted = await ArticleRead.where(lambda article: article.id > 0).count()
-        page = await ArticleRead.order_by(lambda article: article.id).after((1,)).all()
+        page = await (
+            ArticleRead.where(lambda article: article.id > 0)
+            .order_by(lambda article: article.id)
+            .after((1,))
+            .all()
+        )
 
     assert counted == 3
     assert [(row.id, row.author.id) for row in page] == [(2, 1), (3, 1)]
@@ -286,10 +303,41 @@ def test_the_nested_field_is_typed_by_the_foreign_key(nullable):
             assert reader.model_fields["author"].annotation is AuthorRead
             assert schema["properties"]["author"] == reference
         assert reader.__ferro_nested__ == {"author": AuthorRead}
+        assert reader.__ferro_dto__.nested == {"author": "AuthorRead"}
         assert reader.dto_columns == ("id", "title")
     assert issubclass(AuthorRead, ModelReader)
     assert AuthorRead.model_fields["id"].annotation is int
     assert Author.dtos()["AuthorCard"].__ferro_nested__ == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reader_nests_an_earlier_reader_of_its_own_model(db_url):
+    class Note(Model):
+        __ferro_dtos__ = {
+            "NoteCard": Read(lambda note: (note.id, note.text)),
+            "NoteWithParent": Read(
+                lambda note: (note.id, note.text), nested={"parent": "NoteCard"}
+            ),
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        text: str
+        parent_id: int | None = Field(default=None, foreign_key="Note")
+
+        parent: Relation["Note | None"] = Forward("parent_id")
+
+    NoteWithParent = Note.dtos()["NoteWithParent"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        first = await Note.create(text="first")
+        await Note.create(text="reply", parent_id=first.id)
+        rows = await NoteWithParent.where(lambda note: note.id > 0).all()
+
+    assert NoteWithParent.__ferro_nested__ == {"parent": Note.dtos()["NoteCard"]}
+    assert sorted((row.model_dump() for row in rows), key=lambda row: row["id"]) == [
+        {"id": 1, "text": "first", "parent": None},
+        {"id": 2, "text": "reply", "parent": {"id": 1, "text": "first"}},
+    ]
 
 
 # -- what nested= may hold ----------------------------------------------------------
@@ -317,20 +365,20 @@ def _nesting(nested: Any, row: str = "article") -> Read:
     ids=[case[0] for case in _REFUSED_NESTING],
 )
 def test_a_refused_nesting_names_where_the_relation_and_the_fix(nested, relation, fix):
-    _, Author = _models(_NO_DTOS)
+    Author, Tag = _related()
     if nested == {"author": "<AuthorRead class>"}:
         nested = {"author": Author.dtos()["AuthorRead"]}
 
     before = REGISTRY.snapshot()
     with pytest.raises(TypeError) as declared:
-        _models({"ArticleDto": _nesting(nested)})
+        _article(Author, Tag, {"ArticleDto": _nesting(nested)})
     assert REGISTRY.snapshot() == before
     message = str(declared.value)
     assert message.startswith("Article.__ferro_dtos__['ArticleDto'] ")
     assert relation in message
     assert fix in message
 
-    Article, _ = _models(_NO_DTOS)
+    Article = _article(Author, Tag, _NO_DTOS)
     before = REGISTRY.snapshot()
     with pytest.raises(TypeError) as made:
         create_dto("ArticleMade", Article, _nesting(nested, row="post"))
@@ -394,7 +442,6 @@ def test_a_nesting_of_a_model_not_defined_yet_names_the_import():
 
 
 def test_listing_a_forward_relation_in_a_read_names_the_nesting():
-    _, Author = _models(_NO_DTOS)
     Article, _ = _models(_NO_DTOS)
 
     with pytest.raises(TypeError) as read:

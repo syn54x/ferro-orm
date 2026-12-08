@@ -1759,6 +1759,36 @@ class ProjectedQuery(Query[T]):
         new._record_cls = record_cls
         return new
 
+    def _nesting(self, relation: str, key: str, columns: tuple[str, ...]) -> Self:
+        """Clone the query to load a nested reader's row through a `LEFT JOIN`.
+
+        The related row's key is projected as `relation`, which tells the
+        core whether the joined row exists, and each of the nested reader's
+        columns as `relation.column`. No field name holds a dot and none is
+        a relation's name, so neither collides with the query's own columns.
+
+        Args:
+            relation: The forward relation to join.
+            key: The related model's primary key column.
+            columns: The nested reader's columns.
+
+        Returns:
+            A new query that projects the nested row beside its own columns.
+        """
+        new = self._add_explicit_join(
+            lambda row: getattr(row, relation), "left"
+        )
+        path = (relation,)
+        new._projection = (
+            *self._projection,
+            _ProjectedField(name=relation, column=key, path=path),
+            *(
+                _ProjectedField(name=f"{relation}.{column}", column=column, path=path)
+                for column in columns
+            ),
+        )
+        return new
+
     def _has_aggregate(self) -> bool:
         """True when this is an AGGREGATE PROJECTION (GLOSSARY.md): at least
         one aggregate field, so every plain field is a group key (#295)."""
