@@ -24,7 +24,12 @@ except ImportError as missing:
         'ferro.rest.fastapi needs FastAPI. Install it with: pip install "ferro-orm[fastapi]"'
     ) from missing
 
-from ferro.model_input import _ModelBody, _ModelBodyMeta, refused_by_model_input
+from ferro.model_input import (
+    _ModelBody,
+    _ModelBodyMeta,
+    refused_by_model_input,
+    sent_key,
+)
 from ferro.rest._openapi import (
     SchemaNameClash,
     clash_message,
@@ -97,17 +102,23 @@ class _FirstRequestCheck:
         await self.app(scope, receive, send)
 
 
-def _sent_by_client(error: ErrorDetails, sent: Any, accepted: frozenset[str]) -> bool:
-    """Whether an error is at a value the client sent, or one it left out and may send.
+def _as_sent(
+    error: ErrorDetails, model_input: type[_ModelBody[Any]], sent: Any
+) -> ErrorDetails | None:
+    """One of the model's errors placed at the key the client sent, or `None`.
 
     The model validated the client's values merged with the server values. An
-    error at a key the client did not send is about a server value, unless it
-    is a key the DTO lists that nobody sent (a missing field).
+    error at a field the client did not send is about a server value, so it is
+    `None`, unless it is a key the DTO lists that nobody sent (a missing field).
     """
     loc = error["loc"]
-    if not loc or (isinstance(sent, Mapping) and loc[0] in sent):
-        return True
-    return error["type"] == "missing" and len(loc) == 1 and loc[0] in accepted
+    if not loc:
+        return error
+    key = sent_key(model_input, sent, loc[0]) if isinstance(sent, Mapping) else None
+    if key is not None:
+        return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
+    listed = any(loc[0] in keys for keys in model_input.__ferro_accepted__.values())
+    return error if error["type"] == "missing" and len(loc) == 1 and listed else None
 
 
 def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[str, Any]:
@@ -312,10 +323,8 @@ def install(app: FastAPI) -> None:
             body = {}  # a body built by hand, in a request that sent no JSON
         prefix, sent = _where_sent(request.scope.get("route"), model_input, body)
         errors = error.errors(include_url=False)
-        accepted = frozenset(
-            key for keys in model_input.__ferro_accepted__.values() for key in keys
-        )
-        servers = [e for e in errors if not _sent_by_client(e, sent, accepted)]
+        placed = [_as_sent(e, model_input, sent) for e in errors]
+        servers = [e for e, at in zip(errors, placed) if at is None]
         if servers:
             keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
             raise RuntimeError(
@@ -324,7 +333,9 @@ def install(app: FastAPI) -> None:
                 "as a server error rather than show them to the client in a 422. Fix "
                 f"the server values passed to {model_input.__name__}.create_instance()."
             ) from error
-        refused = RequestValidationError([_in_body(e, prefix, sent) for e in errors])
+        refused = RequestValidationError(
+            [_in_body(at, prefix, sent) for at in placed if at is not None]
+        )
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
         )

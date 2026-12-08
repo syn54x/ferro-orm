@@ -41,6 +41,7 @@ from pydantic import Field as PydanticField
 
 import ferro
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
+from ferro.model_input import sent_key
 from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
@@ -73,6 +74,7 @@ class RestArticle(Model):
     pet: Pet | None = None
     owner_id: int = 0
     is_admin: bool = False
+    rank: int = Field(default=1, gt=0, alias="rankNo")
 
 
 class ArticleCreate(ModelInput[RestArticle]):
@@ -140,6 +142,7 @@ def test_a_valid_body_reaches_the_route_and_builds_the_constructors_row():
         "pet": None,
         "owner_id": 9,
         "is_admin": False,
+        "rank": 1,
     }
 
 
@@ -583,6 +586,7 @@ def test_a_body_route_left_out_of_the_schema_starts_and_serves(named_like_it):
 class ArticleEdit(ModelUpdate[RestArticle]):
     title: str
     card: Card | None
+    rank: int
 
 
 def _edits(app: FastAPI) -> None:
@@ -595,27 +599,58 @@ def _edits(app: FastAPI) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
-@pytest.mark.parametrize("title", [None, 5])
-async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(db_url, title):
+@pytest.mark.parametrize(
+    ("key", "field", "value"),
+    [("title", "title", None), ("title", "title", 5), ("rankNo", "rank", -5)],
+)
+async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(
+    db_url, key, field, value
+):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         saved = RestArticle(title="kept")
         await saved.save()
         with pytest.raises(ValidationError) as assigned:
-            saved.patch({"title": title})
+            saved.patch({field: value})
     with TestClient(_app(extra=_edits)) as client:
-        response = client.patch(f"/articles/{saved.id}", json={"title": title})
+        response = client.patch(f"/articles/{saved.id}", json={key: value})
     assert response.status_code == 422, response.text
+    # An aliased field is refused at the key the client sent, as FastAPI's own is.
     assert response.json()["detail"] == [
-        {**error, "loc": ["body", *error["loc"]]}
+        {**error, "loc": ["body", key, *error["loc"][1:]]}
         for error in assigned.value.errors(include_url=False)
     ]
-    assert response.json()["detail"][0]["loc"] == ["body", "title"]
+    assert response.json()["detail"][0]["loc"] == ["body", key]
+    assert response.json()["detail"][0]["input"] == value
     async with ferro.engines.session():
-        assert (await RestArticle.get(saved.id)).title == "kept"
+        kept = await RestArticle.get(saved.id)
+        assert (kept.title, kept.rank) == ("kept", 1)
 
 
-def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullability():
+class ArticleRanked(ModelInput[RestArticle]):
+    title: str
+    rank: int
+
+
+@pytest.mark.parametrize(
+    ("dto", "sent", "name", "key"),
+    [
+        # create_instance names a field by the key the model read: its alias.
+        (ArticleRanked, {"rankNo": -5}, "rankNo", "rankNo"),
+        # update_instance names it by the field's name.
+        (ArticleEdit, {"rankNo": -5}, "rank", "rankNo"),
+        (ArticleEdit, {"title": 5}, "title", "title"),
+        # A field the client did not send, or a place that is no field.
+        (ArticleRanked, {"title": "t"}, "rankNo", None),
+        (ArticleEdit, {"title": "t"}, "rank", None),
+        (ArticleRanked, {"title": "t"}, "owner_id", None),
+        (ArticleEdit, {"title": "t"}, 0, None),
+    ],
+)
+def test_sent_key_names_the_key_the_client_sent_for_a_refused_field(
+    dto, sent, name, key
+):
+    assert sent_key(dto, sent, name) == key
     document = _app(extra=_edits).openapi()
     content = document["paths"]["/articles/{pk}"]["patch"]["requestBody"]["content"]
     assert content["application/json"]["schema"] == {

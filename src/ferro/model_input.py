@@ -788,3 +788,30 @@ def refused_by_model_input(error: BaseException) -> type[_ModelBody[Any]] | None
     """
     marked = getattr(error, _MARKER, None)
     return marked if isinstance(marked, _ModelBodyMeta) else None
+
+
+def sent_key(
+    model_input: type[_ModelBody[Any]], sent: Mapping[str, Any], name: str | int
+) -> str | None:
+    """Return the key the client sent for the field a refusal names, if it sent one.
+
+    `update_instance` names a field by its name; `create_instance` names it
+    by the key the model read, its alias where it has one.
+
+    Args:
+        model_input: The DTO class `refused_by_model_input` returned for the
+            refusal.
+        sent: The body the client sent.
+        name: The first place in one of the refusal's errors.
+
+    Returns:
+        The key in `sent` the DTO took that field's value from; `None` when
+            the client sent none, so the value the model refused, if any,
+            came from the server.
+    """
+    accepted = model_input.__ferro_accepted__
+    if model_input.dto_kind == "write" and name in sent:
+        if any(name in keys for keys in accepted.values()):
+            return str(name)
+    keys = accepted.get(name, ()) if isinstance(name, str) else ()
+    return next((key for key in keys if key in sent), None)
