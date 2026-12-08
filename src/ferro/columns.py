@@ -783,6 +783,8 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
     # By field name: an alias names the input and the `by_alias` dump, never
     # the column.
     schema = model_cls.model_json_schema(by_alias=False)
+    # A model that refers to itself is a reference to its own definition.
+    schema = _resolve_ref(schema, schema)
     properties = schema.get("properties")
     if not isinstance(properties, dict):
         return {}

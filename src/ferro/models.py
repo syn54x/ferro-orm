@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from functools import partial
 from enum import Enum
 from types import MappingProxyType
 from typing import (
@@ -166,7 +167,23 @@ def _refuse_generated_input(model_cls: type, name: str, field: Any) -> None:
 
 
 def _refuse_patch_input(sent: object) -> None:
-    """Refuse a `patch()` argument that is not a mapping, naming the fix."""
+    """Refuse a `patch()` argument that is not a plain mapping, naming the fix."""
+    from .model_input import _ModelBody
+
+    if isinstance(sent, _ModelBody):
+        # Its keys are the ones the client sent, an alias included, and a
+        # refusal it raises must reach the framework as the body's.
+        kind = type(sent)
+        fix = (
+            "body.update_instance(row)"
+            if kind.dto_kind == "update"
+            else "body.create_instance() to build a new row"
+        )
+        raise TypeError(
+            f"patch() takes a mapping of field names to new values, and got "
+            f"{kind.__name__}, a body keyed as the client sent it. Apply it with "
+            f"{fix}."
+        )
     if isinstance(sent, Mapping):
         return
     got = type(sent).__name__
@@ -176,6 +193,38 @@ def _refuse_patch_input(sent: object) -> None:
         f"patch() takes a mapping of field names to new values, and got {got}. "
         "Pass the fields to change as a dict, such as the JSON object the "
         "client sent."
+    )
+
+
+def _refuse_carried(
+    model_cls: type, name: str, phase: Literal["before", "after"]
+) -> None:
+    """Refuse an unsent column a model validator changed in a patch, when patch may not write it."""
+    model = model_cls.__name__
+    if name == model_cls.__ferro_pk__:
+        reason = "the primary key, which patch never changes"
+    elif name in model_cls.__ferro_generated__:
+        reason = "a generated column, which the database computes"
+    elif model_cls.model_fields[name].frozen:
+        reason = "a frozen field, which keeps the value the instance was built with"
+    else:
+        return
+    modes = ("before", "wrap") if phase == "before" else ("after", "wrap")
+    names = [
+        f"{model}.{validator}"
+        for validator, decorator in model_cls.__pydantic_decorators__.model_validators.items()
+        if decorator.info.mode in modes
+    ]
+    if len(names) == 1:
+        who, change = f"the model validator {names[0]}", f"Change {names[0]}"
+    elif names:
+        who = f"one of the model validators {', '.join(names)}"
+        change = "Change that validator"
+    else:
+        who, change = "a model validator", "Change the validator"
+    raise TypeError(
+        f"patch() cannot keep {model}.{name}, which {who} changed: it is "
+        f"{reason}. {change} to leave {name} as it is."
     )
 
 
@@ -941,7 +990,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         its type and its `@field_validator`s, with `info.data` holding the
         rest of the row (a later sent field reads as stored). Then the
         model's `@model_validator`s run once on the row the sent fields make
-        with the stored ones. An unsent column is never validated, so a row
+        with the stored ones. An unsent column is not validated, so a row
         saved before a rule was tightened is patchable when the patch leaves
         that column alone, and a column holding a retired enum label keeps
         it. A `@field_validator` on an unsent column does not run, as with
@@ -958,24 +1007,35 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         [Mutations guide](../guide/mutations.md#partial-updates-from-a-mapping-with-patch)
         shows it in use.
 
+        A model validator that changes a column the patch did not send,
+        such as an `after` one setting `slug` from `title`, changes the row
+        too: that column is set on the instance and returned with the sent
+        names, so `save(only=...)` writes it. A new value a `before` or
+        `wrap` validator gives it is validated as a sent one is.
+
         Args:
             sent: Field names mapped to their new values, such as the JSON
                 object a client sent. A Pydantic object is not read back as
-                input: pass its fields as a dict.
+                input: pass its fields as a dict. A model input body is
+                applied with its own `update_instance(row)`.
 
         Returns:
-            The names sent, fit to pass as `save(only=...)`. An empty mapping
-                returns an empty set and validates nothing.
+            The names sent, and any column a model validator changed, fit to
+                pass as `save(only=...)`. An empty mapping returns an empty
+                set and validates nothing.
 
         Raises:
             InstanceNotLoaded: The instance is unloaded; load it with
                 `.load()` first.
-            TypeError: `sent` is not a mapping, or a sent name is a relation,
-                the primary key, a generated column, a retired column, a
-                frozen field, a column of a frozen model or no column of the
-                model; the message names the fix. Also raised when the
-                model's Pydantic schema has a layout `patch` cannot read,
-                such as one a custom `__get_pydantic_core_schema__` wraps.
+            TypeError: `sent` is not a plain mapping (a model input body is
+                not), or a sent name is a relation, the primary key, a
+                generated column, a retired column, a frozen field, a column
+                of a frozen model or no column of the model; or a model
+                validator changed the primary key, a generated column or a
+                frozen field. The message names the fix. Also raised when
+                the model's Pydantic schema has a layout `patch` cannot
+                read, such as one a custom `__get_pydantic_core_schema__`
+                wraps.
             ValidationError: A sent field, or a model validator over the row
                 it makes, refuses the patch; every sent field refused is named
                 with its own error.
@@ -1009,16 +1069,21 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             if name in stored and not inputs.isdisjoint(values):
                 stored[name] = None
         validated = validate_patch(
-            model_cls, stored, values, extra=self.__pydantic_extra__
+            model_cls,
+            stored,
+            values,
+            refuse_carried=partial(_refuse_carried, model_cls),
+            extra=self.__pydantic_extra__,
         )
         # Set straight into the instance, so no assignment hook validates or
         # refuses one field against a row the rest of the patch has not reached.
         for name, value in validated.items():
             self.__dict__[name] = value
-        self.__pydantic_fields_set__.update(values)
-        clear_stale_generated(self, values)
+        changed = frozenset(validated)
+        self.__pydantic_fields_set__.update(changed)
+        clear_stale_generated(self, changed)
         prune_cached_relations(self)
-        return frozenset(values)
+        return changed
 
     @classmethod
     async def all(
