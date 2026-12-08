@@ -27,11 +27,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
 
 import ferro
-from ferro import Field, Model, ModelInput, ModelUpdate
+from ferro import Field, Model, ModelInput, ModelUpdate, Read
 from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
@@ -460,3 +460,61 @@ def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullab
         {"$ref": "#/components/schemas/Card-In"},
         {"type": "null"},
     ]
+
+
+VALIDATED: list[str] = []
+"""Each run of `Post.title`'s validator."""
+
+
+def _count(value: str) -> str:
+    VALIDATED.append(value)
+    return value
+
+
+class Post(Model):
+    __ferro_table__ = "rest_post"
+    __ferro_dtos__ = {"PostRead": Read(lambda post: (post.id, post.title))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: Annotated[str, AfterValidator(_count)] = Field(max_length=10)
+    body: str = ""
+
+
+post_read = Post.dtos()["PostRead"]
+
+
+def _posts(app: FastAPI) -> None:
+    @app.get("/posts/{pk}")
+    async def read_post(pk: int):
+        async with ferro.engines.session():
+            return await post_read.get(pk)
+
+    @app.get("/posts")
+    async def read_posts():
+        async with ferro.engines.session():
+            return await post_read.all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_reader_rows_are_sent_as_stored_with_no_validator_run(db_url):
+    long_title = "a title far longer than ten characters"
+    await ferro.connect(db_url, auto_migrate=True)
+    marks = "?, ?, ?" if db_url.startswith("sqlite") else "$1, $2, $3"
+    async with ferro.engines.session():
+        for pk, title in [(1, "short"), (2, long_title)]:
+            await ferro.execute(
+                f'INSERT INTO "rest_post" ("id", "title", "body") VALUES ({marks})',
+                pk,
+                title,
+                "",
+            )
+        stored = await post_read.all()
+    VALIDATED.clear()
+    with TestClient(_app(extra=_posts)) as client:
+        one = client.get("/posts/2")
+        every = client.get("/posts")
+    assert one.status_code == every.status_code == 200
+    assert one.json() == {"id": 2, "title": long_title}
+    assert every.json() == [row.model_dump(mode="json") for row in stored]
+    assert VALIDATED == []
