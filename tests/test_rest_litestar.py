@@ -509,9 +509,10 @@ def test_a_server_value_the_model_refuses_is_a_500_never_a_400(path, key, value)
     [record] = records
     assert record.levelno == logging.ERROR
     assert record.getMessage() == (
-        f"LsArticle refused values the client did not send, at {key}, so they came "
-        "from the server. Ferro answers this as a server error rather than show them "
-        f"to the client in a 400. Fix the server values passed to {dto}.create_instance()."
+        "LsArticle refused values the client did not send, so Ferro answers this as "
+        "a server error rather than show them to the client in a 400. The value at "
+        f"{key} came from the server: fix the server values passed to "
+        f"{dto}.create_instance()."
     )
     assert record.exc_info is not None
     assert isinstance(record.exc_info[1], ValidationError)
@@ -802,3 +803,57 @@ def test_without_litestar_the_piece_names_its_extra_and_ferro_still_imports():
         [sys.executable, "-c", script], capture_output=True, text=True, check=True
     )
     assert 'pip install "ferro-orm[litestar]"' in result.stdout
+
+
+class LsPage(Model):
+    __ferro_table__ = "ls_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    slug: str = Field(default="", max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
+        return data
+
+
+class LsPageCreate(ModelInput[LsPage]):
+    title: str
+
+
+class LsPageEdit(ModelUpdate[LsPage]):
+    title: str
+
+
+@post("/pages")
+async def create_page(data: LsPageCreate) -> None:
+    data.create_instance()
+
+
+@patch("/pages/{pk:int}")
+async def update_page(pk: int, data: LsPageEdit) -> None:
+    # The row as a fetch returns it, so the request needs no database.
+    data.update_instance(LsPage(id=pk, title="short"))
+
+
+# The client sent only the title; the model validator derived a slug the
+# column refuses, so the fix is the validator's, on a create and an update.
+@pytest.mark.parametrize(
+    ("method", "path"), [("POST", "/pages"), ("PATCH", "/pages/1")]
+)
+def test_a_column_a_model_validator_derives_is_a_500_naming_it(method, path):
+    app = Litestar(route_handlers=[create_page, update_page], plugins=[FerroPlugin()])
+    with _logged() as records, TestClient(app) as client:
+        response = client.request(method, path, json={"title": "A Much Longer Title"})
+    assert response.status_code == 500, response.text
+    assert "a-much-longer-title" not in response.text
+    [record] = records
+    assert record.getMessage() == (
+        "LsPage refused values the client did not send, so Ferro answers this as a "
+        "server error rather than show them to the client in a 400. The value at "
+        "slug was set by the model validator LsPage._slug_from_title. Change "
+        "LsPage._slug_from_title so it gives slug a value LsPage accepts."
+    )

@@ -169,8 +169,30 @@ def _refuse_carried(
     reason = never_written(model_cls, name)
     if reason is None:
         return
+    who, change = changing_validators(model_cls, phase)
+    raise TypeError(
+        f"patch() cannot keep {model_cls.__name__}.{name}, which {who} changed: it "
+        f"is {reason}. {change} to leave {name} as it is."
+    )
+
+
+def changing_validators(
+    model_cls: type[Model], phase: Literal["before", "after"]
+) -> tuple[str, str]:
+    """Name the model validators that may have changed a column the caller did not set.
+
+    Args:
+        model_cls: The model whose validators to name.
+        phase: `"before"` for a change made to the input (a `before` or
+            `wrap` validator), `"after"` for one made to the built row (an
+            `after` or `wrap` validator).
+
+    Returns:
+        Who changed it, such as "the model validator Page._slug", and the
+            sentence that starts the fix, such as "Change Page._slug".
+    """
     model = model_cls.__name__
-    # Only the message reads the decorators, to name the model validators
+    # Only a message reads the decorators, to name the model validators
     # that may have made the change.
     modes = ("before", "wrap") if phase == "before" else ("after", "wrap")
     names = [
@@ -179,16 +201,13 @@ def _refuse_carried(
         if decorator.info.mode in modes
     ]
     if len(names) == 1:
-        who, change = f"the model validator {names[0]}", f"Change {names[0]}"
-    elif names:
-        who = f"one of the model validators {', '.join(names)}"
-        change = "Change that validator"
-    else:
-        who, change = "a validator", "Change the validator"
-    raise TypeError(
-        f"patch() cannot keep {model}.{name}, which {who} changed: it is "
-        f"{reason}. {change} to leave {name} as it is."
-    )
+        return f"the model validator {names[0]}", f"Change {names[0]}"
+    if names:
+        return (
+            f"one of the model validators {', '.join(names)}",
+            "Change that validator",
+        )
+    return "a validator", "Change the validator"
 
 
 def fields_schema(

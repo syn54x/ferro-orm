@@ -57,6 +57,9 @@ M = TypeVar("M", bound="Model")
 _MARKER = "_ferro_model_input"
 """The attribute a model refusal raised through a body carries: the refused body."""
 
+_SERVER_KEYS = "_ferro_server_keys"
+"""The attribute a `create_instance` refusal carries: the keys its server values sit at."""
+
 _FORMS: dict[type, Literal["write", "update"]] = {}
 """Each base a model input is declared on, and the kind of DTO it makes."""
 
@@ -343,6 +346,8 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             )
         model = cls.dto_model
         merged: dict[str, Any] = dict(self._values)
+        # The key the model reads each server value at, where a refusal names it.
+        server_keys: set[str] = set()
         for field, value in server_values.items():
             call = f"{cls.__name__}.create_instance({field}=...)"
             if field not in model.model_fields:
@@ -364,7 +369,10 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                     "alone, or build the row with the model's own constructor."
                 )
             _place(merged, [str(step) for step in path], value)
-        return self._validated(lambda: model.model_validate(merged))
+            server_keys.add(str(path[0]))
+        return self._validated(
+            lambda: model.model_validate(merged), frozenset(server_keys)
+        )
 
     def update_instance(self, row: M) -> frozenset[str]:
         """Apply an update body to a fetched row through [`Model.patch`][ferro.Model.patch].
@@ -428,13 +436,16 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                 built[column] = self._values[sent]
         return built
 
-    def _validated(self, validate: Callable[[], Any]) -> Any:
+    def _validated(
+        self, validate: Callable[[], Any], server_keys: frozenset[str] = frozenset()
+    ) -> Any:
         """Run the model's validation; mark and note a refusal, then raise it as is."""
         cls = type(self)
         try:
             return validate()
         except ValidationError as error:
             setattr(error, _MARKER, self)
+            setattr(error, _SERVER_KEYS, server_keys)
             error.add_note(
                 f"{cls.__name__} refused this body. To answer it as the framework's "
                 "validation response, call ferro.rest.fastapi.install(app) on "
@@ -771,29 +782,75 @@ def as_sent(error: ErrorDetails, body: _ModelBody[Any]) -> ErrorDetails | None:
 
 
 def server_values_refusal(
-    body: _ModelBody[Any], servers: Iterable[ErrorDetails], client_status: int
+    body: _ModelBody[Any],
+    servers: Iterable[ErrorDetails],
+    client_status: int,
+    server_keys: Iterable[str] = (),
 ) -> str:
-    """Word the server error a refusal of server values is answered with.
+    """Word the server error a refusal of values the client did not send is answered with.
+
+    Each refused key is put down to its source and given that source's fix:
+    a server value passed to `create_instance()` (a required column nobody
+    gave included), the code that built the body by keyword, or a model
+    validator that derived it from what the client sent. The stored row is
+    never a source: an update validates no stored value it leaves.
 
     Args:
         body: The refused body.
-        servers: The refusal's errors `as_sent` found to be about server
-            values.
+        servers: The refusal's errors `as_sent` found to be about values the
+            client did not send.
         client_status: The status the framework answers a client's refusal
             with, which this one is not.
+        server_keys: The keys the server values passed to `create_instance()`
+            sit at. Defaults to none.
 
     Returns:
-        The message naming the model, the first place of each server error
-            and the fix.
+        The message naming the model, the first place of each error and the
+            fix for each source.
     """
-    keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
+    from ._patch import changing_validators
+
     cls = type(body)
-    return (
-        f"{cls.dto_model.__name__} refused values the client did not send, at "
-        f"{keys}, so they came from the server. Ferro answers this as a server "
-        f"error rather than show them to the client in a {client_status}. Fix the "
-        f"server values passed to {cls.__name__}.create_instance()."
-    )
+    model = cls.dto_model.__name__
+    server = frozenset(server_keys)
+    sources: dict[str, list[str]] = {"server": [], "built": [], "derived": []}
+    for error in servers:
+        key = str(error["loc"][0])
+        if body._sent is None and sent_key(cls, body, key) is not None:
+            source = "built"
+        elif cls.dto_kind == "write" and (key in server or error["type"] == "missing"):
+            source = "server"
+        else:
+            source = "derived"
+        sources[source].append(key)
+    parts = [
+        f"{model} refused values the client did not send, so Ferro answers this as "
+        f"a server error rather than show them to the client in a {client_status}."
+    ]
+    if sources["server"]:
+        parts.append(
+            f"{_values_at(sources['server'])} came from the server: fix the server "
+            f"values passed to {cls.__name__}.create_instance()."
+        )
+    if sources["built"]:
+        parts.append(
+            f"{_values_at(sources['built'])} came from the code that built the "
+            f"body: fix the values passed to {cls.__name__}()."
+        )
+    if sources["derived"]:
+        keys = list(dict.fromkeys(sources["derived"]))
+        who, change = changing_validators(cls.dto_model, "before")
+        parts.append(
+            f"{_values_at(keys)} {'were' if len(keys) > 1 else 'was'} set by {who}. "
+            f"{change} so it gives {', '.join(keys)} a value {model} accepts."
+        )
+    return " ".join(parts)
+
+
+def _values_at(keys: list[str]) -> str:
+    """Name the places of refused values, each once."""
+    unique = list(dict.fromkeys(keys))
+    return f"The value{'s' if len(unique) > 1 else ''} at {', '.join(unique)}"
 
 
 def _value_sent(sent: Mapping[str, Any], error: ErrorDetails) -> Any:
@@ -860,7 +917,9 @@ def classify_refusal(
     placed = [as_sent(e, body) for e in errors]
     servers = [e for e, at in zip(errors, placed) if at is None]
     if servers:
-        return ServerRefusal(body, server_values_refusal(body, servers, client_status))
+        server_keys = getattr(error, _SERVER_KEYS, frozenset())
+        message = server_values_refusal(body, servers, client_status, server_keys)
+        return ServerRefusal(body, message)
     sent = {key: body[key] for key in body._sent or ()}
     return ClientRefusal(
         body,

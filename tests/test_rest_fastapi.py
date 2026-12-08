@@ -815,3 +815,60 @@ def test_a_body_validated_in_the_route_is_the_clients_422():
         response = client.post("/accounts/by-hand/validated")
     assert response.status_code == 422, response.text
     assert [e["loc"] for e in response.json()["detail"]] == [["body", "summary"]]
+
+
+class RestPage(Model):
+    __ferro_table__ = "rest_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    slug: str = Field(default="", max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
+        return data
+
+
+class RestPageCreate(ModelInput[RestPage]):
+    title: str
+
+
+class RestPageEdit(ModelUpdate[RestPage]):
+    title: str
+
+
+def _pages(app: FastAPI) -> None:
+    @app.post("/pages")
+    async def create_page(body: RestPageCreate) -> None:
+        body.create_instance()
+
+    @app.patch("/pages/{pk}")
+    async def update_page(pk: int, body: RestPageEdit) -> None:
+        # The row as a fetch returns it, so the request needs no database.
+        body.update_instance(RestPage(id=pk, title="short"))
+
+
+# The client sent only the title; the model validator derived a slug the
+# column refuses, so the fix is the validator's, on a create and an update.
+@pytest.mark.parametrize(
+    ("method", "path"), [("POST", "/pages"), ("PATCH", "/pages/1")]
+)
+def test_a_column_a_model_validator_derives_is_a_server_error_naming_it(method, path):
+    app = _app(extra=_pages)
+    sent = {"title": "A Much Longer Title"}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.request(method, path, json=sent)
+    assert response.status_code == 500
+    assert "a-much-longer-title" not in response.text
+    with TestClient(app) as client, pytest.raises(RuntimeError) as raised:
+        client.request(method, path, json=sent)
+    assert str(raised.value) == (
+        "RestPage refused values the client did not send, so Ferro answers this as "
+        "a server error rather than show them to the client in a 422. The value at "
+        "slug was set by the model validator RestPage._slug_from_title. Change "
+        "RestPage._slug_from_title so it gives slug a value RestPage accepts."
+    )
+    assert isinstance(raised.value.__cause__, ValidationError)
