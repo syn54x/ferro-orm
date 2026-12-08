@@ -320,7 +320,7 @@ pub fn mark_unloaded(
 ///   `__dict__`: a `Row` declares no static fields, and pydantic
 ///   serializes/dumps extras (its `model_config` is `extra="allow"`), so
 ///   `model_dump()` sees exactly the projected columns in selection order.
-///   A model reader declares its fields (ADR-0069), so they land in
+///   A model reader declares its fields (ADR-0070), so they land in
 ///   `__dict__` and its slots are set by [`init_handled_slots`], as a model
 ///   instance's are.
 /// - NO persistence identity: no `__ferro_connection_name`, no

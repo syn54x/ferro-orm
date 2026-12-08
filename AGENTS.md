@@ -516,7 +516,7 @@ an awaitable forward relation, or a hydrator that calls `__init__` to
 complete one is an I-2 miss.
 
 A model reader, the class a read DTO resolves to, is filled on the same
-path (ADR-0069). Its fetch selects only the columns the reader lists, and
+path (ADR-0070). Its fetch selects only the columns the reader lists, and
 the core puts each row's values in place as it does for a model instance:
 no validator runs and no `__init__` is called, so a row saved before a rule
 was tightened still reads. A reader row is a frozen projected record, never
