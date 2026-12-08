@@ -30,7 +30,8 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
 
-from ferro import Field, Model, ModelInput
+import ferro
+from ferro import Field, Model, ModelInput, ModelUpdate
 from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
@@ -409,3 +410,53 @@ def test_a_schema_name_clash_stops_startup_naming_both_owners(
     with pytest.raises(TypeError) as from_openapi:
         app.openapi()
     assert str(from_openapi.value) == message
+
+
+class ArticleEdit(ModelUpdate[Article]):
+    title: str
+    card: Card | None
+
+
+def _edits(app: FastAPI) -> None:
+    @app.patch("/articles/{pk}")
+    async def update_article(pk: int, body: ArticleEdit) -> None:
+        async with ferro.engines.session():
+            row = await Article.get(pk)
+            await row.save(only=body.update_instance(row))
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("title", [None, 5])
+async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(db_url, title):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        saved = Article(title="kept")
+        await saved.save()
+        with pytest.raises(ValidationError) as assigned:
+            saved.patch({"title": title})
+    with TestClient(_app(extra=_edits)) as client:
+        response = client.patch(f"/articles/{saved.id}", json={"title": title})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == [
+        {**error, "loc": ["body", *error["loc"]]}
+        for error in assigned.value.errors(include_url=False)
+    ]
+    assert response.json()["detail"][0]["loc"] == ["body", "title"]
+    async with ferro.engines.session():
+        assert (await Article.get(saved.id)).title == "kept"
+
+
+def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullability():
+    document = _app(extra=_edits).openapi()
+    content = document["paths"]["/articles/{pk}"]["patch"]["requestBody"]["content"]
+    assert content["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ArticleEdit"
+    }
+    edit = document["components"]["schemas"]["ArticleEdit"]
+    assert "required" not in edit
+    assert edit["properties"]["title"] == {"title": "Title", "type": "string"}
+    assert edit["properties"]["card"]["anyOf"] == [
+        {"$ref": "#/components/schemas/Card-In"},
+        {"type": "null"},
+    ]
