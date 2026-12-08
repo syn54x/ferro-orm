@@ -17,6 +17,7 @@ STEPS = [
     "Build wheel",
     "Install wheel",
     "Import check",
+    "Import check with the fastapi extra",
 ]
 
 
