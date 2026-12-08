@@ -111,7 +111,8 @@ def test_a_field_named_pk_is_refused():
 
     assert str(refusal.value) == (
         "Article.pk: pk is the primary-key accessor and cannot be a field. "
-        "Rename the field."
+        'Rename the field and declare renamed_from="pk" on it, so your next '
+        "migration renames the column and keeps its data."
     )
 
 

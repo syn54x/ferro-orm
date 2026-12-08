@@ -78,7 +78,7 @@ If you are moving from `0.12` or earlier straight past `0.14`, the deprecated AP
 
 Every model now has [`pk`][ferro.Model.pk], which returns a saved instance's key typed without `None`. Two declarations that `0.30` accepted are refused when Python defines the class, because each would make `pk` read wrong.
 
-A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary-key accessor and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="pk"` so that your next migration renames the column and keeps its values.
+A model with a field named `pk` raises `TypeError: Article.pk: pk is the primary-key accessor and cannot be a field. Rename the field and declare renamed_from="pk" on it, so your next migration renames the column and keeps its data.`
 
 A model whose key is not named `id`, and which also has a field named `id`, raises `TypeError: Legacy.id: a type checker reads pk from a field named id, but the primary key is code. State the key type: class Legacy(Model[str]).` A type checker would read `pk` as the `id` field's type while the value returned is the key's. Write the class line the message gives; [Natural keys](guide/models-and-fields.md#natural-keys) shows a model that states its key type.
 
@@ -86,7 +86,7 @@ A model whose key is not named `id`, and which also has a field named `id`, rais
 
 Every model now has [`patch`][ferro.Model.patch], which applies a partial update. A field named `patch` would hide the method, so a model with one is refused when Python defines the class.
 
-A model with a field named `patch` raises `TypeError: Release.patch: patch is the method that applies a partial update and cannot be a field. Rename the field.` Rename the field, and give it `renamed_from="patch"` so that your next migration renames the column and keeps its values.
+A model with a field named `patch` raises `TypeError: Release.patch: patch is the method that applies a partial update and cannot be a field. Rename the field and declare renamed_from="patch" on it, so your next migration renames the column and keeps its data.`
 
 ### A nested dump of an unloaded instance lists its key
 

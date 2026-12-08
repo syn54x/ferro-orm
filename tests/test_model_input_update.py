@@ -29,7 +29,6 @@ from ferro import (
     ModelUpdate,
     Update,
     create_dto,
-    fn,
 )
 from ferro.model_input import refused_by_model_input
 
@@ -189,7 +188,8 @@ def test_every_way_of_making_an_update_body_gives_an_instance_of_the_class(way):
     assert dict(body) == sent
 
 
-# A declared update is checked as a declared write is, with an Update's rules.
+# A declared update is checked as a declared write is, with an Update's rules;
+# tests/test_declared_dto_class.py pins the refusals every declared form shares.
 
 
 class Sheet(Model):
@@ -197,81 +197,16 @@ class Sheet(Model):
 
     id: int | None = Field(default=None, primary_key=True)
     title: str = ""
-    body: str = ""
-    views: int = Field(default=0, frozen=True)
-    word_count: int = Field(generated=lambda sheet: fn.length(sheet.body))
-
-
-class SheetRetitle(ModelUpdate[Sheet]):
-    title: str
-
-
-def _refusal_of(source: str) -> str:
-    namespace = {
-        "ModelUpdate": ModelUpdate,
-        "ModelInput": ModelInput,
-        "Sheet": Sheet,
-        "SheetRetitle": SheetRetitle,
-    }
-    with pytest.raises(TypeError) as refused:
-        exec(source, namespace)
-    return str(refused.value)
 
 
 def test_a_field_declared_unlike_the_model_is_refused_with_the_line_to_write():
-    assert _refusal_of("class SheetEdit(ModelUpdate[Sheet]):\n    title: int\n") == (
+    scope = {"ModelUpdate": ModelUpdate, "Sheet": Sheet}
+    with pytest.raises(TypeError) as refused:
+        exec("class SheetEdit(ModelUpdate[Sheet]):\n    title: int\n", scope)
+
+    assert str(refused.value) == (
         "SheetEdit.title is declared int, but Sheet types it str. Write `title: str`."
     )
-
-
-@pytest.mark.parametrize(
-    ("line", "lister"),
-    [
-        ("id: int | None", "lambda sheet: (sheet.id,)"),
-        ("views: int", "lambda sheet: (sheet.views,)"),
-        ("word_count: int", "lambda sheet: (sheet.word_count,)"),
-    ],
-    ids=["key", "frozen", "generated"],
-)
-def test_a_column_an_update_never_changes_is_refused_as_create_dto_refuses_it(
-    line, lister
-):
-    with pytest.raises(TypeError) as made:
-        create_dto("SheetEdit", Sheet, Update(eval(lister)))
-
-    expected = str(made.value).replace(
-        "create_dto('SheetEdit', Sheet, ...)", "SheetEdit"
-    )
-    assert (
-        _refusal_of(f"class SheetEdit(ModelUpdate[Sheet]):\n    {line}\n") == expected
-    )
-
-
-@pytest.mark.parametrize(
-    ("source", "message"),
-    [
-        (
-            "class X(ModelUpdate):\n    title: str\n",
-            "X subclasses ModelUpdate without a model: declare it as "
-            "class X(ModelUpdate[<Model>]), with the Model whose columns it lists "
-            "in place of <Model>.",
-        ),
-        (
-            "class X(ModelUpdate[Sheet], ModelInput[Sheet]):\n    title: str\n",
-            "X has a second base, ModelInput: declare it as class "
-            "X(ModelUpdate[Sheet]), and write a class of your own for what is not "
-            "a column.",
-        ),
-        (
-            "class Y(SheetRetitle):\n    body: str\n",
-            "Y subclasses SheetRetitle, a declared model input: declare it as "
-            "class Y(ModelUpdate[Sheet]) and list each column it takes.",
-        ),
-    ],
-    ids=["no-model", "second-base", "subclass"],
-)
-def test_a_declared_update_names_one_model_as_its_only_base(source, message):
-    assert _refusal_of(source) == message
 
 
 # The key check runs before the model does.

@@ -11,7 +11,6 @@ fetch. `reader_from_dto` is the one builder of a reader class.
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import operator
 import sys
 import types
@@ -41,16 +40,15 @@ from ._annotation_utils import annotation_allows_none
 from .base import ForwardRelation
 from .dto import (
     Dto,
-    DtoKind,
-    Read,
-    _field_line,
+    DtoClassMeta,
     _related_model,
-    _resolve_dto,
     _target_name,
-    declared_field_refusal,
+    declared_class_dto,
+    dto_record,
+    mark_declared_class,
+    refuse_declared_fields,
 )
 from .exceptions import ModelDoesNotExist
-from .model_input import _CLASS_BODY
 from .query.nodes import _snake
 
 if TYPE_CHECKING:
@@ -62,24 +60,7 @@ M = TypeVar("M", bound="Model")
 R = TypeVar("R", bound="ModelReader[Any]")
 
 
-def _record(cls: type) -> Dto:
-    """The checked DTO record a reader class keeps; none on `ModelReader` itself.
-
-    The builder sets it after Pydantic has built the class: while Pydantic
-    builds it, it reads `getattr(cls, field)` as a bare field's default, so a
-    property that answered then would become the default of a column named
-    `dto_kind`.
-    """
-    dto = cls.__dict__.get("__ferro_dto__")
-    if dto is None:
-        raise AttributeError(
-            f"{cls.__name__} is not a model reader of a DTO: make one with "
-            "create_dto(name, Model, Read(...)), or take it from Model.dtos()"
-        )
-    return dto
-
-
-class _ModelReaderMeta(ModelMetaclass):
+class _ModelReaderMeta(ModelMetaclass, DtoClassMeta):
     """The metaclass of a model reader: the class answers what DTO it is, a row never does.
 
     A class statement on `ModelReader[<Model>]` returns the reader
@@ -108,25 +89,15 @@ class _ModelReaderMeta(ModelMetaclass):
             name, bases, namespace, sys._getframe(1).f_locals, settings=kwargs
         )
 
-    @property
-    def dto_name(cls) -> str:
-        """The DTO's name: the class's own name."""
-        return _record(cls).name
+    if (
+        not TYPE_CHECKING
+    ):  # as Pydantic's own, so a type checker reads no attribute as Any
 
-    @property
-    def dto_kind(cls) -> DtoKind:
-        """Always `"read"`: a reader carries saved rows out."""
-        return _record(cls).kind
-
-    @property
-    def dto_model(cls: type[ModelReader[M]]) -> type[M]:
-        """The model whose table the reader reads."""
-        return cast("type[M]", _record(cls).model)
-
-    @property
-    def dto_columns(cls) -> tuple[str, ...]:
-        """The field names the reader selects, in the order the model declares them."""
-        return _record(cls).columns
+        def __getattr__(cls, item: str) -> Any:
+            # Pydantic's fallback would replace the refusal a dto_* fact raises on a base.
+            if item in vars(DtoClassMeta):
+                dto_record(cls)
+            return super().__getattr__(item)
 
 
 class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
@@ -753,48 +724,30 @@ def _declared_reader(
             columns and forward relations restated, or a field is declared
             differently from the reader's field; each names the fix.
     """
-    model = _declared_model(name, bases)
-    _refuse_unheld_settings(name, model, settings, keyword=True)
     config = namespace.get("model_config")
+    body = {
+        key: value
+        for key, value in namespace.items()
+        if key != "model_config" or not isinstance(value, Mapping)
+    }
+    form = next(
+        (
+            base
+            for base in bases
+            if isinstance(base, _ModelReaderMeta)
+            and "__ferro_dto__" not in base.__dict__
+        ),
+        None,
+    )
+    dto, annotations = declared_class_dto(
+        name, "read", bases, body, local_names, form=form, bound=_bound_model(form)
+    )
+    model = dto.model
+    _refuse_unheld_settings(name, model, settings, keyword=True)
     if isinstance(config, Mapping):
         _refuse_unheld_settings(name, model, config, keyword=False)
-    # A plain class reads the body's annotations as Python evaluates them.
-    probe = type(name, (), dict(namespace))
-    annotations = inspect.get_annotations(probe, eval_str=True, locals=local_names)
-    for key, value in namespace.items():
-        if key == "model_config" and isinstance(value, Mapping):
-            continue
-        if key not in _CLASS_BODY and key not in annotations:
-            what = "a method" if hasattr(type(value), "__get__") else "an attribute"
-            _refuse_not_a_column(name, key, model, what)
-    for key, annotation in annotations.items():
-        if annotation is ClassVar or get_origin(annotation) is ClassVar:
-            _refuse_not_a_column(name, key, model, "a ClassVar")
-    relations = _relations(model)
-    nesting = [
-        key for key in relations if key in annotations
-        and isinstance(relations[key], ForwardRelation)
-    ]  # fmt: skip
-    columns = [key for key in annotations if key not in nesting]
-    if not columns:
-        key = model.__ferro_pk__ or next(iter(model.model_fields))
-        field = model.model_fields[key]
-        line = _field_line(
-            key, _key_field(field) if key == model.__ferro_pk__ else field
-        )
-        raise TypeError(
-            f"class {name}(ModelReader[{model.__name__}]) lists no column: declare "
-            f"each column it reads by annotation, such as `{line}`."
-        )
-    dto = _resolve_dto(
-        name,
-        model,
-        Read(lambda *row: tuple(getattr(row[0], column) for column in columns)),
-        where=name,
-        declared_class=True,
-    )
     nested: dict[str, type[ModelReader[Any]]] = {}
-    for relation in nesting:
+    for relation in (key for key in annotations if key not in dto.columns):
         annotation = annotations[relation]
         reader = _without_none(annotation)
         refusal = nested_reader_refusal(
@@ -814,26 +767,19 @@ def _declared_reader(
         ),
     )
     built = reader_from_dto(dto, nested_readers=nested)
-    for field, annotation in annotations.items():
-        declared = (
-            FieldInfo.from_annotated_attribute(annotation, namespace[field])
-            if field in namespace
-            else FieldInfo.from_annotation(annotation)
-        )
-        refusal = declared_field_refusal(
-            f"{name}.{field}",
-            field,
-            declared,
-            built.model_fields[field],
-            source=f"the reader of {model.__name__}",
-        )
-        if refusal is not None:
-            raise TypeError(refusal)
+    refuse_declared_fields(
+        name,
+        annotations,
+        namespace,
+        built.model_fields,
+        source=f"the reader of {model.__name__}",
+    )
     for attribute in ("__module__", "__qualname__", "__doc__"):
         type.__setattr__(built, attribute, namespace.get(attribute))
     # Python 3.13+ records the class line, which `inspect.getsource` reads.
     if "__firstlineno__" in namespace:
         type.__setattr__(built, "__firstlineno__", namespace["__firstlineno__"])
+    mark_declared_class(built)
     return built
 
 
@@ -879,54 +825,3 @@ def _refuse_unheld_settings(
         raise TypeError(
             f"{where} sets {setting}, but {reason}. Remove {remove}.{change}"
         )
-
-
-def _declared_model(name: str, bases: tuple[type, ...]) -> type[Model]:
-    """The model a declared reader's class line binds, refusing any other line."""
-    from .models import Model
-
-    def shown(base: type) -> str:
-        bound = None if "__ferro_dto__" in base.__dict__ else _bound_model(base)
-        if bound is None:
-            return base.__name__
-        return f"ModelReader[{getattr(bound, '__name__', repr(bound))}]"
-
-    where = f"class {name}({', '.join(shown(base) for base in bases)})"
-    fix = (
-        f"declare it as class {name}(ModelReader[<Model>]), with the Model whose "
-        "columns it reads in place of <Model>."
-    )
-    parent = next((base for base in bases if "__ferro_dto__" in base.__dict__), None)
-    if parent is not None:
-        model = _record(parent).model.__name__
-        raise TypeError(
-            f"{where} subclasses {parent.__name__}, a model reader: declare it as "
-            f"class {name}(ModelReader[{model}]) and list each column it reads."
-        )
-    reader_base = next(base for base in bases if isinstance(base, _ModelReaderMeta))
-    model = _bound_model(reader_base)
-    if model is None:
-        raise TypeError(f"{where} names no model: {fix}")
-    if not (isinstance(model, type) and issubclass(model, Model)):
-        raise TypeError(
-            f"{where} binds {getattr(model, '__name__', repr(model))}, which is not "
-            f"a Model: {fix}"
-        )
-    if len(bases) > 1:
-        other = next(base for base in bases if base is not reader_base)
-        raise TypeError(
-            f"{where} has a second base, {other.__name__}: declare it as class "
-            f"{name}(ModelReader[{model.__name__}]), and write a class of your "
-            "own for what is not a column."
-        )
-    return model
-
-
-def _refuse_not_a_column(name: str, key: str, model: type, what: str) -> NoReturn:
-    """Refuse a class body entry that is not a column of the reader's model."""
-    raise TypeError(
-        f"{name}.{key} is {what}, which is not a column of {model.__name__}: a "
-        "model reader lists its model's columns by annotation and nothing else. "
-        "For a value that is not a column, write a class of your own and fill it "
-        "from the reader's rows."
-    )
