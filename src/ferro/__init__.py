@@ -38,6 +38,9 @@ from .exceptions import (
     OperationalError,
     UniqueViolationError,
 )
+from .dto import Dto, Read, Update, Write, create_dto
+from .model_input import ModelInput, ModelUpdate
+from .reader import ModelReader
 from .fields import UPGRADING_URL, Field, Forward, ManyToMany, Reverse
 from .serializers import (
     PlainSerializer,
@@ -53,6 +56,7 @@ from .validators import (
     field_validator,
     model_validator,
 )
+from ._bind_payload import save_writes_nothing
 from .models import Model, ModelConnection, evict_instance, transaction
 from .pass_report import (
     ExecutedStatement,
@@ -633,6 +637,14 @@ __all__ = [
     "connect",
     "PoolConfig",
     "Model",
+    "Read",
+    "Write",
+    "Update",
+    "create_dto",
+    "Dto",
+    "ModelInput",
+    "ModelUpdate",
+    "ModelReader",
     "FerroError",
     "InterfaceError",
     "OperationalError",
@@ -686,6 +698,7 @@ __all__ = [
     "clear_registry",
     "ensure_resolved_modelset",
     "evict_instance",
+    "save_writes_nothing",
     "transaction",
     "execute",
     "fetch_all",

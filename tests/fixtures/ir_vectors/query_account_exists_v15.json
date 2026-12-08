@@ -1,0 +1,42 @@
+{
+  "vector_name": "query_account_exists_v15",
+  "domain": "query",
+  "expect_valid": true,
+  "ir": {
+    "ir_kind": "query",
+    "ir_version": 15,
+    "payload": {
+      "model_name": "Account",
+      "where": [
+        {
+          "node_kind": "exists",
+          "hops": [
+            {
+              "relation": "transactions",
+              "from_column": "id",
+              "to_table": "transaction",
+              "to_column": "account_id"
+            }
+          ],
+          "where": []
+        }
+      ],
+      "set": [],
+      "order_by": [
+        {
+          "column": "id",
+          "direction": "asc",
+          "path": [],
+          "nulls": "last"
+        }
+      ],
+      "limit": null,
+      "offset": null,
+      "m2m": null,
+      "joins": [],
+      "materialization": {
+        "kind": "root_instances"
+      }
+    }
+  }
+}

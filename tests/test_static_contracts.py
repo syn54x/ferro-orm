@@ -590,3 +590,94 @@ def test_a_bare_model_annotation_passes_pyright_strict():
     assert '"generalDiagnostics"' in result.stdout, result.stderr
     assert "reportMissingTypeArgument" not in result.stdout, result.stdout
     assert "reportArgumentType" not in result.stdout, result.stdout
+
+
+def test_a_declared_model_input_is_built_by_typed_keywords():
+    """A declared write DTO's constructor takes its fields as typed keywords,
+    `create_instance()` returns the model, a `**` of `dict[str, Any]` passes,
+    and `body.title` types as the field (the known limit: only the run time
+    refuses it)."""
+    result = _run_ty(FIXTURES / "good_model_input.py")
+    assert result.returncode == 0, (
+        f"model input constructions must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_a_declared_model_update_takes_any_keywords():
+    """A declared update DTO's constructor is untyped, `(**values: Any)`, so a
+    partial body passes, and `update_instance` returns `frozenset[str]`."""
+    result = _run_ty(FIXTURES / "good_model_update.py")
+    assert result.returncode == 0, (
+        f"model update constructions must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_a_model_input_misuse_fails_the_type_checker():
+    """`title=5`, a misspelt key, a declared key left out and `body.nope`
+    are each flagged, on their own lines."""
+    result = _run_ty(FIXTURES / "bad_model_input.py")
+    assert result.returncode != 0, "bad_model_input.py must fail ty"
+    found = sorted(
+        (int(line.split(":")[1]), line.split("error[")[1].split("]")[0])
+        for line in result.stdout.splitlines()
+        if "bad_model_input.py:" in line and "error[" in line
+    )
+    assert found == [
+        (20, "invalid-argument-type"),
+        (21, "missing-argument"),
+        (21, "unknown-argument"),
+        (22, "missing-argument"),
+        (23, "unresolved-attribute"),
+    ], result.stdout
+
+
+def test_a_model_readers_class_facts_pass_the_type_checker():
+    """A reader class's `dto_columns` is `tuple[str, ...]` and its `dto_name`
+    is `str`, read from `type[ModelReader[Article]]` and from what
+    `create_dto` returns for a `Read`."""
+    result = _run_ty(FIXTURES / "good_model_readers.py")
+    assert result.returncode == 0, (
+        f"model reader class facts must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_model_dtos_types_each_entry_as_what_it_resolves_to():
+    """`Model.dtos()[name]` is a read DTO's model reader or a write or update
+    DTO's model input class, and a caller narrows it with `issubclass` before
+    reading `dto_columns` or building a body."""
+    result = _run_ty(FIXTURES / "good_model_dtos.py")
+    assert result.returncode == 0, (
+        f"Model.dtos() entries must type-check once narrowed:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_a_declared_reader_is_a_real_type_to_the_type_checker():
+    """A fetch through `class ColumnCard(ModelReader[Column])` returns it, a
+    list fetch a list of it, a row's field and nested reader read as declared,
+    and a predicate may name a column the reader does not list."""
+    result = _run_ty(FIXTURES / "good_declared_readers.py")
+    assert result.returncode == 0, (
+        f"declared readers must type-check cleanly:\n{result.stdout}\n{result.stderr}"
+    )
+
+
+def test_a_declared_reader_misuse_fails_the_type_checker():
+    """An unlisted column read off a row, a row assigned to the model's type
+    and a list of rows to `list[<Model>]` are each flagged, on their own lines."""
+    result = _run_ty(FIXTURES / "bad_declared_readers.py")
+    assert result.returncode != 0, "bad_declared_readers.py must fail ty"
+    # Every diagnostic, a warning included, so no other one slips by.
+    found = sorted(
+        (int(line.split(":")[1]), line.split("[", 1)[1].split("]")[0])
+        for line in result.stdout.splitlines()
+        if "bad_declared_readers.py:" in line
+    )
+    assert found == [
+        (22, "unresolved-attribute"),
+        (23, "invalid-assignment"),
+        (24, "invalid-assignment"),
+    ], result.stdout

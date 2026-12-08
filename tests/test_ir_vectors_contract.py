@@ -11,12 +11,12 @@ from ferro import Field, ManyToMany, Model, Relation, clear_registry
 
 VECTORS_DIR = Path(__file__).parent / "fixtures" / "ir_vectors"
 SUPPORTED_DOMAINS = {"schema", "query", "codec"}
-# `query` is on ir_version 14 (#395 — optional `before` position bound);
+# `query` is on ir_version 15 (#1099 — optional `present` flag on a record field);
 # `codec` remains v1. `schema` is on v4 (a generated column's `generated`,
 # ADR-0058; v3 added a squash's witness, `replaces`, ADR-0056; v2 the rename
 # hints, ADR-0032), and every shipped v1 to v3 schema vector keeps loading
 # (ADR-0023).
-SUPPORTED_IR_VERSIONS = {"schema": {1, 2, 3, 4}, "query": {14}, "codec": {1}}
+SUPPORTED_IR_VERSIONS = {"schema": {1, 2, 3, 4}, "query": {15}, "codec": {1}}
 CURRENT_SCHEMA_IR_VERSION = 4
 QUERY_OPERATORS = {"==", "!=", "<", "<=", ">", ">=", "IN", "LIKE", "AND", "OR"}
 MATERIALIZATION_KINDS = {"root_instances", "record", "instances"}

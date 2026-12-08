@@ -118,6 +118,16 @@ async def main() -> None:
         assert (row.name, row.plan) == ("Bobby", "pro")
         # --8<-- [end:save-exclude]
 
+        # --8<-- [start:patch]
+        row = await Customer.get(bob.id)
+        sent = row.patch({"name": "Robbie", "views": 3})
+        await row.save(only=sent)
+        assert sent == {"name", "views"}
+
+        await row.refresh()
+        assert (row.name, row.views, row.plan) == ("Robbie", 3, "pro")
+        # --8<-- [end:patch]
+
         # --8<-- [start:update-delete]
         upgraded = await Customer.where(
             lambda customer: customer.plan == "free"

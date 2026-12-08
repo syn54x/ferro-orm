@@ -561,27 +561,75 @@ def _keep_write_set(
     return {key: value for key, value in payload.items() if key in keep}
 
 
+def save_writes_nothing(instance: Any, only: object) -> bool:
+    """Tell whether `instance.save(only=only)` has no column to write.
+
+    On a saved instance the primary key is never written, so an `only` that
+    is empty or names only the primary key writes nothing: such a save sends
+    no statement and returns. A mixin that sets a column of its own on every
+    save adds that column to a non-empty `only` first and asks afterwards.
+    Then `save(only={"id"})` writes the mixin's column, and only
+    `save(only=set())` writes nothing and leaves the instance as the row
+    holds it. Asked before the column is added, `{"id"}` answers `True` and
+    the mixin would skip a save that should write its column.
+
+    Args:
+        instance: The model instance about to be saved.
+        only: The value about to be passed as `save(only=...)`.
+
+    Returns:
+        `True` when the save would write nothing. `False` for `None`, which
+            writes every column, for a set of names with a column to write,
+            for an instance not saved yet, whose save inserts it or refuses
+            `only=`, and for a value `save` refuses, which raises there.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from ferro import save_writes_nothing
+
+        post = await Post.get(2)
+        assert save_writes_nothing(post, set())
+        assert save_writes_nothing(post, {"id"})
+        assert not save_writes_nothing(post, {"views"})
+
+        # A mixin that sets views on every save adds it to a non-empty only
+        # first, then asks, so a key-only save still writes it.
+        assert not save_writes_nothing(post, [*{"id"}, "views"])
+
+        # A new instance inserts, and save refuses only= on it.
+        assert not save_writes_nothing(Post(title="Draft", author_id=1), set())
+        # save refuses a bare string and a name that is not a string.
+        assert not save_writes_nothing(post, "title")
+        assert not save_writes_nothing(post, [5])
+        ```
+    """
+    from .models import _is_persisted  # models imports this module
+
+    if not _is_persisted(instance):
+        return False
+    try:
+        names = normalize_save_columns(only, param="only")
+    except TypeError:
+        return False
+    return names <= {getattr(type(instance), "__ferro_pk__", None)}
+
+
 def apply_save_only(
     instance: Any, payload: dict[str, Any], only: object
-) -> dict[str, Any]:
-    """Keep the PK plus ``only=`` columns; drop every other bind key.
+) -> dict[str, Any] | None:
+    """Keep the ``only=`` columns plus the PK; drop every other bind key.
 
     ``save_bind_payload`` stays a full dump. This is the allowlist filter.
+    Returns ``None`` when ``save_writes_nothing``, so ``save`` writes nothing.
     """
     names = normalize_save_columns(only, param="only")
     model_cls = type(instance)
     columns = _validate_save_column_names(model_cls, names, param="only")
+    if save_writes_nothing(instance, names):
+        return None
     pk = getattr(model_cls, "__ferro_pk__", None)
     legal = ", ".join(sorted(columns))
-
-    write = {name for name in names if name != pk}
-    if not write:
-        raise ValueError(
-            "save(only=...) produced an empty write-set "
-            "(only=set() or only the primary key). "
-            "Name at least one non-primary-key persisted column."
-        )
-    return _keep_write_set(payload, write, pk=pk, param="only", legal=legal)
+    return _keep_write_set(payload, names - {pk}, pk=pk, param="only", legal=legal)
 
 
 def apply_save_exclude(

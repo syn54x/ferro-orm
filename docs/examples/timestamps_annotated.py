@@ -15,7 +15,7 @@ from typing import Annotated
 
 from pydantic import BaseModel
 
-from ferro import Field, Model, connect, engines, fetch_all
+from ferro import Field, Model, connect, engines, fetch_all, save_writes_nothing
 
 
 def utcnow() -> datetime:
@@ -25,6 +25,8 @@ def utcnow() -> datetime:
 class TimestampMixin(BaseModel):
     """Declare both stamps, and set ``updated_at`` again on every save.
 
+    The one exception is ``save(only=set())``, which writes nothing.
+
     A ``BaseModel``, not a ``Model`` subclass, so it gets no table of its own.
     """
 
@@ -32,9 +34,11 @@ class TimestampMixin(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
 
     async def save(self, *, only=None, **kwargs) -> None:
-        self.updated_at = utcnow()
         if only and isinstance(only, (set, frozenset, list, tuple)):
             only = [*only, "updated_at"]
+        # An empty only= writes nothing, so the stamp stays as the row holds it.
+        if not save_writes_nothing(self, only):
+            self.updated_at = utcnow()
         await super().save(only=only, **kwargs)
 
 

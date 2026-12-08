@@ -100,12 +100,32 @@ The instance a forward relation reads as before anything loads it: a real instan
 _Avoid_: Stub, proxy, placeholder, lazy reference, partial instance
 
 **Projected record**:
-The result of an explicit projection — a typed record of named values that is not a model instance and cannot be saved, refreshed, or identity-mapped. Column subsets and aggregation results are projected records; complete model rows are not. Realized as `Row`, delivered in the list-like `Rows` container.
+The result of an explicit projection — a typed record of named values that is not a model instance and cannot be saved, refreshed, or identity-mapped. Column subsets and aggregation results are projected records; complete model rows are not. Realized as `Row`, delivered in the list-like `Rows` container, or as a model reader's row.
 _Avoid_: Partial model, row dict, value tuple
 
 **DTO**:
-A class tied to one model that carries its data across the application's boundary in one of three roles: a *create DTO* holds what a client may send to make a row, an *update DTO* what a client may change, and a *read DTO* what is sent back. A DTO is not a model instance and cannot be saved, refreshed or queried.
-_Avoid_: Shape, schema, API model, serializer
+One model's declared list of what may cross the application's boundary, named on the model as a read, a write or an update. Ferro makes it in memory from that declaration: a read DTO is a model reader, and a write or update DTO is a model input.
+_Avoid_: Shape, schema, API model, serializer, create DTO
+
+**Read DTO**:
+A DTO that sends saved rows out: the columns a client may read and, through a nested reader, a forward-related row. It resolves to a model reader and never lists a secret column.
+_Avoid_: Response model, output schema, public model
+
+**Write DTO**:
+A DTO listing the columns a client may send to make a row. It may list the key, which makes it an upsert, and never a generated column. It resolves to a model input.
+_Avoid_: Create DTO, input schema
+
+**Update DTO**:
+A DTO listing the columns a client may change on a saved row: a column left out is unchanged unless a validator changes it, which then goes with the sent ones, and `null` clears a nullable one. It never lists the key, a frozen column or a generated column. It resolves to a model input.
+_Avoid_: Patch DTO, partial model
+
+**Model reader**:
+A class bound to one model, `ModelReader[Article]`, that fetches only the columns it lists and fills its rows as stored, with no validation. It is not a model: it owns no table and cannot write, and its rows are frozen projected records.
+_Avoid_: Read model, view model, partial model, read schema
+
+**Model input**:
+A class listing the columns a client may send in a write or update: a subclass of `ModelInput[Article]` for a write, or of its sibling base `ModelUpdate[Article]` for an update. An instance is the accepted body: its keys are checked when it is built, and the model validates its values, once. It is a `Mapping`, not a Pydantic model.
+_Avoid_: Input schema, request model, InputData
 
 **Include**:
 The explicit request (`.include(lambda t: t.account.owner)`) that a query load a forward relation path — the data axis of a query, distinct from joins (membership) and projection (shape). Including a path loads every hop along it and never changes which rows come back.

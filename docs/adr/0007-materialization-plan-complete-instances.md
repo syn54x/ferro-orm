@@ -2,6 +2,8 @@
 
 > **Superseded in part by ADR-0063 (2026-11-08, #874)**: an instance is complete or unloaded. An unloaded instance stands behind a forward relation nothing loaded, holds only its primary key and refuses every other column with `InstanceNotLoaded` until `include()` or `.load()` fills it in place. Anything narrower than a row is still a projected record, and the materialization plan below stands.
 
+> **Amended for Epic #1074 (2026-12-04, ADR-0070)**: a projected record has a second form, the row a model reader fetches. A model reader selects only the columns it lists, and its row is an instance of the reader, not a `Row` and never the model type: filled on the same direct hydration path, frozen, with no `save()`, no refresh and no identity-map participation, and its dump equals the model's dump of the same columns. A reader offers no further projection, since it already is one. A `select()` projection still returns `Row`, in `Rows`.
+
 A model instance always carries a complete row (`GLOSSARY.md`: Complete-instance
 invariant). Selecting a subset of columns — or an aggregate that belongs to no
 model — returns a **projected record** (`Row`, in the list-like `Rows`

@@ -371,13 +371,18 @@ class _ProjectedField(NamedTuple):
     projection). ``agg`` is the aggregate function applied to the source
     (``None`` = a plain column field); an aggregate field serializes as a v5
     ``expr`` — its traversal rides ``expr.path`` as hop facts, never the
-    field-level ``path``.
+    field-level ``path``. ``nested`` marks a nested reader's column, whose
+    numbered ``name`` is an internal alias and never an output field name.
+    ``present`` makes the field hold only whether the row ``path`` reaches
+    exists, ``column IS NOT NULL``, so the column's value is never selected.
     """
 
     name: str
     column: str
     path: tuple[str, ...]
     agg: str | None = None
+    nested: bool = False
+    present: bool = False
 
     def dotted(self, row: str) -> str:
         """The selector expression this field came from, read from `row` (errors)."""
@@ -1184,6 +1189,10 @@ class Query(Generic[T]):
                         f"aggregate order key {entry.column!r}"
                     )
 
+    def _is_own_row(self, value: object) -> bool:
+        """Whether `value` is a row this query returns, so `position_of` can read it."""
+        return isinstance(value, self.model_cls)
+
     def position_of(self, row: T) -> tuple[Any, ...]:
         """Read an instance's values for this query's sort keys.
 
@@ -1247,11 +1256,11 @@ class Query(Generic[T]):
                     f"(one per order_by key), got {len(position)}"
                 )
             bound = position
-        elif isinstance(position, (self.model_cls, Row)):
+        elif self._is_own_row(position):
             bound = self.position_of(position)
         else:
             raise TypeError(
-                f"{op}() expected a position tuple or a model instance, "
+                f"{op}() expected a position tuple or a row this query returns, "
                 f"got {type(position).__name__}"
             )
         pk = getattr(self.model_cls, "__ferro_pk__", None)
@@ -1272,8 +1281,9 @@ class Query(Generic[T]):
         [Keyset (cursor) pagination](../howto/pagination.md#keyset-cursor-pagination).
 
         Args:
-            position: An instance of the queried model, or the tuple of its
-                sort-key values that
+            position: A row this query returns (an instance of the queried
+                model, or the record a projected query or a model reader
+                returns), or the tuple of its sort-key values that
                 [`position_of`][ferro.query.builder.Query.position_of]
                 returns. Any value but the primary key's may be `None`.
 
@@ -1281,8 +1291,8 @@ class Query(Generic[T]):
             A new query that starts after `position`.
 
         Raises:
-            TypeError: `position` is neither a tuple nor an instance of the
-                queried model.
+            TypeError: `position` is neither a tuple nor a row this query
+                returns.
             ValueError: The sort keys do not include the primary key, the
                 tuple has the wrong length, its primary key value is `None`,
                 or `offset()` or `before()` is already set.
@@ -1312,8 +1322,9 @@ class Query(Generic[T]):
         [`after`][ferro.query.builder.Query.after].
 
         Args:
-            position: An instance of the queried model, or the tuple of its
-                sort-key values that
+            position: A row this query returns (an instance of the queried
+                model, or the record a projected query or a model reader
+                returns), or the tuple of its sort-key values that
                 [`position_of`][ferro.query.builder.Query.position_of]
                 returns. Any value but the primary key's may be `None`.
 
@@ -1321,8 +1332,8 @@ class Query(Generic[T]):
             A new query that ends before `position`.
 
         Raises:
-            TypeError: `position` is neither a tuple nor an instance of the
-                queried model.
+            TypeError: `position` is neither a tuple nor a row this query
+                returns.
             ValueError: The sort keys do not include the primary key, the
                 tuple has the wrong length, its primary key value is `None`,
                 or `offset()` or `after()` is already set.
@@ -1717,6 +1728,8 @@ class ProjectedQuery(Query[T]):
         self.__dict__.update(source._clone().__dict__)
         # Immutable, so chained clones share it safely.
         self._projection: tuple[_ProjectedField, ...] = fields
+        # The class the core fills each record as: `Row`, or a model reader.
+        self._record_cls: type = Row
         for field in fields:
             if field.path:
                 self._joins.setdefault(field.path, "inner")
@@ -1740,6 +1753,55 @@ class ProjectedQuery(Query[T]):
                     "Project it as a group key, or sort by an output field "
                     "after the select()."
                 )
+
+    def _is_own_row(self, value: object) -> bool:
+        """Whether `value` is a record this query returns, or an instance of its model."""
+        return isinstance(value, (self._record_cls, self.model_cls))
+
+    def _records_of(self, record_cls: type) -> Self:
+        """Clone the query to return instances of a model reader in place of `Row`."""
+        new = self._clone()
+        new._record_cls = record_cls
+        return new
+
+    def _nesting(
+        self, index: int, relation: str, key: str, columns: tuple[str, ...]
+    ) -> Self:
+        """Clone the query to load a nested reader's row through a `LEFT JOIN`.
+
+        Whether the joined row exists is projected as `index`, read as its
+        key `IS NOT NULL` so the key's value is never selected unless the
+        nested reader lists it, and each of the nested reader's
+        columns as `index.position`, its position in `columns`. These names
+        are the SQL aliases, so none outgrows a Postgres identifier however
+        long the relation and column names are, and none is a model field
+        name, so neither collides with the query's own columns.
+
+        Args:
+            index: The nested reader's position among the reader's nested
+                relations, which hydration maps back to `relation`.
+            relation: The forward relation to join.
+            key: The related model's primary key column.
+            columns: The nested reader's columns.
+
+        Returns:
+            A new query that projects the nested row beside its own columns.
+        """
+        new = self._add_explicit_join(lambda row: getattr(row, relation), "left")
+        path = (relation,)
+        new._projection = (
+            *self._projection,
+            _ProjectedField(
+                name=str(index), column=key, path=path, nested=True, present=True
+            ),
+            *(
+                _ProjectedField(
+                    name=f"{index}.{position}", column=column, path=path, nested=True
+                )
+                for position, column in enumerate(columns)
+            ),
+        )
+        return new
 
     def _has_aggregate(self) -> bool:
         """True when this is an AGGREGATE PROJECTION (GLOSSARY.md): at least
@@ -1819,22 +1881,16 @@ class ProjectedQuery(Query[T]):
             raise ValueError("direction must be 'asc' or 'desc'")
         nulls_norm = _normalize_order_by_nulls(nulls)
         has_aggregate = self._has_aggregate()
-        output_names = {f.name for f in self._projection}
+        # A nested reader's numbered aliases are internal: never sorted by name.
+        output_names = {f.name for f in self._projection if not f.nested}
 
         if isinstance(field, str):
             # Rule 1: output field names first (group keys and aggregates
-            # both sort by name), then root columns.
+            # both sort by name), then root columns. A related column sorts
+            # only through a lambda.
             if field in output_names:
                 return self._append_order_by(field, direction, (), nulls=nulls_norm)
-            try:
-                validate_query_column(self.model_cls, field)
-            except AttributeError as exc:
-                raise AttributeError(
-                    f"{exc.args[0]} On this projected query, output field "
-                    f"names also sort: {', '.join(sorted(output_names))}.",
-                    name=getattr(exc, "name", None),
-                    obj=getattr(exc, "obj", None),
-                ) from None
+            self._check_root_order_column(field, output_names)
             if has_aggregate and not self._is_group_key_source(field, ()):
                 raise ValueError(
                     f"order_by({field!r}) on an aggregate projection must "
@@ -1902,6 +1958,39 @@ class ProjectedQuery(Query[T]):
             selected.column, direction, selected.path, nulls=nulls_norm
         )
 
+    def _check_root_order_column(self, name: str, output_names: set[str]) -> None:
+        """Check that a sort key string names a column of the queried model.
+
+        Raises:
+            AttributeError: The model has no such column. The message lists
+                the output field names, and for a dotted name that starts at a
+                relation, the lambda that sorts by the related column.
+        """
+        try:
+            validate_query_column(self.model_cls, name)
+        except AttributeError as exc:
+            message = (
+                f"{exc.args[0]} On this projected query, output field "
+                f"names also sort: {', '.join(sorted(output_names))}."
+            )
+            parts = name.split(".")
+            relations = getattr(self.model_cls, "__ferro_relation_specs__", None) or {}
+            if (
+                len(parts) > 1
+                and parts[0] in relations
+                and all(part.isidentifier() for part in parts)
+            ):
+                row = _snake(self.model_cls.__name__)
+                message += (
+                    " A related column sorts only through a lambda: "
+                    f"order_by(lambda {row}: {row}.{name})."
+                )
+            raise AttributeError(
+                message,
+                name=getattr(exc, "name", None),
+                obj=getattr(exc, "obj", None),
+            ) from None
+
     def _is_group_key_source(self, column: str, path: tuple[str, ...]) -> bool:
         """True when ``(column, path)`` is some plain field's source (#295)."""
         return any(
@@ -1966,22 +2055,23 @@ class ProjectedQuery(Query[T]):
         """Read a record's values for this query's sort keys.
 
         Every sort key must be among the selected fields, under its own name
-        or an output name. Otherwise build the tuple yourself for `after()`
-        or `before()`.
+        or an output name; for a model reader's row, among the columns the
+        reader lists. Otherwise build the tuple yourself for `after()` or
+        `before()`.
 
         Args:
-            row: A record this query returned, or an instance of the queried
-                model.
+            row: A record this query returned (a [`Row`][ferro.query.Row],
+                or a model reader's row), or an instance of the queried model.
 
         Returns:
             One value per sort key, in the order the keys were added.
 
         Raises:
-            TypeError: `row` is neither a [`Row`][ferro.query.Row] nor an
+            TypeError: `row` is neither a record this query returns nor an
                 instance of the queried model.
-            ValueError: A sort key is not selected, the sort keys do not
-                include the primary key, or a key reaches into a relation the
-                instance does not have loaded.
+            ValueError: A sort key is not selected or not listed by the
+                reader, the sort keys do not include the primary key, or a key
+                reaches into a relation the instance does not have loaded.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -1990,7 +2080,7 @@ class ProjectedQuery(Query[T]):
             assert by_views.position_of(top) == (1843, 1)
             ```
         """
-        if isinstance(row, Row):
+        if isinstance(row, Row) or isinstance(row, self._record_cls):
             self._assert_position_order_keys()
             return tuple(
                 self._read_projected_order_value(row, entry)
@@ -2010,7 +2100,9 @@ class ProjectedQuery(Query[T]):
                 name_match = field.name
         return name_match
 
-    def _read_projected_order_value(self, row: Row, entry: OrderByEntry) -> Any:
+    def _read_projected_order_value(self, row: Any, entry: OrderByEntry) -> Any:
+        if self._record_cls is not Row:
+            return self._read_reader_order_value(row, entry)
         name = self._projected_name_for_order_key(entry)
         if name is None:
             dotted = _dotted_order_key(entry)
@@ -2019,6 +2111,48 @@ class ProjectedQuery(Query[T]):
                 "projection; select it, or pass a tuple"
             )
         return getattr(row, name)
+
+    def _read_reader_order_value(self, row: Any, entry: OrderByEntry) -> Any:
+        """Read an order key from a model reader's row along the key's own path.
+
+        A reader row holds its columns as fields and a nested relation as a
+        nested reader row, so `article.author.name` is `row.author.name`,
+        and `None` where the row has no related row.
+
+        Raises:
+            ValueError: The row does not reach the key: a column the reader,
+                or the nested reader, does not list, or a path it does not nest.
+        """
+        from ..dto import add_column_fix
+
+        reader: Any = self._record_cls
+        row_name = _snake(self.model_cls.__name__)
+        dotted = ".".join((row_name, *entry.path, entry.column))
+        tuple_fix = "or pass the position tuple to after() or before()"
+        refused = f"position_of() cannot read order key {dotted} from a {reader.__name__} row: "
+        if not entry.path:
+            if entry.column in reader.dto_columns:
+                return getattr(row, entry.column)
+            raise ValueError(
+                f"{refused}{reader.__name__} does not list {dotted}. Fix it: "
+                f"{add_column_fix(reader, entry.column)}, {tuple_fix}"
+            )
+        relation = entry.path[0]
+        nested = reader.__ferro_nested__.get(relation)
+        if nested is None or len(entry.path) > 1:
+            through = ".".join((row_name, *entry.path))
+            raise ValueError(
+                f"{refused}{reader.__name__} does not nest {through}. Fix it: "
+                f"order by a column {reader.__name__} lists or nests, {tuple_fix}"
+            )
+        if entry.column not in nested.dto_columns:
+            raise ValueError(
+                f"{refused}{reader.__name__} nests {row_name}.{relation} as "
+                f"{nested.__name__}, which does not list {entry.column}. Fix it: "
+                f"{add_column_fix(nested, entry.column)}, {tuple_fix}"
+            )
+        related = getattr(row, relation)
+        return None if related is None else getattr(related, entry.column)
 
     @terminal
     async def all(self: "ProjectedQuery[T]") -> Rows[Row]:  # type: ignore[override]
@@ -2040,12 +2174,15 @@ class ProjectedQuery(Query[T]):
             self.model_cls,
             compiled.wire_json,
             route,
-            record_cls=Row,
+            record_cls=self._record_cls,
             hop_classes=compiled.hop_classes,
             secret_values=compiled.secret_values,
         )
         if self._before is not None:
             records.reverse()
+        if self._record_cls is not Row:
+            # A model reader's rows, a plain list, which the reader types.
+            return cast("Rows[Row]", records)
         return _ROWS_OF_ROW._wrap(records)
 
     @terminal

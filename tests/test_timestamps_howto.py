@@ -149,7 +149,6 @@ async def _refusal(instance, only) -> Exception:
         lambda: 5,
         lambda: "text",
         lambda: b"text",
-        set,
         lambda: [["text"]],
         lambda: [{"text": 1}],
         lambda: [5],
@@ -163,7 +162,6 @@ async def _refusal(instance, only) -> Exception:
         "int",
         "string",
         "bytes",
-        "empty",
         "list-item",
         "dict-item",
         "int-item",
@@ -201,8 +199,8 @@ async def test_the_mixin_keeps_the_save_refusals(script, make_only, db_url):
 
 @SCRIPTS
 async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, caplog):
-    """``Model.save`` refuses ``only={"id"}`` as an empty write-set; the
-    mixin's stamp fills it, so the save touches the row and nothing else."""
+    """The mixin stamps every save it can write: ``only={"id"}`` gains
+    ``updated_at``, so the save touches the row and nothing else."""
     Note = _load_note(script)
     await connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
@@ -220,6 +218,28 @@ async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, ca
     assert '"text"' not in statement
     assert after["text"] == "First draft"
     assert _stamp(after) > _stamp(before)
+
+
+@SCRIPTS
+async def test_an_empty_only_save_leaves_the_stamp_alone(script, db_url, caplog):
+    """An empty ``only`` is the one save the mixin does not stamp: it writes
+    nothing, so the instance keeps the ``updated_at`` the row holds."""
+    Note = _load_note(script)
+    await connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        note = await Note.create(text="First draft")
+        before = await _row()
+        stamped = note.updated_at
+
+        note.text = "Second draft"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            await note.save(only=set())
+
+        after = await _row()
+    assert _statements(caplog) == []
+    assert after == before
+    assert note.updated_at == stamped
 
 
 @SCRIPTS

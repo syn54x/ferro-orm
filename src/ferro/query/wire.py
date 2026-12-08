@@ -56,10 +56,11 @@ if TYPE_CHECKING:
 QueryVerb = Literal["fetch", "count", "update", "delete"]
 """What a payload is compiled for: fetching rows, counting, updating or deleting."""
 
-# Always 14 (#395 — unconditional bump). v14 adds an optional ``before``
-# position bound on fetch payloads. Python and Rust ship in one wheel, so a
+# Always 15 (#1099 — unconditional bump). v15 adds the optional ``present``
+# flag on a record field, a nested reader's joined row; v14 added the
+# optional ``before`` position bound. Python and Rust ship in one wheel, so a
 # single supported version is the whole contract.
-_IR_VERSION = 14
+_IR_VERSION = 15
 
 
 class _AbsentType:
@@ -386,12 +387,16 @@ class RecordField:
     """The relation fields from the queried model to the column's model."""
     expr: RecordExpr | None
     """The aggregate read, or `None` for a column."""
+    present: bool = False
+    """Whether the field holds only that the row `path` reaches exists,
+    read as `column IS NOT NULL`, and never the column's value."""
 
     def to_ir_dict(self) -> dict[str, Any]:
         """Convert the field to its payload form.
 
         Returns:
-            The field as a dict, with `column` or `expr` as it reads.
+            The field as a dict, with `column` or `expr` as it reads, and
+            `present` only when it is set.
         """
         if self.expr is not None:
             return {
@@ -399,11 +404,14 @@ class RecordField:
                 "path": list(self.path),
                 "expr": self.expr.to_ir_dict(),
             }
-        return {
+        payload: dict[str, Any] = {
             "name": self.name,
             "column": self.column,
             "path": list(self.path),
         }
+        if self.present:
+            payload["present"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -658,7 +666,11 @@ def _record_field(model_cls: type, field: Any) -> RecordField:
             ),
         )
     return RecordField(
-        name=field.name, column=field.column, path=tuple(field.path), expr=None
+        name=field.name,
+        column=field.column,
+        path=tuple(field.path),
+        expr=None,
+        present=field.present,
     )
 
 

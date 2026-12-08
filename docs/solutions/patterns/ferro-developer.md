@@ -69,10 +69,10 @@ with a message that names the difference and the fix, never silently (I-6,
    refused: I-13 (offset refusal), I-19 and ADR-0067 (nested values), #1065
    (`Base64Bytes` read back as hex on Postgres).
 3. **Validation runs once, where Pydantic would run it.** No second pass
-   changes a value. Honoured: the DTO design of Epic #1074, where a body is
+   changes a value. Honoured: ADR-0069, where a body is
    validated by the model's own `model_validate`.
 4. **What the editor shows is what runs.** Where typing cannot express the
-   truth, the runtime refuses with the fix: reading `body.title` on a model
+   truth, the runtime refuses with the fix (ADR-0069): reading `body.title` on a model
    input raises, naming `body["title"]`.
 5. **Pydantic's words mean Pydantic's things.** `strict=True` and
    `Field(exclude=True)` keep Pydantic's meaning. Where Ferro narrows one, the

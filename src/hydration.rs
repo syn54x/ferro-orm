@@ -308,17 +308,21 @@ pub fn mark_unloaded(
     )
 }
 
-/// Hydrate a projected record (`Row`) from pre-decoded column values (#279).
+/// Hydrate a projected record (`Row`, or a model reader's row) from
+/// pre-decoded column values (#279).
 ///
 /// The record flavor of [`hydrate_model_instance`]: same allocation via
 /// `cls.__new__(cls)`, same decoded-field write path
 /// ([`apply_decoded_fields`]), no `BaseModel.__init__`, no pydantic-core
 /// validation (I-2). Differences, per ADR-0007:
 ///
-/// - Decoded fields land in `__pydantic_extra__`, not `__dict__`: a `Row`
-///   declares no static fields, and pydantic serializes/dumps extras (its
-///   `model_config` is `extra="allow"`), so `model_dump()` sees exactly the
-///   projected columns in selection order.
+/// - For a `Row`, decoded fields land in `__pydantic_extra__`, not
+///   `__dict__`: a `Row` declares no static fields, and pydantic
+///   serializes/dumps extras (its `model_config` is `extra="allow"`), so
+///   `model_dump()` sees exactly the projected columns in selection order.
+///   A model reader declares its fields (ADR-0070), so they land in
+///   `__dict__` and its slots are set by [`init_handled_slots`], as a model
+///   instance's are.
 /// - NO persistence identity: no `__ferro_connection_name`, no
 ///   `__ferro_persisted` marker — a record can never masquerade as a row,
 ///   and it never enters the identity map (callers must not insert it).
@@ -338,9 +342,93 @@ pub fn hydrate_record_instance<'py>(
     converters: &FieldConverters<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let instance = record_cls.call_method1(pyo3::intern!(py, "__new__"), (record_cls,))?;
-    let extra = pyo3::types::PyDict::new(py);
     let fields_set = pyo3::types::PySet::empty(py)?;
 
+    // A model reader declares its fields: its values go into `__dict__` and
+    // its slots are set as a model instance's are, still with no persistence
+    // identity. A `Row` declares none and keeps its values as extras.
+    if !record_cls
+        .getattr(pyo3::intern!(py, "__pydantic_fields__"))?
+        .is_empty()?
+    {
+        let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
+        let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+        let nested = nested_readers(py, record_cls)?;
+        if nested.is_empty() {
+            apply_decoded_fields(
+                py,
+                record_cls,
+                dict,
+                &fields_set,
+                fields,
+                py_col_names,
+                converters,
+            )?;
+            init_handled_slots(py, record_cls, &instance, &fields_set)?;
+            return Ok(instance);
+        }
+        // A nested reader's row arrives in the same row, under names that
+        // hold positions and never its relation's or columns' names, since
+        // Postgres cuts an alias at 63 bytes: whether the joined row exists as
+        // `<i>` (its key `IS NOT NULL`, never the key's value), and its `j`th
+        // column as `<i>.<j>`.
+        // No field name is a number, so the reader's own columns never match.
+        let mut own = Vec::with_capacity(fields.len());
+        let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::default()).collect();
+        for (name, value) in fields {
+            let Some((index, position)) = nested_position(&name) else {
+                own.push((name, value));
+                continue;
+            };
+            let unknown = || {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "reader row received result column {name:?}, which names no \
+                     nested reader column."
+                ))
+            };
+            let (NestedReader { columns, .. }, row) = nested
+                .get(index)
+                .zip(rows.get_mut(index))
+                .ok_or_else(unknown)?;
+            let Some(position) = position else {
+                row.present = matches!(value, RustValue::Bool(true));
+                continue;
+            };
+            let column = columns.get(position).ok_or_else(unknown)?;
+            if let Some(converter) = converters.get(&name) {
+                row.converters.insert(column.clone(), converter.clone());
+            }
+            row.fields.push((column.clone(), value));
+        }
+        apply_decoded_fields(
+            py,
+            record_cls,
+            dict,
+            &fields_set,
+            own,
+            py_col_names,
+            converters,
+        )?;
+        for (
+            NestedReader {
+                relation, reader, ..
+            },
+            row,
+        ) in nested.iter().zip(rows)
+        {
+            let value = if row.present {
+                hydrate_record_instance(py, reader, row.fields, py_col_names, &row.converters)?
+            } else {
+                py.None().into_bound(py)
+            };
+            dict.set_item(relation, value)?;
+            fields_set.add(relation)?;
+        }
+        init_handled_slots(py, record_cls, &instance, &fields_set)?;
+        return Ok(instance);
+    }
+
+    let extra = pyo3::types::PyDict::new(py);
     apply_decoded_fields(
         py,
         record_cls,
@@ -374,6 +462,70 @@ pub fn hydrate_record_instance<'py>(
         }
     }
     Ok(instance)
+}
+
+/// One nested reader's share of a fetched row, gathered before it is built.
+#[derive(Default)]
+struct NestedRow<'py> {
+    /// Whether the joined row exists: its key is not NULL.
+    present: bool,
+    /// Its columns, under the nested reader's field names.
+    fields: Vec<(String, RustValue)>,
+    /// The related model's converters, under the same names.
+    converters: FieldConverters<'py>,
+}
+
+/// One entry of a model reader's `__ferro_nested__`.
+struct NestedReader<'py> {
+    /// The forward relation the nested row is loaded through.
+    relation: String,
+    /// The reader class the nested row is built as.
+    reader: Bound<'py, PyAny>,
+    /// That reader's columns, in the order the query projects them.
+    columns: Vec<String>,
+}
+
+/// A model reader's nested readers, from its `__ferro_nested__`, in order.
+/// Empty for a reader that nests nothing.
+///
+/// # Errors
+/// Any `PyErr` reading the mapping, or an entry that is not a
+/// `str → class` pair whose class lists its `dto_columns`.
+fn nested_readers<'py>(
+    py: Python<'py>,
+    record_cls: &Bound<'py, PyAny>,
+) -> PyResult<Vec<NestedReader<'py>>> {
+    let Some(nested) = record_cls.getattr_opt(pyo3::intern!(py, "__ferro_nested__"))? else {
+        return Ok(Vec::new());
+    };
+    if nested.is_empty()? {
+        return Ok(Vec::new());
+    }
+    nested
+        .call_method0(pyo3::intern!(py, "items"))?
+        .try_iter()?
+        .map(|item| {
+            let (relation, reader) = item?.extract::<(String, Bound<'py, PyAny>)>()?;
+            let columns = reader
+                .getattr(pyo3::intern!(py, "dto_columns"))?
+                .extract::<Vec<String>>()?;
+            Ok(NestedReader {
+                relation,
+                reader,
+                columns,
+            })
+        })
+        .collect()
+}
+
+/// Read a nested reader's result column name: `<i>` is the `i`th nested
+/// reader's key and `<i>.<j>` its `j`th column. `None` for any other name,
+/// which is one of the reader's own columns.
+fn nested_position(name: &str) -> Option<(usize, Option<usize>)> {
+    match name.split_once('.') {
+        Some((index, position)) => Some((index.parse().ok()?, Some(position.parse().ok()?))),
+        None => Some((name.parse().ok()?, None)),
+    }
 }
 
 /// Write decoded column values into `dict` and record them in `fields_set`.
@@ -648,4 +800,18 @@ pub(crate) fn verify_pydantic_slot_abi(py: Python<'_>) -> PyResult<()> {
 #[pyfunction]
 pub fn _verify_hydration_abi_for_test(cls: Bound<'_, PyAny>) -> PyResult<()> {
     verify_slots_handled(&cls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nested_position;
+
+    #[test]
+    fn a_nested_name_reads_as_its_positions_and_any_other_as_the_readers_own() {
+        assert_eq!(nested_position("0"), Some((0, None)));
+        assert_eq!(nested_position("1.12"), Some((1, Some(12))));
+        assert_eq!(nested_position("title"), None);
+        assert_eq!(nested_position("0.title"), None);
+        assert_eq!(nested_position("author.0"), None);
+    }
 }

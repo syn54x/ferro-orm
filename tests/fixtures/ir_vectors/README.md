@@ -51,8 +51,11 @@ Rules:
   v2 envelope carrying `replaces` is refused, and so is a v1 to v3 envelope
   whose column carries `generated`.
   `codec` vectors are on `ir_version` 1. `query`
-  vectors are on `ir_version: 14` (#395 — optional `before` position bound on
-  fetch payloads; omitted when unset; `after` from v13 still omitted when
+  vectors are on `ir_version: 15` (#1099 — an optional `present: true` on a
+  `record` field with a `column` and a non-empty `path`: the field holds
+  whether that joined row exists, read as `column IS NOT NULL`, never the
+  column's value; omitted when false. `query_article_nested_present_v15`
+  pins it. `before` from v14 and `after` from v13 are still omitted when
   unset; every `order_by` term still carries explicit `nulls`; every payload
   carries a required canonical `set` list).
   v7 introduced the recursive

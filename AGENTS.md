@@ -515,6 +515,18 @@ its state, not an I-2 miss. A third state, a stand-in that is not the model,
 an awaitable forward relation, or a hydrator that calls `__init__` to
 complete one is an I-2 miss.
 
+A model reader, the class a read DTO resolves to, is filled on the same
+path (ADR-0070). Its fetch selects only the columns the reader lists, and
+the core puts each row's values in place as it does for a model instance:
+no validator runs and no `__init__` is called, so a row saved before a rule
+was tightened still reads. A reader row is a frozen projected record, never
+a model instance (ADR-0007, as amended), and it is bound to the equivalence
+above over the columns it lists: its `model_dump()` equals the model's
+`model_dump()` of the same row and the same columns, in the same order.
+
+A reader that fetches a column it does not list, validates its rows, or
+moves values in Python after the fetch is an I-2 miss.
+
 Pinned by `tests/test_hydration.py` (slots, and
 `test_hydrated_instances_list_fields_in_declaration_order`),
 `tests/test_json_field_hydration.py` and `tests/test_unloaded_instance.py`
