@@ -34,8 +34,19 @@ def _as_sent(error: dict[str, Any], sent: Any) -> dict[str, Any]:
 
 
 def install(app: FastAPI) -> None:
+    own = app.exception_handlers.get(ValidationError)
+
     async def answer(request: Request, error: Exception) -> Any:
         if not isinstance(error, ValidationError) or refused_by_model_input(error) is None:
+            # Not Ferro's: the handler that would have taken it without Ferro's.
+            if own is not None:
+                return await own(request, error)
+            for cls in type(error).__mro__[1:]:
+                # Starlette answers an `Exception` handler itself, after a re-raise.
+                if cls is Exception:
+                    break
+                if (handler := app.exception_handlers.get(cls)) is not None:
+                    return await handler(request, error)
             raise error
         sent = await request.json()
         handler = app.exception_handlers.get(
