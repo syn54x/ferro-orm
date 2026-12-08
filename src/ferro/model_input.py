@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import abc
 import inspect
+import logging
 import types
 from collections.abc import Callable, Iterator, Mapping
 from typing import (
@@ -26,6 +27,7 @@ from typing import (
     ClassVar,
     Generic,
     Literal,
+    NoReturn,
     TypeVar,
     dataclass_transform,
     get_args,
@@ -317,6 +319,20 @@ def _refuse_unkeyable(dto: Dto, paths: dict[str, list[list[str | int]]]) -> None
                 )
 
 
+def _refuse_without_ferro_plugin(model_input: type) -> NoReturn:
+    """Refuse a body a Litestar app decodes without `FerroPlugin`, naming the fix."""
+    message = (
+        f"{model_input.__name__} is a Ferro model input, and this Litestar app has no "
+        "FerroPlugin to decode it. Fix it: Litestar(..., plugins=[FerroPlugin()]), "
+        "with FerroPlugin imported from ferro.rest.litestar."
+    )
+    # Litestar answers a 500 with `Internal Server Error` alone and logs it only
+    # in debug mode.
+    logging.getLogger("ferro.rest").error(message)
+    # Not a `TypeError` or `ValueError`, which msgspec would answer as a 400.
+    raise RuntimeError(message)
+
+
 class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
     """A body a client sent, its keys checked and its values not yet validated.
 
@@ -330,6 +346,13 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         __ferro_dto__: ClassVar[Dto]
         __ferro_accepted__: ClassVar[dict[str, tuple[str, ...]]]
         __ferro_keys__: ClassVar[SchemaValidator]
+
+    # Litestar reads a body type's `_decoder` before the app's type decoders
+    # (litestar/_signature/model.py, `_deserializer`), and sets the decoder of
+    # an app's matching type decoder there in its place, as FerroPlugin's is.
+    @staticmethod
+    def _decoder(model_input: type, value: Any) -> NoReturn:
+        _refuse_without_ferro_plugin(model_input)
 
     def __init__(self, **values: Any) -> None:
         keys = type(self).__dict__.get("__ferro_keys__")
