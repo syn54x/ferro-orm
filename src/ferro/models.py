@@ -973,9 +973,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         [Mutations guide](../guide/mutations.md#partial-updates-from-a-mapping-with-patch)
         shows it in use.
 
-        A model validator that changes a column the patch did not send,
-        such as an `after` one setting `slug` from `title`, changes the row
-        too: that column is set on the instance and returned with the sent
+        A validator that changes a column the patch did not send, such as
+        an `after` model validator setting `slug` from `title`, changes the
+        row too: that column is set on the instance and returned with the sent
         names, so `save(only=...)` writes it. A new value a `before` or
         `wrap` validator gives it is validated as a sent one is.
 
@@ -986,7 +986,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 applied with its own `update_instance(row)`.
 
         Returns:
-            The names sent, and any column a model validator changed, fit to
+            The names sent, and any column a validator changed, fit to
                 pass as `save(only=...)`. An empty mapping returns an empty
                 set and validates nothing, and saving it writes nothing.
 
@@ -996,9 +996,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             TypeError: `sent` is not a plain mapping (a model input body is
                 not), or a sent name is a relation, the primary key, a
                 generated column, a retired column, a frozen field, a column
-                of a frozen model or no column of the model; or a model
-                validator changed the primary key, a generated column or a
-                frozen field. The message names the fix. Also raised when
+                of a frozen model or no column of the model; or a validator
+                changed the primary key, a generated column or a frozen
+                field. The message names the fix. Also raised when
                 the model's Pydantic schema has a layout `patch` cannot
                 read, such as one a custom `__get_pydantic_core_schema__`
                 wraps.

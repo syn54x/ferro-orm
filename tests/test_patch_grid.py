@@ -1,3 +1,4 @@
+# ruff: noqa: F811 - pytest fixtures imported from a sibling module are redefined as arguments
 """`patch` validates each sent field once, the model's rules once, and never an unsent column.
 
 Column kinds x patch shapes, with the model as the oracle: a sent value is

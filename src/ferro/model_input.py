@@ -501,7 +501,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
 
         Returns:
             The names of the fields the client sent, an aliased key under its
-                field's name, and of any column a model validator changed, fit
+                field's name, and of any column a validator changed, fit
                 to pass as `row.save(only=...)`; an empty set for an empty body.
 
         Raises:

@@ -63,7 +63,7 @@ body with `TypeError`, naming `body.update_instance(row)` (or
 `body.create_instance()` for a write body), which applies it inside the
 body's own refusal marking.
 
-## A column a model validator changes is part of the patch
+## A column a validator changes is part of the patch
 
 ```python
 class Page(Model):
@@ -78,22 +78,38 @@ class Page(Model):
 page.patch({"title": "New Title"})   # frozenset({"title", "slug"})
 ```
 
-The validators run over a deep copy of the stored row, so one that
-changes a value in place (appends to a list column) changes the copy and
-never the instance. After they run, `validate_patch` compares each unsent
-column of the validated row with the stored one (identity, then `==`; a
-comparison that raises counts as a change). Each one that differs is set on
+Four things can change a column the patch did not send: a model
+validator, a validator that receives `info` (a sent field's
+`@field_validator` reaches the unsent stored values through `info.data`,
+and can append to a stored list there), a type whose own
+`__get_pydantic_core_schema__` adds such a validator, and an overridden
+`model_post_init`. `_reaches_unsent` reads them from the whole core schema
+(any node of the path around the fields but the `model` node, the `model`
+node's `post_init`, any function node of type `with-info`), once per
+schema, cached beside the validator. A model with none of them copies and
+compares nothing: its patch returns the sent names, at no cost per column,
+which matters for a large JSON column.
+
+On any other model the validators run over a deep copy of the stored row,
+so one that changes a value in place changes the copy and never the
+instance. After they run, `validate_patch` compares each unsent column of
+the validated row with the stored row the caller passed, never the copy
+(identity, then `==`; a comparison that raises counts as a change). Each one that differs is set on
 the instance and returned with the sent names, so `save(only=...)` writes
 the new slug beside the new title. Copying back only the sent names would
 save the new title next to the stale slug, with no error (I-6).
 
 A `before` or `wrap` validator gives an unsent column a new value in the
-input dict, not on the row, so the swapped node validates that value as an
-assignment, as it does a sent one; a value that validates back to the
-stored one is not a change. A column patch may never write (the primary
-key, a generated column, a frozen field) is refused with `TypeError` before
-it is validated or kept, naming the model validators of the mode that could
-have changed it and asking for that validator to leave the column alone.
+input dict, not on the row, or changes its held copy in place
+(`data["tags"].append(5)`), so the swapped node compares the input with the
+caller's stored row and validates a changed one as an assignment, as it
+does a sent value; a value that validates back to the stored one is not a
+change. A column patch never writes is refused with `TypeError` before it
+is validated or kept, naming the model validators of the mode that could
+have changed it. Which columns those are is one predicate,
+`_patch.never_written` (the primary key, a generated column, a frozen
+field), read by this refusal and by the sent-name refusal in
+`Model.patch`.
 
 ## One walker reads the core schema
 

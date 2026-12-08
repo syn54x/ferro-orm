@@ -154,8 +154,7 @@ def never_written(model_cls: type[Model], name: str) -> str | None:
     inputs = model_cls.__ferro_generated__.get(name)
     if inputs is not None:
         return (
-            "a generated column the database computes from "
-            f"{', '.join(sorted(inputs))}"
+            f"a generated column the database computes from {', '.join(sorted(inputs))}"
         )
     field = model_cls.model_fields.get(name)
     if field is not None and field.frozen:
