@@ -20,6 +20,7 @@ from pydantic import (
     ConfigDict,
     Json,
     PlainSerializer,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -28,7 +29,14 @@ from pydantic import (
 from pydantic import Field as PydanticField
 from pydantic.alias_generators import to_camel
 
-from ferro import Field, Model, clear_registry, reset_engine
+from ferro import (
+    Field,
+    Model,
+    ModelInput,
+    ModelUpdate,
+    clear_registry,
+    reset_engine,
+)
 from ferro.registry import REGISTRY
 
 CALLS: list[Any] = []
@@ -254,11 +262,17 @@ def test_a_field_validator_sees_a_later_sent_field_as_stored():
     assert ("low sees high", 5) in CALLS
 
 
-def test_a_model_that_refers_to_itself_is_patched():
+def _tree() -> type[Model]:
     class Tree(Model):
         id: int | None = Field(default=None, primary_key=True)
         name: str = Field(default="", max_length=8)
         kids: list["Tree"] = Field(default_factory=list)
+
+    return Tree
+
+
+def test_a_model_that_refers_to_itself_is_patched():
+    Tree = _tree()
 
     # Its schema reaches the fields through a reference to its own definition.
     schema = Tree.__pydantic_core_schema__
@@ -273,6 +287,71 @@ def test_a_model_that_refers_to_itself_is_patched():
     assert (tree.name, [kid.name for kid in tree.kids]) == ("trunk", ["leaf"])
     with pytest.raises(ValidationError):
         tree.patch({"name": "far too long"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_model_that_refers_to_itself_is_stored_patched_and_read_back(db_url):
+    import ferro
+
+    Tree = _tree()
+    # Its columns are read through the reference to its own definition.
+    assert list(Tree.__ferro_columns__) == ["id", "name", "kids"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        tree = await Tree.create(name="root")
+        await tree.save(only=tree.patch({"kids": [{"name": "leaf"}]}))
+    async with ferro.engines.session():
+        assert [kid.name for kid in (await Tree.get(tree.id)).kids] == ["leaf"]
+
+
+def _tree_body(Tree: type[Model], kind: str) -> type:
+    """A model input over `Tree` listing its name and its kids, of the given kind."""
+    base = ModelInput if kind == "write" else ModelUpdate
+
+    class TreeBody(base[Tree]):
+        name: str
+        kids: list[Tree]  # ty: ignore[invalid-type-form]
+
+    return TreeBody
+
+
+@pytest.mark.parametrize("kind", ["write", "update"])
+def test_a_model_input_over_a_model_that_refers_to_itself_has_a_json_schema(kind):
+    Tree = _tree()
+
+    schema = TypeAdapter(_tree_body(Tree, kind)).json_schema()
+
+    assert list(schema["properties"]) == ["name", "kids"]
+    assert schema["properties"]["name"]["maxLength"] == 8
+    # The kids are Trees, read from the model's own definition.
+    kids = schema["properties"]["kids"]["items"]["$ref"].rsplit("/", 1)[-1]
+    assert set(schema["$defs"][kids]["properties"]) == {"id", "name", "kids"}
+
+
+def test_a_fastapi_app_taking_a_model_input_over_a_model_that_refers_to_itself_starts():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ferro.rest.fastapi import install
+
+    Tree = _tree()
+    TreeDraft = _tree_body(Tree, "write")
+    app = FastAPI()
+
+    @app.post("/trees")
+    async def plant(body: TreeDraft) -> dict:  # ty: ignore[invalid-type-form]
+        tree = body.create_instance()
+        return {"name": tree.name, "kids": [kid.name for kid in tree.kids]}
+
+    install(app)
+    with TestClient(app) as client:
+        assert "/trees" in client.get("/openapi.json").json()["paths"]
+        planted = client.post(
+            "/trees", json={"name": "oak", "kids": [{"name": "ash"}]}
+        )
+
+    assert planted.json() == {"name": "oak", "kids": ["ash"]}
 
 
 def test_a_patch_after_the_models_schema_is_rebuilt_checks_the_new_schema():
