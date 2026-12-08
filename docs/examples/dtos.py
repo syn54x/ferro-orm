@@ -224,12 +224,12 @@ async def main() -> None:
         assert [row.id for row in page + next_page] == [1, 2, 4]
 
         # --8<-- [start:declared-read]
-        async def published_cards() -> list[ArticleCard]:
+        async def published() -> list[ArticleCard]:
             return await ArticleCard.where(
                 lambda article: article.is_draft == False
             ).all()
 
-        print(await published_cards())
+        print(await published())
         # --8<-- [end:declared-read]
 
         # --8<-- [start:create]
