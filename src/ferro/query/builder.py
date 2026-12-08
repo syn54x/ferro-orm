@@ -2058,18 +2058,9 @@ class ProjectedQuery(Query[T]):
         return name_match
 
     def _read_projected_order_value(self, row: Any, entry: OrderByEntry) -> Any:
+        if self._record_cls is not Row:
+            return self._read_reader_order_value(row, entry)
         name = self._projected_name_for_order_key(entry)
-        if name is None and self._record_cls is not Row:
-            reader = self._record_cls.__name__
-            dotted = ".".join(
-                (_snake(self.model_cls.__name__), *entry.path, entry.column)
-            )
-            raise ValueError(
-                f"position_of() cannot read order key {dotted} from a {reader} "
-                f"row: {reader} does not list {dotted}. Fix it: list {dotted} "
-                f"in {reader}'s Read lambda, or pass the position tuple to "
-                "after() or before()"
-            )
         if name is None:
             dotted = _dotted_order_key(entry)
             raise ValueError(
@@ -2077,6 +2068,47 @@ class ProjectedQuery(Query[T]):
                 "projection; select it, or pass a tuple"
             )
         return getattr(row, name)
+
+    def _read_reader_order_value(self, row: Any, entry: OrderByEntry) -> Any:
+        """Read an order key from a model reader's row along the key's own path.
+
+        A reader row holds its columns as fields and a nested relation as a
+        nested reader row, so `article.author.name` is `row.author.name`,
+        and `None` where the row has no related row.
+
+        Raises:
+            ValueError: The row does not reach the key: a column the reader,
+                or the nested reader, does not list, or a path it does not nest.
+        """
+        reader: Any = self._record_cls
+        row_name = _snake(self.model_cls.__name__)
+        dotted = ".".join((row_name, *entry.path, entry.column))
+        tuple_fix = "or pass the position tuple to after() or before()"
+        refused = f"position_of() cannot read order key {dotted} from a {reader.__name__} row: "
+        if not entry.path:
+            if entry.column in reader.dto_columns:
+                return getattr(row, entry.column)
+            raise ValueError(
+                f"{refused}{reader.__name__} does not list {dotted}. Fix it: list "
+                f"{dotted} in {reader.__name__}'s Read lambda, {tuple_fix}"
+            )
+        relation = entry.path[0]
+        nested = reader.__ferro_nested__.get(relation)
+        if nested is None or len(entry.path) > 1:
+            through = ".".join((row_name, *entry.path))
+            raise ValueError(
+                f"{refused}{reader.__name__} does not nest {through}. Fix it: "
+                f"order by a column {reader.__name__} lists or nests, {tuple_fix}"
+            )
+        if entry.column not in nested.dto_columns:
+            raise ValueError(
+                f"{refused}{reader.__name__} nests {row_name}.{relation} as "
+                f"{nested.__name__}, which does not list {entry.column}. Fix it: "
+                f"list {_snake(nested.dto_model.__name__)}.{entry.column} in "
+                f"{nested.__name__}'s Read lambda, {tuple_fix}"
+            )
+        related = getattr(row, relation)
+        return None if related is None else getattr(related, entry.column)
 
     @terminal
     async def all(self: "ProjectedQuery[T]") -> Rows[Row]:  # type: ignore[override]

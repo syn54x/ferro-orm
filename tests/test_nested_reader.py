@@ -259,6 +259,78 @@ async def test_count_and_paging_through_a_nesting_reader_count_article_rows(db_u
 
 
 @pytest.mark.asyncio
+async def test_a_nesting_reader_pages_by_a_nested_column(db_url):
+    Article, Author = _models()
+    ArticleRead = Article.dtos()["ArticleRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        ada = await Author.create(name="Ada")
+        bob = await Author.create(name="Bob")
+        await Article.create(title="One", author_id=ada.id)
+        await Article.create(title="Two", author_id=bob.id)
+        await Article.create(title="Three")
+        await Article.create(title="Four", author_id=ada.id)
+        by_name = (
+            ArticleRead.where(lambda article: article.id > 0)
+            .order_by(lambda article: article.author.name, nulls="last")
+            .order_by(lambda article: article.id)
+        )
+        first = await by_name.limit(2).all()
+        rest = await by_name.after(first[-1]).all()
+        earlier = await by_name.before(rest[-1]).all()
+        by_key = (
+            ArticleRead.where(lambda article: article.id > 0)
+            .order_by(lambda article: article.author.id, nulls="last")
+            .order_by(lambda article: article.id)
+        )
+        keyed = await by_key.limit(1).all()
+        after_key = await by_key.after(keyed[-1]).all()
+
+    assert [row.id for row in first] == [1, 4]
+    assert [row.id for row in rest] == [2, 3]
+    assert [row.id for row in earlier] == [1, 4, 2]
+    assert by_name.position_of(first[0]) == ("Ada", 1)
+    assert by_name.position_of(rest[-1]) == (None, 3)
+    assert by_key.position_of(keyed[-1]) == (1, 1)
+    assert [row.id for row in after_key] == [4, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("order_key", "fix"),
+    [
+        (
+            lambda article: article.author.email,
+            "ArticleRead nests article.author as AuthorRead, which does not "
+            "list email. Fix it: list author.email in AuthorRead's Read lambda",
+        ),
+        (
+            lambda article: article.author.publisher.name,
+            "ArticleRead does not nest article.author.publisher. Fix it: order "
+            "by a column ArticleRead lists or nests",
+        ),
+    ],
+    ids=["unlisted-nested-column", "unnested-path"],
+)
+def test_a_reader_row_that_cannot_reach_an_order_key_names_the_fix(order_key, fix):
+    Article, Author = _models()
+    ArticleRead = Article.dtos()["ArticleRead"]
+    row = ArticleRead.model_construct(
+        id=1, title="One", author=Author.dtos()["AuthorRead"].model_construct(id=1)
+    )
+    query = (
+        ArticleRead.where(lambda article: article.id > 0)
+        .order_by(order_key)
+        .order_by(lambda article: article.id)
+    )
+
+    with pytest.raises(ValueError) as refused:
+        query.position_of(row)
+
+    assert fix in str(refused.value)
+    assert "or pass the position tuple to after() or before()" in str(refused.value)
+
+
+@pytest.mark.asyncio
 async def test_a_nested_row_is_not_the_identity_maps_instance(db_url):
     Article, Author = _models()
     ArticleRead = Article.dtos()["ArticleRead"]
@@ -446,6 +518,24 @@ def test_a_nesting_of_a_model_not_defined_yet_names_the_import():
         "that defines Editor before the DTO is made"
     )
 
+    before = REGISTRY.snapshot()
+    with pytest.raises(TypeError) as declared:
+
+        class Story(Model):
+            __ferro_dtos__ = {"StoryRead": _nesting({"editor": "EditorRead"}, "story")}
+
+            id: int | None = Field(default=None, primary_key=True)
+            editor_id: int | None = Field(default=None, foreign_key="Editor")
+
+            editor: Relation["Editor | None"] = Forward("editor_id")  # noqa: F821
+
+    assert REGISTRY.snapshot() == before
+    assert str(declared.value) == (
+        "Story.__ferro_dtos__['StoryRead'] nests story.editor, which reaches "
+        "Editor, a model that is not defined yet: import the module that "
+        "defines Editor before the DTO is made"
+    )
+
 
 def test_listing_a_forward_relation_in_a_read_names_the_nesting():
     Article, _ = _models(_NO_DTOS)
@@ -494,3 +584,25 @@ def test_nested_reader_refusal_checks_the_model_and_the_optional_type():
     assert required.startswith("ArticleCard.author ")
     assert "`author: AuthorRead | None`" in required
     assert matching is None
+
+
+def test_nested_reader_refusal_reads_a_declared_readers_model_from_its_binding():
+    Article, Author = _models()
+
+    class AuthorDeclared(ModelReader[Author]):
+        id: int
+        name: str
+
+    class ArticleDeclared(ModelReader[Article]):
+        id: int
+
+    def check(reader: Any) -> str | None:
+        return nested_reader_refusal(
+            Article, "author", reader, optional=True, where="ArticleCard.author"
+        )
+
+    assert check(AuthorDeclared) is None
+    wrong = check(ArticleDeclared)
+    assert wrong is not None and "`author: <a reader of Author> | None`" in wrong
+    not_a_reader = check(Author)
+    assert not_a_reader is not None and "<a reader of Author>" in not_a_reader
