@@ -198,26 +198,28 @@ async def test_the_mixin_keeps_the_save_refusals(script, make_only, db_url):
 
 
 @SCRIPTS
-async def test_a_primary_key_only_save_writes_the_stamp_alone(script, db_url, caplog):
-    """``Model.save`` writes nothing for ``only={"id"}``, an empty write-set;
-    the mixin's stamp fills it, so the save touches the row and nothing else."""
+@pytest.mark.parametrize("only", [set(), {"id"}], ids=["empty", "primary-key"])
+async def test_a_save_that_writes_nothing_leaves_the_stamp_alone(
+    script, only, db_url, caplog
+):
+    """``Model.save`` writes nothing for an empty write-set, so the mixin moves
+    no stamp: the instance keeps the ``updated_at`` the row holds."""
     Note = _load_note(script)
     await connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         note = await Note.create(text="First draft")
         before = await _row()
+        stamped = note.updated_at
 
         note.text = "Second draft"
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
-            await note.save(only={"id"})
+            await note.save(only=only)
 
         after = await _row()
-    [statement] = _statements(caplog)
-    assert statement.startswith('UPDATE "note" SET "updated_at" = ')
-    assert '"text"' not in statement
-    assert after["text"] == "First draft"
-    assert _stamp(after) > _stamp(before)
+    assert _statements(caplog) == []
+    assert after == before
+    assert note.updated_at == stamped
 
 
 @SCRIPTS
