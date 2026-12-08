@@ -475,6 +475,9 @@ fn nested_readers<'py>(
     let Some(nested) = record_cls.getattr_opt(pyo3::intern!(py, "__ferro_nested__"))? else {
         return Ok(Vec::new());
     };
+    if nested.is_empty()? {
+        return Ok(Vec::new());
+    }
     nested
         .call_method0(pyo3::intern!(py, "items"))?
         .try_iter()?
