@@ -18,6 +18,7 @@ STEPS = [
     "Install wheel",
     "Import check",
     "Import check with the fastapi extra",
+    "Import check with the litestar extra",
 ]
 
 

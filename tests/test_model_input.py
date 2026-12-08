@@ -311,15 +311,16 @@ NOTE = (
 
 
 def test_a_model_refusal_through_a_body_is_marked_and_carries_the_note():
+    draft = ArticleDraft(title=5, body="b")
     with pytest.raises(ValidationError) as through_body:
-        ArticleDraft(title=5, body="b").create_instance(owner_id=9)
+        draft.create_instance(owner_id=9)
     with pytest.raises(ValidationError) as constructed:
         Article(title=5, body="b", owner_id=9)
 
     assert type(through_body.value) is type(constructed.value)
     assert through_body.value.errors() == constructed.value.errors()
     assert through_body.value.__notes__ == [NOTE]
-    assert refused_by_model_input(through_body.value) is ArticleDraft
+    assert refused_by_model_input(through_body.value) is draft
     assert not hasattr(constructed.value, "__notes__")
     assert refused_by_model_input(constructed.value) is None
     assert refused_by_model_input(ValueError("x")) is None

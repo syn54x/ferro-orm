@@ -27,8 +27,9 @@ except ImportError as missing:
 from ferro.model_input import (
     _ModelBody,
     _ModelBodyMeta,
+    as_sent,
     refused_by_model_input,
-    sent_key,
+    server_values_refusal,
 )
 from ferro.rest._openapi import (
     SchemaNameClash,
@@ -68,22 +69,18 @@ def _bodies(route: BaseRoute) -> list[type[_ModelBody[Any]]]:
     return [body for _, body in _body_params(route)]
 
 
-def _where_sent(
-    route: Any, model_input: type[_ModelBody[Any]], sent: Any
-) -> tuple[tuple[str, ...], Any]:
-    """Where the refused body sits in the request: its `loc` prefix and its value.
+def _where_sent(route: Any, model_input: type[_ModelBody[Any]]) -> tuple[str, ...]:
+    """Where the refused body sits in the request: its `loc` prefix.
 
     FastAPI reads a lone body as the whole request body, and embeds several
     under their parameters' names.
     """
     if not isinstance(route, APIRoute) or route.body_field is None:
-        return ("body",), sent
+        return ("body",)
     if _model_input(route.body_field.field_info.annotation) is not None:
-        return ("body",), sent
+        return ("body",)
     key = next((k for k, body in _body_params(route) if body is model_input), None)
-    if key is None or not isinstance(sent, Mapping):
-        return ("body",), sent
-    return ("body", key), sent.get(key)
+    return ("body",) if key is None else ("body", key)
 
 
 class _FirstRequestCheck:
@@ -100,25 +97,6 @@ class _FirstRequestCheck:
         if scope["type"] in ("http", "websocket"):
             self.check()
         await self.app(scope, receive, send)
-
-
-def _as_sent(
-    error: ErrorDetails, model_input: type[_ModelBody[Any]], sent: Any
-) -> ErrorDetails | None:
-    """One of the model's errors placed at the key the client sent, or `None`.
-
-    The model validated the client's values merged with the server values. An
-    error at a field the client did not send is about a server value, so it is
-    `None`, unless it is a key the DTO lists that nobody sent (a missing field).
-    """
-    loc = error["loc"]
-    if not loc:
-        return error
-    key = sent_key(model_input, sent, loc[0]) if isinstance(sent, Mapping) else None
-    if key is not None:
-        return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
-    listed = any(loc[0] in keys for keys in model_input.__ferro_accepted__.values())
-    return error if error["type"] == "missing" and len(loc) == 1 and listed else None
 
 
 def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[str, Any]:
@@ -305,8 +283,8 @@ def install(app: FastAPI) -> None:
     app.openapi = openapi  # ty: ignore[invalid-assignment]
 
     async def answer(request: Request, error: Exception) -> Any:
-        model_input = refused_by_model_input(error)
-        if not isinstance(error, ValidationError) or model_input is None:
+        refused_body = refused_by_model_input(error)
+        if not isinstance(error, ValidationError) or refused_body is None:
             # Not Ferro's: the handler that would have taken it without Ferro's.
             if own is not None:
                 return await _answer_with(own, request, error)
@@ -317,21 +295,15 @@ def install(app: FastAPI) -> None:
                 if (handler := app.exception_handlers.get(cls)) is not None:
                     return await _answer_with(handler, request, error)
             raise error
-        try:
-            body = await request.json()
-        except ValueError:
-            body = {}  # a body built by hand, in a request that sent no JSON
-        prefix, sent = _where_sent(request.scope.get("route"), model_input, body)
+        # What the client sent is the refused body itself, never the request read again.
+        sent = dict(refused_body)
+        prefix = _where_sent(request.scope.get("route"), type(refused_body))
         errors = error.errors(include_url=False)
-        placed = [_as_sent(e, model_input, sent) for e in errors]
+        placed = [as_sent(e, refused_body) for e in errors]
         servers = [e for e, at in zip(errors, placed) if at is None]
         if servers:
-            keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
             raise RuntimeError(
-                f"{model_input.dto_model.__name__} refused values the client did not "
-                f"send, at {keys}, so they came from the server. Ferro answers this "
-                "as a server error rather than show them to the client in a 422. Fix "
-                f"the server values passed to {model_input.__name__}.create_instance()."
+                server_values_refusal(refused_body, servers, 422)
             ) from error
         refused = RequestValidationError(
             [_in_body(at, prefix, sent) for at in placed if at is not None]

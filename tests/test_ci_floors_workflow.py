@@ -35,10 +35,10 @@ def test_the_floors_job_installs_the_lowest_resolution_then_runs_pytest():
     assert "if" not in job
     assert "strategy" not in job
     [install] = [run for run in _runs(job) if INSTALL in run]
-    # The fastapi extra's floor is part of what the suite runs at.
+    # The fastapi and litestar extras' floors are part of what the suite runs at.
     assert (
-        "uv pip compile --resolution lowest-direct --extra fastapi pyproject.toml "
-        "-o floors.txt"
+        "uv pip compile --resolution lowest-direct --extra fastapi --extra litestar "
+        "pyproject.toml -o floors.txt"
     ) in install
     assert any("pytest" in run for run in _after_install(job))
 

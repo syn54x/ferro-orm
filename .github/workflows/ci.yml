@@ -315,7 +315,7 @@ jobs:
       # httpx, where the ci-test group's newer one imports httpx2.
       - name: Install the dependency floors
         run: |
-          uv pip compile --resolution lowest-direct --extra fastapi pyproject.toml -o floors.txt
+          uv pip compile --resolution lowest-direct --extra fastapi --extra litestar pyproject.toml -o floors.txt
           uv pip install -r floors.txt httpx
 
       # From here on every `uv run` passes --no-sync: a bare one puts the

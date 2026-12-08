@@ -18,14 +18,16 @@ from __future__ import annotations
 
 import abc
 import inspect
+import logging
 import types
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
     Generic,
     Literal,
+    NoReturn,
     TypeVar,
     dataclass_transform,
     get_args,
@@ -34,7 +36,7 @@ from typing import (
 
 from pydantic import AliasChoices, AliasPath, ValidationError
 from pydantic.fields import FieldInfo
-from pydantic_core import SchemaValidator, core_schema
+from pydantic_core import ErrorDetails, SchemaValidator, core_schema
 
 from .dto import Dto, Update, Write, declared_field_refusal, _field_line, _resolve_dto
 
@@ -46,7 +48,7 @@ if TYPE_CHECKING:
 M = TypeVar("M", bound="Model")
 
 _MARKER = "_ferro_model_input"
-"""The attribute a model refusal raised through a body carries: the DTO class."""
+"""The attribute a model refusal raised through a body carries: the refused body."""
 
 _CLASS_BODY = frozenset(
     {
@@ -317,6 +319,20 @@ def _refuse_unkeyable(dto: Dto, paths: dict[str, list[list[str | int]]]) -> None
                 )
 
 
+def _refuse_without_ferro_plugin(model_input: type) -> NoReturn:
+    """Refuse a body a Litestar app decodes without `FerroPlugin`, naming the fix."""
+    message = (
+        f"{model_input.__name__} is a Ferro model input, and this Litestar app has no "
+        "FerroPlugin to decode it. Fix it: Litestar(..., plugins=[FerroPlugin()]), "
+        "with FerroPlugin imported from ferro.rest.litestar."
+    )
+    # Litestar answers a 500 with `Internal Server Error` alone and logs it only
+    # in debug mode.
+    logging.getLogger("ferro.rest").error(message)
+    # Not a `TypeError` or `ValueError`, which msgspec would answer as a 400.
+    raise RuntimeError(message)
+
+
 class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
     """A body a client sent, its keys checked and its values not yet validated.
 
@@ -324,12 +340,22 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
     core and JSON schemas, and the methods a body offers.
     """
 
-    __slots__ = ("_values",)
+    # `_sent`: the keys a body made by validation was given, which a client
+    # sent; `None` for a body built by keyword in code, whose values are the
+    # server's.
+    __slots__ = ("_values", "_sent")
 
     if TYPE_CHECKING:
         __ferro_dto__: ClassVar[Dto]
         __ferro_accepted__: ClassVar[dict[str, tuple[str, ...]]]
         __ferro_keys__: ClassVar[SchemaValidator]
+
+    # Litestar reads a body type's `_decoder` before the app's type decoders
+    # (litestar/_signature/model.py, `_deserializer`), and sets the decoder of
+    # an app's matching type decoder there in its place, as FerroPlugin's is.
+    @staticmethod
+    def _decoder(model_input: type, value: Any) -> NoReturn:
+        _refuse_without_ferro_plugin(model_input)
 
     def __init__(self, **values: Any) -> None:
         keys = type(self).__dict__.get("__ferro_keys__")
@@ -340,6 +366,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             )
         keys.validate_python(values)
         self._values = values
+        self._sent: frozenset[str] | None = None
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -349,6 +376,9 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             check(raw)
             body = cls.__new__(cls)
             body._values = dict(raw)
+            # A body validated again keeps what it was given; any other input
+            # is what a client sent.
+            body._sent = raw._sent if isinstance(raw, _ModelBody) else frozenset(raw)
             return body
 
         _record(cls)
@@ -450,7 +480,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                     "alone, or build the row with the model's own constructor."
                 )
             _place(merged, [str(step) for step in path], value)
-        return cls._validated(lambda: model.model_validate(merged))
+        return self._validated(lambda: model.model_validate(merged))
 
     def update_instance(self, row: M) -> frozenset[str]:
         """Apply an update body to a fetched row, as `row.patch(body.as_builtins())`.
@@ -494,7 +524,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                 f"{cls.__name__} updates {article} {name} row, and got "
                 f"{type(row).__name__}. Pass a row fetched from {name}."
             )
-        return cls._validated(lambda: row.patch(self.as_builtins()))
+        return self._validated(lambda: row.patch(self.as_builtins()))
 
     def as_builtins(self) -> dict[str, Any]:
         """Return the client's values by field name, before the model validates them.
@@ -511,13 +541,13 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                 built[column] = self._values[sent]
         return built
 
-    @classmethod
-    def _validated(cls, validate: Callable[[], Any]) -> Any:
+    def _validated(self, validate: Callable[[], Any]) -> Any:
         """Run the model's validation; mark and note a refusal, then raise it as is."""
+        cls = type(self)
         try:
             return validate()
         except ValidationError as error:
-            setattr(error, _MARKER, cls)
+            setattr(error, _MARKER, self)
             error.add_note(
                 f"{cls.__name__} refused this body. To answer it as the framework's "
                 "validation response, call ferro.rest.fastapi.install(app) on "
@@ -775,19 +805,20 @@ def input_from_dto(dto: Dto) -> type[_ModelBody[Any]]:
     )
 
 
-def refused_by_model_input(error: BaseException) -> type[_ModelBody[Any]] | None:
-    """Return the model input whose body the model refused, if `error` is that refusal.
+def refused_by_model_input(error: BaseException) -> _ModelBody[Any] | None:
+    """Return the body the model refused, if `error` is that refusal.
 
     Args:
         error: Any exception.
 
     Returns:
-        The DTO class, for a `ValidationError` that `create_instance` or
-            `update_instance` raised; `None` for any other exception, the
-            model's own constructor's and `patch`'s included.
+        The model input instance whose `create_instance` or `update_instance`
+            raised the `ValidationError`, holding the keys and values as the
+            client sent them; `None` for any other exception, the model's own
+            constructor's and `patch`'s included.
     """
     marked = getattr(error, _MARKER, None)
-    return marked if isinstance(marked, _ModelBodyMeta) else None
+    return marked if isinstance(marked, _ModelBody) else None
 
 
 def sent_key(
@@ -799,8 +830,8 @@ def sent_key(
     by the key the model read, its alias where it has one.
 
     Args:
-        model_input: The DTO class `refused_by_model_input` returned for the
-            refusal.
+        model_input: The class of the body `refused_by_model_input` returned
+            for the refusal.
         sent: The body the client sent.
         name: The first place in one of the refusal's errors.
 
@@ -815,3 +846,62 @@ def sent_key(
             return str(name)
     keys = accepted.get(name, ()) if isinstance(name, str) else ()
     return next((key for key in keys if key in sent), None)
+
+
+def as_sent(error: ErrorDetails, body: _ModelBody[Any]) -> ErrorDetails | None:
+    """Place one of the model's errors at the key the client sent, if it is the client's.
+
+    Only a body made by validation (a framework decoding a request, or
+    `pydantic.TypeAdapter` in a route) holds keys a client sent. A body built
+    by keyword in code holds the server's values, so every error on it is the
+    server's. On a validated body, the model validated the sent values merged
+    with the server values, so an error at a field the client did not send is
+    about a server value; a field the DTO lists that the client left out is
+    the client's missing field.
+
+    Args:
+        error: One error of the refusal `refused_by_model_input` recognised.
+        body: The refused body it returned.
+
+    Returns:
+        The error with its first place replaced by the key the client sent;
+            the error unchanged when it has no place or is a listed field the
+            client left out; `None` when it is about a server value.
+    """
+    if body._sent is None:
+        return None
+    loc = error["loc"]
+    if not loc:
+        return error
+    sent = {key: body[key] for key in body._sent}
+    key = sent_key(type(body), sent, loc[0])
+    if key is not None:
+        return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
+    listed = any(loc[0] in keys for keys in type(body).__ferro_accepted__.values())
+    return error if error["type"] == "missing" and len(loc) == 1 and listed else None
+
+
+def server_values_refusal(
+    body: _ModelBody[Any], servers: Iterable[ErrorDetails], client_status: int
+) -> str:
+    """Word the server error a refusal of server values is answered with.
+
+    Args:
+        body: The refused body.
+        servers: The refusal's errors `as_sent` found to be about server
+            values.
+        client_status: The status the framework answers a client's refusal
+            with, which this one is not.
+
+    Returns:
+        The message naming the model, the first place of each server error
+            and the fix.
+    """
+    keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
+    cls = type(body)
+    return (
+        f"{cls.dto_model.__name__} refused values the client did not send, at "
+        f"{keys}, so they came from the server. Ferro answers this as a server "
+        f"error rather than show them to the client in a {client_status}. Fix the "
+        f"server values passed to {cls.__name__}.create_instance()."
+    )

@@ -31,6 +31,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import (
+    TypeAdapter,
     AfterValidator,
     BaseModel,
     ConfigDict,
@@ -773,10 +774,29 @@ def _built_by_hand(app: FastAPI) -> None:
     async def by_hand():
         ArticleCreate(body="b").create_instance(owner_id=9)  # ty: ignore[missing-argument]
 
+    @app.post("/accounts/by-hand")
+    async def account_by_hand():
+        AccountCreate(title="t", summary=SERVER_SECRET).create_instance()
 
-def test_a_body_built_by_hand_without_a_request_body_sends_no_server_value():
+    @app.post("/accounts/by-hand/validated")
+    async def account_validated():
+        sent = {"title": "t", "summary": "far too long"}
+        TypeAdapter(AccountCreate).validate_python(sent).create_instance()
+
+
+# A body the server builds in code holds no key a client sent, so every value
+# the model refuses in it, a missing one included, is the server's.
+@pytest.mark.parametrize("path", ["/articles/by-hand", "/accounts/by-hand"])
+def test_a_body_built_by_keyword_in_code_is_the_servers_never_a_422(path):
+    app = _app(extra=_built_by_hand)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(path)
+    assert response.status_code == 500, response.text
+    assert SERVER_SECRET not in response.text and "owner_id" not in response.text
+
+
+def test_a_body_validated_in_the_route_is_the_clients_422():
     with TestClient(_app(extra=_built_by_hand)) as client:
-        response = client.post("/articles/by-hand")
+        response = client.post("/accounts/by-hand/validated")
     assert response.status_code == 422, response.text
-    assert response.json()["detail"][0]["loc"] == ["body", "title"]
-    assert "owner_id" not in response.text
+    assert [e["loc"] for e in response.json()["detail"]] == [["body", "summary"]]
