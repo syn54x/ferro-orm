@@ -46,22 +46,14 @@ from ferro.model_input import (
     _ModelBody,
     _ModelBodyMeta,
     _refuse_without_ferro_plugin,
-    as_sent,
-    refused_by_model_input,
-    server_values_refusal,
+    ServerRefusal,
+    classify_refusal,
 )
 from ferro.reader import ModelReader
-from ferro.rest._openapi import (
-    _relinked,
-    clash_message,
-    input_components,
-    owner_of_body,
-    owner_of_nested,
-)
+from ferro.rest._openapi import clash_message, dto_components
 
 __all__ = ["FerroPlugin"]
 
-_PREFIX = "#/components/schemas/"
 _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=False)
 """Set while a request runs under an app that lists `FerroPlugin`."""
 
@@ -162,17 +154,6 @@ def _answer_as_litestar(
     if status == 500 and request.app.debug:
         return create_debug_response(request, error)
     return create_exception_response(request, error)
-
-
-def _reader_components(reader: type[ModelReader[Any]]) -> dict[str, dict[str, Any]]:
-    """The OpenAPI components of a reader's response, nested definitions as `<Name>-Out`."""
-    schema = reader.model_json_schema(mode="serialization")
-    defs = schema.pop("$defs", {})
-    refs = {f"#/$defs/{name}": f"{_PREFIX}{name}-Out" for name in defs}
-    components = {reader.dto_name: _relinked(schema, refs)}
-    for name, nested in defs.items():
-        components[f"{name}-Out"] = {**_relinked(nested, refs), "title": f"{name}-Out"}
-    return components
 
 
 class _FerroSchema(Schema):
@@ -294,21 +275,11 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
         Raises:
             ImproperlyConfiguredException: Two different schemas claim one name.
         """
-        cls = field_definition.annotation
-        if _is_model_input(cls):
-            components = input_components(cls)
-            top = owner_of_body(cls)
-        else:
-            components = _reader_components(cls)
-            top = f"the response of the reader {cls.dto_name}"
+        top, *nested = dto_components(field_definition.annotation)
         registry = schema_creator.schema_registry
-        name = cls.dto_name
-        for component, made in components.items():
-            if component != name:
-                # A DTO's name is an identifier, so only a nested name holds "-".
-                nested = owner_of_nested(component.rsplit("-", 1)[0], top)
-                _register(registry, component, made, nested)
-        return _register(registry, name, components[name], top)
+        for component in nested:
+            _register(registry, *component)
+        return _register(registry, *top)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         """Add the plugin's decoder, exception handler, middleware and startup check.
@@ -333,25 +304,19 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                 del handlers[ValidationError]
                 if own is not None:
                     handlers[ValidationError] = own
-            refused_body = refused_by_model_input(error)
-            if refused_body is None:
+            refusal = classify_refusal(error, 400)
+            if refusal is None:
                 # Not Ferro's: the answer the app gives without the plugin.
                 return _answer_as_litestar(request, error, handlers)
-            # What the client sent is the refused body itself, in whatever
-            # encoding it arrived, never the request read again.
-            errors = error.errors(include_url=False)
-            placed = [as_sent(e, refused_body) for e in errors]
-            servers = [e for e, at in zip(errors, placed) if at is None]
-            if servers:
-                message = server_values_refusal(refused_body, servers, 400)
-                _logger.error(message, exc_info=error)
-                failed = RuntimeError(message)
+            if isinstance(refusal, ServerRefusal):
+                _logger.error(refusal.message, exc_info=error)
+                failed = RuntimeError(refusal.message)
                 failed.__cause__ = error
                 return _answer_as_litestar(request, failed, handlers)
             path = URL.from_components(path=request.url.path, query=request.url.query)
             refused = ValidationException(
                 detail=f"Validation failed for {request.method} {path}",
-                extra=[_entry(request, at) for at in placed if at is not None],
+                extra=[_entry(request, at) for at in refusal.errors],
             )
             return _answer_as_litestar(request, refused, handlers)
 

@@ -4,13 +4,12 @@ Install it with `pip install "ferro-orm[fastapi]"`, then call
 [`install`][ferro.rest.fastapi.install] once per app.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import threading
 from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
-from pydantic_core import ErrorDetails
 
 try:
     from fastapi import FastAPI, Request
@@ -25,21 +24,19 @@ except ImportError as missing:
     ) from missing
 
 from ferro.model_input import (
+    ServerRefusal,
     _ModelBody,
     _ModelBodyMeta,
-    as_sent,
-    refused_by_model_input,
-    server_values_refusal,
+    classify_refusal,
 )
 from ferro.rest._openapi import (
+    REF_PREFIX,
     SchemaNameClash,
     clash_message,
     collect_input_components,
     owner_of_body,
     owner_of_class,
 )
-
-_PREFIX = "#/components/schemas/"
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -99,26 +96,6 @@ class _FirstRequestCheck:
         await self.app(scope, receive, send)
 
 
-def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[str, Any]:
-    """One of the model's errors as a 422 entry: under `prefix`, showing what was sent.
-
-    The entry's input is the client's own value at the error's place, read from
-    the request and never from the model's error, which may hold a server
-    value. A missing field's place is the mapping that lacks it.
-    """
-    node = sent
-    loc = error["loc"]
-    for step in loc[:-1] if error["type"] == "missing" else loc:
-        if isinstance(node, Mapping):
-            # A step that is not a key is a union's tag: its value is this mapping.
-            node = node.get(step, node)
-        elif isinstance(node, list) and isinstance(step, int) and step < len(node):
-            node = node[step]
-        else:
-            break
-    return {**error, "loc": (*prefix, *loc), "input": node}
-
-
 async def _answer_with(
     handler: Callable[[Request, Exception], Any], request: Request, error: Exception
 ) -> Any:
@@ -136,9 +113,9 @@ def _referenced(node: Any) -> set[str]:
         if isinstance(item, dict):
             for key, value in item.items():
                 if key == "$ref" and isinstance(value, str):
-                    found.add(value.removeprefix(_PREFIX))
+                    found.add(value.removeprefix(REF_PREFIX))
                 elif key == "mapping" and isinstance(value, dict):
-                    found.update(ref.removeprefix(_PREFIX) for ref in value.values())
+                    found.update(ref.removeprefix(REF_PREFIX) for ref in value.values())
                 else:
                     stack.append(value)
         elif isinstance(item, list):
@@ -283,8 +260,8 @@ def install(app: FastAPI) -> None:
     app.openapi = openapi  # ty: ignore[invalid-assignment]
 
     async def answer(request: Request, error: Exception) -> Any:
-        refused_body = refused_by_model_input(error)
-        if not isinstance(error, ValidationError) or refused_body is None:
+        refusal = classify_refusal(error, 422)
+        if refusal is None:
             # Not Ferro's: the handler that would have taken it without Ferro's.
             if own is not None:
                 return await _answer_with(own, request, error)
@@ -295,18 +272,11 @@ def install(app: FastAPI) -> None:
                 if (handler := app.exception_handlers.get(cls)) is not None:
                     return await _answer_with(handler, request, error)
             raise error
-        # What the client sent is the refused body itself, never the request read again.
-        sent = dict(refused_body)
-        prefix = _where_sent(request.scope.get("route"), type(refused_body))
-        errors = error.errors(include_url=False)
-        placed = [as_sent(e, refused_body) for e in errors]
-        servers = [e for e, at in zip(errors, placed) if at is None]
-        if servers:
-            raise RuntimeError(
-                server_values_refusal(refused_body, servers, 422)
-            ) from error
+        if isinstance(refusal, ServerRefusal):
+            raise RuntimeError(refusal.message) from error
+        prefix = _where_sent(request.scope.get("route"), type(refusal.body))
         refused = RequestValidationError(
-            [_in_body(at, prefix, sent) for at in placed if at is not None]
+            [{**at, "loc": (*prefix, *at["loc"])} for at in refusal.errors]
         )
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
