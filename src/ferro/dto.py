@@ -19,7 +19,7 @@ import difflib
 import inspect
 import keyword
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType, NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
@@ -40,7 +40,7 @@ import pydantic
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
-from .base import FerroField, ForwardRelation, ManyToManyRelation
+from .base import FerroField, ForwardRelation, ManyToManyRelation, ReverseRelation
 from .columns import retired_clause, secret_class_from_annotation
 from .query.nodes import _row_name, _snake
 
@@ -84,9 +84,17 @@ class Read(_Declaration):
     model serializer. It resolves to a model reader: a class that fetches
     only the columns it lists.
 
+    A read DTO may also carry a forward-related row as the related model's
+    own reader, named in `nested`. Each row then arrives with its related
+    row, loaded in the same statement, or `None` where the foreign key is
+    `NULL`. Nesting is one level deep.
+
     Args:
         columns: A lambda over the model, its parameter named after the
             model, that returns a tuple of the columns the DTO lists.
+        nested: A mapping from a forward relation of the model to the name
+            of a read DTO that the related model declares in its own
+            `__ferro_dtos__`. Defaults to `None`, nesting nothing.
 
     Raises:
         TypeError: `columns` is not callable.
@@ -98,7 +106,53 @@ class Read(_Declaration):
         card = create_dto("PostCard", Post, Read(lambda post: (post.id, post.title)))
         assert (card.dto_kind, card.dto_columns) == ("read", ("id", "title"))
         ```
+
+        A story carries its editor, read through the editor's own reader:
+
+        ```python {test=run prelude=reference}
+        from ferro import Field, Forward, Model, Read, Relation, connect, engines
+
+
+        class Editor(Model):
+            __ferro_dtos__ = {
+                "EditorCard": Read(lambda editor: (editor.id, editor.name)),
+            }
+
+            id: int | None = Field(default=None, primary_key=True)
+            name: str
+
+
+        class Story(Model):
+            __ferro_dtos__ = {
+                "StoryWithEditor": Read(
+                    lambda story: (story.id, story.title),
+                    nested={"editor": "EditorCard"},
+                ),
+            }
+
+            id: int | None = Field(default=None, primary_key=True)
+            title: str
+            editor_id: int | None = Field(default=None, foreign_key=Editor)
+
+            editor: Relation[Editor | None] = Forward("editor_id")
+
+
+        await connect("sqlite::memory:", name="desk", auto_migrate=True)
+        async with engines.session("desk"):
+            grace = await Editor.using("desk").create(name="Grace Hopper")
+            await Story.using("desk").create(title="Compilers", editor_id=grace.id)
+            await Story.using("desk").create(title="Unsigned")
+            stories = await Story.dtos()["StoryWithEditor"].using("desk").all()
+
+        assert [story.model_dump() for story in stories] == [
+            {"id": 1, "title": "Compilers", "editor": {"id": 1, "name": "Grace Hopper"}},
+            {"id": 2, "title": "Unsigned", "editor": None},
+        ]
+        ```
     """
+
+    nested: Mapping[str, str] | None = field(default=None, kw_only=True, hash=False)
+    """Each forward relation to nest, mapped to a read DTO of the related model."""
 
     kind: ClassVar[DtoKind] = "read"
     """Always `"read"`: the DTO carries a saved row out."""
@@ -197,11 +251,16 @@ class Dto:
     """The model whose columns it lists."""
     columns: tuple[str, ...]
     """The field names it lists, in the order the model declares them."""
+    nested: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
+    """Each nested forward relation, mapped to the related model's read DTO name."""
 
     def __repr__(self) -> str:
+        nested = f", nested={dict(self.nested)!r}" if self.nested else ""
         return (
             f"Dto(name={self.name!r}, kind={self.kind!r}, "
-            f"model={self.model.__name__}, columns={self.columns!r})"
+            f"model={self.model.__name__}, columns={self.columns!r}{nested})"
         )
 
 
@@ -405,11 +464,17 @@ def _resolve_dto(
     listed = _listed_names(where, declaration, row)
     for column in listed:
         _check_column(model, where, declaration, column, row)
+    nested = (
+        _checked_nesting(model, where, declaration.nested, row)
+        if isinstance(declaration, Read) and declaration.nested is not None
+        else {}
+    )
     return Dto(
         name=name,
         kind=declaration.kind,
         model=model,
         columns=tuple(field for field in model.model_fields if field in listed),
+        nested=MappingProxyType(nested),
     )
 
 
@@ -441,9 +506,16 @@ def declared_dtos(
             "it a dict from each DTO's name to Read, Write or Update, as "
             f"{{'{model.__name__}Read': Read(lambda {row}: ({row}.id,))}}"
         )
-    return MappingProxyType(
-        {name: create_dto(name, model, entry) for name, entry in declared.items()}
-    )
+    resolved: dict[
+        str, type[ModelReader[Any]] | type[ModelInput[Any]] | type[ModelUpdate[Any]]
+    ] = {}
+    # Visible while the entries resolve, so a reader may nest an earlier
+    # reader of the same model through a relation to itself.
+    dto_map = MappingProxyType(resolved)
+    model.__ferro_dto_map__ = dto_map
+    for name, entry in declared.items():
+        resolved[name] = create_dto(name, model, entry)
+    return dto_map
 
 
 def _listed_names(where: str, declaration: _Declaration, row: str) -> list[str]:
@@ -503,6 +575,12 @@ def _check_column(
     listed = f"{where} lists {row}.{name}"
     drop = f"remove {row}.{name} from the {kind} lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
+    if isinstance(relation, ForwardRelation) and declaration.kind == "read":
+        raise TypeError(
+            f"{listed}, a relation, not a column of {model_name}: list "
+            f"{row}.{relation.fk_column}, or nest it with "
+            f"{_nesting_line(name, relation)}"
+        )
     if isinstance(relation, ForwardRelation):
         raise TypeError(
             f"{listed}, a relation, not a column of {model_name}: list its "
@@ -597,6 +675,190 @@ def _check_read_column(
             f"the rule into the column's type, `{name}: Annotated["
             f"{_type_text(field_info.annotation)}, PlainSerializer(...)]`, or "
             f"{leave_out}"
+        )
+
+
+# A read DTO nests a forward-related row as the related model's own reader.
+
+
+def _related_model(relation: Any) -> type[Model] | None:
+    """The model a relation reaches, or `None` while it is not defined yet."""
+    from .relations import _resolve_target
+
+    return _resolve_target(relation.to, final=False)
+
+
+def _target_name(relation: Any) -> str:
+    """The name of the model a relation reaches, defined or not."""
+    to = relation.to
+    if isinstance(to, type):
+        return to.__name__
+    return str(getattr(to, "__forward_arg__", to))
+
+
+def _flat_reads(related: type[Model]) -> list[str]:
+    """The names of `related`'s read DTOs that nest nothing, in declaration order."""
+    from .reader import ModelReader
+
+    return [
+        name
+        for name, dto in related.dtos().items()
+        if issubclass(dto, ModelReader) and not dto.__ferro_nested__
+    ]
+
+
+def _quoted(names: list[str]) -> str:
+    """Names to pick one from, as `'AuthorRead' or 'AuthorCard'`."""
+    shown = [repr(name) for name in names]
+    if len(shown) == 1:
+        return shown[0]
+    return f"{', '.join(shown[:-1])} or {shown[-1]}"
+
+
+def _add_a_read(related: type[Model]) -> str:
+    """The line that gives `related` a read DTO to nest."""
+    row = _snake(related.__name__)
+    key = related.__ferro_pk__ or "id"
+    return (
+        f'add the line "{related.__name__}Read": Read(lambda {row}: '
+        f"({row}.{key},)) to {related.__name__}.{FERRO_DTOS}"
+    )
+
+
+def _nesting_line(relation_name: str, relation: Any, value: object = None) -> str:
+    """The `nested=` to write for one relation: `nested={"author": "AuthorRead"}`.
+
+    Args:
+        relation_name: The relation's name, the key to write.
+        relation: The relation, or `None` when the model declares none.
+        value: What `nested=` held for it, if anything; a reader class there
+            is named by its DTO name.
+
+    Returns:
+        The `nested=` line, naming the related model's read DTOs when it has
+            several, or a placeholder when it has none or is not defined yet.
+    """
+    from .reader import ModelReader
+
+    if isinstance(value, type) and issubclass(value, ModelReader):
+        return f'nested={{"{relation_name}": "{value.__name__}"}}'
+    related = None if relation is None else _related_model(relation)
+    reads = [] if related is None else _flat_reads(related)
+    if related is None or not reads:
+        target = "the related model" if relation is None else _target_name(relation)
+        return f'nested={{"{relation_name}": "<a read DTO of {target}>"}}'
+    line = f'nested={{"{relation_name}": "{reads[0]}"}}'
+    if len(reads) > 1:
+        line += f" ({related.__name__}'s read DTOs: {_quoted(reads)})"
+    return line
+
+
+def _checked_nesting(
+    model: type[Model], where: str, nested: object, row: str
+) -> dict[str, str]:
+    """Refuse a `nested=` a reader cannot load, naming the fix; return it as checked.
+
+    Args:
+        model: The model whose reader nests.
+        where: What a refusal names as the place it was made.
+        nested: The `nested=` the `Read` was given.
+        row: The lambda's parameter, as a refusal spells a relation.
+
+    Returns:
+        The mapping from each nested relation to its read DTO's name, in the
+            order `nested=` gives them.
+
+    Raises:
+        TypeError: `nested=` is not a mapping of names to names, or an entry
+            names no forward relation of the model, a model not defined yet,
+            or no read DTO of the related model that itself nests nothing.
+    """
+    relations: Mapping[str, Any] = getattr(model, "__ferro_relations__", {})
+    forward = [
+        name
+        for name, relation in relations.items()
+        if isinstance(relation, ForwardRelation)
+    ]
+    if not isinstance(nested, Mapping) or not all(
+        isinstance(key, str) for key in nested
+    ):
+        example = forward[0] if forward else "<relation>"
+        raise TypeError(
+            f"{where} has nested={nested!r}, which is not a mapping from a "
+            f"relation of {row} to a read DTO's name: nest {row}.{example} as "
+            f"{_nesting_line(example, relations.get(example))}"
+        )
+    checked: dict[str, str] = {}
+    for name, value in cast("Mapping[str, object]", nested).items():
+        relation = relations.get(name)
+        nests = f"{where} nests {row}.{name}"
+        if isinstance(relation, (ReverseRelation, ManyToManyRelation)):
+            kind = (
+                "many-to-many relation"
+                if isinstance(relation, ManyToManyRelation)
+                else "reverse relation"
+            )
+            raise TypeError(
+                f"{nests}, a {kind}: leave {row}.{name} out of nested=: a list "
+                "of related rows is not loaded beside its owner; read those "
+                f"rows through a reader of {_target_name(relation)}"
+            )
+        if not isinstance(relation, ForwardRelation):
+            fix = (
+                "key nested= by one of its forward relations, "
+                + ", ".join(f"{row}.{other}" for other in forward)
+                if forward
+                else f"{model.__name__} declares no forward relation; declare "
+                "one with Forward(), or leave nested= out"
+            )
+            raise TypeError(
+                f"{nests}, which is not a relation of {model.__name__}: {fix}"
+            )
+        if not isinstance(value, str):
+            raise TypeError(
+                f"{nests} as {value!r}, which is not a read DTO's name: write "
+                f"{_nesting_line(name, relation, value)}"
+            )
+        related = _related_model(relation)
+        if related is None:
+            target = _target_name(relation)
+            raise TypeError(
+                f"{nests}, which reaches {target}, a model that is not defined "
+                f"yet: import the module that defines {target} before the DTO "
+                "is made"
+            )
+        _check_nested_name(related, f"{nests} as {value!r}", value)
+        checked[name] = value
+    return checked
+
+
+def _check_nested_name(related: type[Model], nests: str, value: str) -> None:
+    """Refuse a name that is no read DTO of `related` nesting nothing, naming the fix."""
+    from .reader import ModelReader
+
+    target = related.__name__
+    reads = _flat_reads(related)
+    pick = (
+        f"name one of {target}'s read DTOs, {_quoted(reads)}"
+        if reads
+        else _add_a_read(related)
+    )
+    dto = related.dtos().get(value)
+    if dto is None:
+        declares = "" if reads else f", and {target} declares none"
+        raise TypeError(
+            f"{nests}, which is not a read DTO of {target}{declares}: {pick}"
+        )
+    if not issubclass(dto, ModelReader):
+        raise TypeError(
+            f"{nests}, a {dto.dto_kind} DTO of {target}, which a reader cannot "
+            f"nest: {pick}"
+        )
+    if dto.__ferro_nested__:
+        if reads:
+            pick = f"name a read DTO of {target} without nested=, {_quoted(reads)}"
+        raise TypeError(
+            f"{nests}, which itself nests: nesting is one level deep: {pick}"
         )
 
 

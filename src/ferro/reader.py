@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import operator
 import types
+from collections.abc import Mapping
 from copy import copy
 from functools import reduce
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Generic,
     NoReturn,
     Self,
@@ -32,8 +34,11 @@ from pydantic._internal._model_construction import ModelMetaclass
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
-from .dto import Dto, DtoKind
+from ._annotation_utils import annotation_allows_none
+from .base import ForwardRelation
+from .dto import Dto, DtoKind, _related_model, _target_name
 from .exceptions import ModelDoesNotExist
+from .query.nodes import _snake
 
 if TYPE_CHECKING:
     from .models import Model
@@ -107,6 +112,11 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     frozen and stays out of the session's identity map; `save()`, `delete()`
     and `patch()` are refused, naming the model fetch to use instead.
 
+    A reader made with `Read(..., nested=...)` carries each nested forward
+    relation as a field after its columns, holding a row of the related
+    model's reader, loaded in the same statement through a `LEFT JOIN`, or
+    `None` where the foreign key is `NULL`.
+
     A reader may not list a secret column, a column the model sends through
     a `@field_serializer` method, or any column of a model with a
     `@model_serializer`; `create_dto` refuses each, naming the fix.
@@ -127,6 +137,11 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
 
     model_config = ConfigDict(frozen=True)
 
+    __ferro_nested__: ClassVar[Mapping[str, type[ModelReader[Any]]]] = (
+        types.MappingProxyType({})
+    )
+    """Each nested forward relation, mapped to the related model's reader class."""
+
     @classmethod
     def _query(
         cls, *, using: str | None = None, session: Session | None = None
@@ -135,6 +150,9 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
         # The model's own select(), so a model a migration data step swapped
         # out refuses its readers as it refuses itself.
         query = cls.dto_model.select(*cls.dto_columns, session=session)
+        for relation, reader in cls.__ferro_nested__.items():
+            key = reader.dto_model.__ferro_pk__
+            query = query._nesting(relation, cast("str", key), reader.dto_columns)
         if using is not None:
             query._using = using
         # A projected query, which the type checker reads as returning `Row`.
@@ -496,10 +514,31 @@ def reader_from_dto(dto: Dto) -> type[ModelReader[Any]]:
     fields = {column: copy(model.model_fields[column]) for column in dto.columns}
     if model.__ferro_pk__ in fields:
         fields[model.__ferro_pk__] = _key_field(fields[model.__ferro_pk__])
+    annotations: dict[str, Any] = {
+        column: info.annotation for column, info in fields.items()
+    }
+    nested: dict[str, type[ModelReader[Any]]] = {}
+    for relation, name in dto.nested.items():
+        forward = _relations(model)[relation]
+        related = cast("type[Model]", _related_model(forward))
+        row_reader = cast("type[ModelReader[Any]]", related.dtos()[name])
+        optional = _key_is_nullable(model, forward)
+        refusal = nested_reader_refusal(
+            model,
+            relation,
+            row_reader,
+            optional=optional,
+            where=f"{dto.name}.{relation}",
+        )
+        if refusal is not None:
+            raise TypeError(refusal)
+        nested[relation] = row_reader
+        # Required, with no default: a fetched row always says whether it has one.
+        annotations[relation] = row_reader | None if optional else row_reader
     namespace = {
         "__module__": model.__module__,
         "__qualname__": dto.name,
-        "__annotations__": {column: info.annotation for column, info in fields.items()},
+        "__annotations__": annotations,
         "model_config": ConfigDict({**model.model_config, "frozen": True}),
         **fields,
     }
@@ -510,4 +549,91 @@ def reader_from_dto(dto: Dto) -> type[ModelReader[Any]]:
         lambda body: body.update(namespace),
     )
     type.__setattr__(reader, "__ferro_dto__", dto)
+    type.__setattr__(reader, "__ferro_nested__", types.MappingProxyType(nested))
     return reader
+
+
+def _relations(model: type[Model]) -> Mapping[str, Any]:
+    """The relations a model declares, by name."""
+    return getattr(model, "__ferro_relations__", {})
+
+
+def _key_is_nullable(model: type[Model], forward: ForwardRelation) -> bool:
+    """Whether the foreign-key column a forward relation reads allows `None`."""
+    return annotation_allows_none(model.model_fields[forward.fk_column].annotation)
+
+
+def _bound_model(reader: object) -> type | None:
+    """The model a `ModelReader[M]` subclass is bound to, or `None` for anything else.
+
+    Read from the generic binding every reader carries, made by
+    `reader_from_dto` or declared as `class ArticleCard(ModelReader[Article])`.
+    """
+    if not (isinstance(reader, type) and issubclass(reader, ModelReader)):
+        return None
+    for cls in reader.__mro__:
+        binding = cls.__dict__.get("__pydantic_generic_metadata__") or {}
+        if binding.get("origin") is ModelReader and binding.get("args"):
+            return binding["args"][0]
+    return None
+
+
+def nested_reader_refusal(
+    model: type[Model], relation: str, reader: object, *, optional: bool, where: str
+) -> str | None:
+    """Check one nested reader field against the forward relation it loads.
+
+    A nested reader must be a reader of the model the relation reaches that
+    nests nothing itself, and it is optional exactly when the relation's
+    foreign-key column allows `None`.
+
+    Args:
+        model: The model whose reader nests.
+        relation: The forward relation the field loads, such as `"author"`.
+        reader: The reader the field holds, without `| None`.
+        optional: Whether the field is declared `| None`.
+        where: The field, as a refusal names it, such as `ArticleCard.author`.
+
+    Returns:
+        `None` when the field matches, else the refusal, which ends with the
+            line to write in place of the field.
+    """
+    forward = _relations(model).get(relation)
+    row = f"{_snake(model.__name__)}.{relation}"
+    if not isinstance(forward, ForwardRelation):
+        return (
+            f"{where} nests {row}, which is not a forward relation of "
+            f"{model.__name__}: nest only a forward relation, or leave {relation} out"
+        )
+    target = _related_model(forward)
+    target_name = _target_name(forward)
+    nullable = _key_is_nullable(model, forward)
+    none = " | None" if nullable else ""
+    if target is None or _bound_model(reader) is not target:
+        shown = getattr(reader, "__name__", repr(reader))
+        return (
+            f"{where} nests {shown} as {row}, which is not a reader of "
+            f"{target_name}, the model {row} reaches. Write "
+            f"`{relation}: <a reader of {target_name}>{none}`."
+        )
+    nested_reader = cast("type[ModelReader[Any]]", reader)
+    name = nested_reader.__name__
+    if nested_reader.__ferro_nested__:
+        return (
+            f"{where} nests {name} as {row}, which itself nests: nesting is one "
+            f"level deep. Write `{relation}: <a reader of {target_name} without "
+            f"nested=>{none}`."
+        )
+    if optional != nullable:
+        fk_column = f"{model.__name__}.{forward.fk_column}"
+        why = (
+            f"{fk_column} allows None, so a row may have no {relation}"
+            if nullable
+            else f"{fk_column} does not allow None, so every row has its {relation}"
+        )
+        declared = f"{name} | None" if optional else name
+        return (
+            f"{where} declares {row} as {declared}, but {why}. "
+            f"Write `{relation}: {name}{none}`."
+        )
+    return None
