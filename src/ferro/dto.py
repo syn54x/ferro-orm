@@ -725,12 +725,27 @@ def _add_a_read(related: type[Model]) -> str:
     )
 
 
-def _nesting_line(relation_name: str, relation: ForwardRelation) -> str:
-    """`nested={"author": "AuthorRead"}`, naming the related model's read DTOs."""
-    related = _related_model(relation)
+def _nesting_line(relation_name: str, relation: Any, value: object = None) -> str:
+    """The `nested=` to write for one relation: `nested={"author": "AuthorRead"}`.
+
+    Args:
+        relation_name: The relation's name, the key to write.
+        relation: The relation, or `None` when the model declares none.
+        value: What `nested=` held for it, if anything; a reader class there
+            is named by its DTO name.
+
+    Returns:
+        The `nested=` line, naming the related model's read DTOs when it has
+            several, or a placeholder when it has none or is not defined yet.
+    """
+    from .reader import ModelReader
+
+    if isinstance(value, type) and issubclass(value, ModelReader):
+        return f'nested={{"{relation_name}": "{value.__name__}"}}'
+    related = None if relation is None else _related_model(relation)
     reads = [] if related is None else _flat_reads(related)
     if related is None or not reads:
-        target = _target_name(relation)
+        target = "the related model" if relation is None else _target_name(relation)
         return f'nested={{"{relation_name}": "<a read DTO of {target}>"}}'
     line = f'nested={{"{relation_name}": "{reads[0]}"}}'
     if len(reads) > 1:
@@ -771,7 +786,7 @@ def _checked_nesting(
         raise TypeError(
             f"{where} has nested={nested!r}, which is not a mapping from a "
             f"relation of {row} to a read DTO's name: nest {row}.{example} as "
-            f"{_example_nesting(relations, example, None)}"
+            f"{_nesting_line(example, relations.get(example))}"
         )
     checked: dict[str, str] = {}
     for name, value in cast("Mapping[str, object]", nested).items():
@@ -802,7 +817,7 @@ def _checked_nesting(
         if not isinstance(value, str):
             raise TypeError(
                 f"{nests} as {value!r}, which is not a read DTO's name: write "
-                f"{_example_nesting(relations, name, value)}"
+                f"{_nesting_line(name, relation, value)}"
             )
         related = _related_model(relation)
         if related is None:
@@ -815,21 +830,6 @@ def _checked_nesting(
         _check_nested_name(related, f"{nests} as {value!r}", value)
         checked[name] = value
     return checked
-
-
-def _example_nesting(relations: Mapping[str, Any], name: str, value: object) -> str:
-    """`nested={"author": "AuthorRead"}` for one relation, from what is known of it."""
-    from .reader import ModelReader
-
-    if isinstance(value, type) and issubclass(value, ModelReader):
-        return f'nested={{"{name}": "{value.__name__}"}}'
-    relation = relations.get(name)
-    related = None if relation is None else _related_model(relation)
-    reads = [] if related is None else _flat_reads(related)
-    if reads:
-        return f'nested={{"{name}": "{reads[0]}"}}'
-    target = "<Model>" if relation is None else _target_name(relation)
-    return f'nested={{"{name}": "{target}Read"}}'
 
 
 def _check_nested_name(related: type[Model], nests: str, value: str) -> None:

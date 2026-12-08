@@ -563,6 +563,21 @@ def _key_is_nullable(model: type[Model], forward: ForwardRelation) -> bool:
     return annotation_allows_none(model.model_fields[forward.fk_column].annotation)
 
 
+def _bound_model(reader: object) -> type | None:
+    """The model a `ModelReader[M]` subclass is bound to, or `None` for anything else.
+
+    Read from the generic binding every reader carries, made by
+    `reader_from_dto` or declared as `class ArticleCard(ModelReader[Article])`.
+    """
+    if not (isinstance(reader, type) and issubclass(reader, ModelReader)):
+        return None
+    for cls in reader.__mro__:
+        binding = cls.__dict__.get("__pydantic_generic_metadata__") or {}
+        if binding.get("origin") is ModelReader and binding.get("args"):
+            return binding["args"][0]
+    return None
+
+
 def nested_reader_refusal(
     model: type[Model], relation: str, reader: object, *, optional: bool, where: str
 ) -> str | None:
@@ -594,20 +609,16 @@ def nested_reader_refusal(
     target_name = _target_name(forward)
     nullable = _key_is_nullable(model, forward)
     none = " | None" if nullable else ""
-    record = (
-        reader.__dict__.get("__ferro_dto__")
-        if isinstance(reader, type) and issubclass(reader, ModelReader)
-        else None
-    )
-    if record is None or target is None or record.model is not target:
+    if target is None or _bound_model(reader) is not target:
         shown = getattr(reader, "__name__", repr(reader))
         return (
             f"{where} nests {shown} as {row}, which is not a reader of "
             f"{target_name}, the model {row} reaches. Write "
             f"`{relation}: <a reader of {target_name}>{none}`."
         )
-    name = cast("type[ModelReader[Any]]", reader).__name__
-    if record.nested:
+    nested_reader = cast("type[ModelReader[Any]]", reader)
+    name = nested_reader.__name__
+    if nested_reader.__ferro_nested__:
         return (
             f"{where} nests {name} as {row}, which itself nests: nesting is one "
             f"level deep. Write `{relation}: <a reader of {target_name} without "
