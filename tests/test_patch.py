@@ -16,7 +16,7 @@ is never validated. A refusal leaves the instance as it was.
 import re
 from enum import StrEnum
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 
@@ -1265,6 +1265,72 @@ def test_a_refused_change_by_model_post_init_names_it_a_post_init_hook():
     assert (row.id, row.title) == (1, "Old")
 
 
+# A column patch() never validated can only have been changed by something
+# that reaches every column, so the column's own validator is never named.
+def test_a_refused_carried_column_never_names_its_own_validator():
+    from pydantic import field_validator
+
+    class DerivedCode(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        code: str = Field(default="", frozen=True)
+
+        @model_validator(mode="before")
+        @classmethod
+        def _derive(cls, data: Any) -> Any:
+            return {**data, "code": str(data.get("title", ""))}
+
+        @field_validator("code")
+        @classmethod
+        def _upper(cls, value: str) -> str:
+            return value.upper()
+
+    row = DerivedCode.model_construct(id=1, title="old", code="OLD")
+
+    with pytest.raises(TypeError) as refused:
+        row.patch({"title": "new"})
+
+    assert str(refused.value) == (
+        "patch() cannot keep DerivedCode.code, which the model validator "
+        "DerivedCode._derive changed: it is a frozen field, which keeps the value "
+        "the instance was built with. Change DerivedCode._derive to leave code as "
+        "it is."
+    )
+
+
+def test_a_refused_carried_column_names_a_hook_beside_a_validator():
+    from pydantic import field_validator
+
+    class HookedKey(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+
+        @model_validator(mode="after")
+        def _check(self) -> "HookedKey":
+            return self
+
+        @field_validator("id")
+        @classmethod
+        def _keep(cls, value: int | None) -> int | None:
+            return value
+
+        def model_post_init(self, context: Any) -> None:
+            if self.title == "New":
+                self.__dict__["id"] = 99
+
+    row = HookedKey.model_construct(id=1, title="Old")
+
+    with pytest.raises(TypeError) as refused:
+        row.patch({"title": "New"})
+
+    assert str(refused.value) == (
+        "patch() cannot keep HookedKey.id, which one of: the model validator "
+        "HookedKey._check, the post-init hook HookedKey.model_post_init changed: "
+        "it is the primary key, which patch never changes. Change that validator "
+        "or hook to leave id as it is."
+    )
+
+
 def test_a_column_a_types_own_info_validator_changes_is_kept():
     from pydantic_core import core_schema
 
@@ -1286,6 +1352,32 @@ def test_a_column_a_types_own_info_validator_changes_is_kept():
 
     stored_tags: list[str] = []
     post = Post.model_construct(id=1, title="a", tags=stored_tags)
+
+    assert post.patch({"title": "b"}) == {"title", "tags"}
+    assert (post.tags, stored_tags) == (["edited"], [])
+
+
+def test_a_column_an_info_validator_in_a_shared_definition_changes_is_kept():
+    from pydantic import AfterValidator
+    from typing_extensions import TypeAliasType
+
+    def tag(value: str, info: Any) -> str:
+        info.data["tags"].append("edited")
+        return value
+
+    # Two fields share the alias, so Pydantic keeps its validator in a definition.
+    Tagged = TypeAliasType("Tagged", Annotated[str, AfterValidator(tag)])
+
+    class SharedTagPost(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        tags: list[str] = Field(default_factory=list)
+        title: Tagged = ""
+        subtitle: Tagged = ""
+
+    stored_tags: list[str] = []
+    post = SharedTagPost.model_construct(
+        id=1, title="a", subtitle="s", tags=stored_tags
+    )
 
     assert post.patch({"title": "b"}) == {"title", "tags"}
     assert (post.tags, stored_tags) == (["edited"], [])

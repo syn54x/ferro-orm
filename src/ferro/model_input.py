@@ -402,9 +402,11 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
                 [`Model.patch`][ferro.Model.patch] raises, with a note naming
                 the framework hook that answers it.
             TypeError: The body is a write body, `row` is not a row of the
-                DTO's model, `patch` refused a sent name, or a validator
+                DTO's model, `patch` refused a sent name, a validator
                 changed a column `patch` never writes (the primary key, a
-                generated column or a frozen field).
+                generated column or a frozen field), or a `before` model
+                validator returned something other than the row as a dict
+                holding every sent field.
         """
         cls = type(self)
         if cls.dto_kind == "write":
@@ -781,7 +783,7 @@ def _server_message(
     have, the field's default. The stored row is never a source: an update
     validates no stored value it leaves.
     """
-    from ._patch import candidates, changers, who_changed
+    from ._patch import blame
 
     cls = type(body)
     model_cls = cls.dto_model
@@ -790,7 +792,6 @@ def _server_message(
     sources: dict[str, list[str]] = {"server": [], "built": []}
     derived: dict[str, list[str]] = {}
     fixes: dict[str, str] = {}
-    found = None
     whole = False
     for refused in servers:
         loc = refused["loc"]
@@ -806,28 +807,20 @@ def _server_message(
         ):
             sources["server"].append(key)
         else:
-            if found is None:
-                found = changers(model_cls, reader=_REFUSAL_READER, fix=_REFUSAL_FIX)
-            name = _field_named(model_cls, key)
-            could = candidates(found, "before", name)
-            # Only a create fills an unsent column with its default.
-            default = (
-                _validated_default(model_cls, name) if cls.dto_kind == "write" else None
+            name = next(
+                (
+                    f
+                    for f in model_cls.model_fields
+                    if key in _keys(_paths(model_cls, f))
+                ),
+                key,
             )
-            if default is not None and could:
-                listed = ", ".join(
-                    [f"the {default} of {model}.{name}"]
-                    + [who_changed([changer])[0] for changer in could]
-                )
-                how, change = f"from one of: {listed}", "Change that one"
-            elif default is not None:
-                source = f"{model}.{name}'s {default}"
-                how, change = f"from {source}", f"Change {source}"
-            else:
-                who, change = who_changed(could)
-                how = f"set by {who}"
-            derived.setdefault(how, []).append(key)
-            fixes[how] = change
+            # Only a create fills an unsent column with its default.
+            who, change = blame(
+                model_cls, "refused", name, create=cls.dto_kind == "write"
+            )
+            derived.setdefault(who, []).append(key)
+            fixes[who] = change
     parts = [
         f"{model} refused values the client did not send, so Ferro answers this as "
         f"a server error rather than show them to the client in a {client_status}."
@@ -854,55 +847,13 @@ def _server_message(
                 "The row was refused as a whole, and the code that built the body "
                 f"gave its values: fix the values passed to {cls.__name__}()."
             )
-    for how, keys in derived.items():
+    for who, keys in derived.items():
         unique = list(dict.fromkeys(keys))
-        verb = (
-            "came" if how.startswith("from ") else "were" if len(unique) > 1 else "was"
-        )
         parts.append(
-            f"{_values_at(unique)} {verb} {how}. "
-            f"{fixes[how]} so it gives {', '.join(unique)} a value {model} accepts."
+            f"{_values_at(unique)} came from {who}. "
+            f"{fixes[who]} so it gives {', '.join(unique)} a value {model} accepts."
         )
     return " ".join(parts)
-
-
-_REFUSAL_READER = "A model input's server refusal"
-_REFUSAL_FIX = (
-    "declare the request body as a Pydantic class of your own and build the row "
-    "from its values with the model's constructor"
-)
-
-
-def _validated_default(model_cls: type[Any], name: str) -> str | None:
-    """The default of field `name` the model validates: `"default"`, `"default_factory"` or `None`.
-
-    A default the model does not validate cannot be the value it refused.
-    """
-    field = model_cls.model_fields.get(name)
-    if field is None or field.is_required():
-        return None
-    validates = field.validate_default
-    if validates is None:
-        validates = model_cls.model_config.get("validate_default", False)
-    if not validates:
-        return None
-    return "default_factory" if field.default_factory is not None else "default"
-
-
-def _field_named(model_cls: type[Any], key: str) -> str:
-    """The field a refusal's key names: the key itself, or the field it is an alias of."""
-    if key in model_cls.model_fields:
-        return key
-    for name, field in model_cls.model_fields.items():
-        alias = (
-            field.validation_alias
-            if field.validation_alias is not None
-            else field.alias
-        )
-        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
-        if key in choices:
-            return name
-    return key
 
 
 def _values_at(keys: list[str]) -> str:

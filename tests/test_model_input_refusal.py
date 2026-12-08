@@ -216,7 +216,7 @@ HEAD = (
     "server error rather than show them to the client in a {status}."
 )
 DERIVED = (
-    " The value at slug was set by the model validator "
+    " The value at slug came from the model validator "
     "RefusalPage._slug_from_title. Change RefusalPage._slug_from_title so it "
     "gives slug a value RefusalPage accepts."
 )
@@ -439,7 +439,7 @@ def test_a_derived_column_names_only_the_users_own_candidates():
     assert refusal == ServerRefusal(
         body=body,
         message=HEAD.format(model="RefusalWrappedPage", status=422)
-        + " The value at slug was set by the model validator "
+        + " The value at slug came from the model validator "
         "RefusalWrappedPage._slug_from_title. Change "
         "RefusalWrappedPage._slug_from_title so it gives slug a value "
         "RefusalWrappedPage accepts.",
@@ -549,8 +549,8 @@ class RefusalLambdaMemoCreate(ModelInput[RefusalLambdaMemo]):
         (
             RefusalLambdaMemoCreate,
             "rank",
-            "the default of RefusalLambdaMemo.rank, the validator on "
-            "RefusalLambdaMemo.title",
+            "the default of RefusalLambdaMemo.rank, a validator in "
+            "RefusalLambdaMemo's schema",
         ),
     ],
     ids=["default-and-model-validator", "default-and-anonymous-validator"],
@@ -567,16 +567,213 @@ def test_a_validated_default_is_listed_beside_the_validators(form, key, listed):
     )
 
 
-def test_an_anonymous_validator_is_named_by_the_field_it_sits_on():
-    from ferro._patch import changers, who_changed
+def _titled(value: str, info: ValidationInfo) -> str:
+    return value
 
-    found = changers(RefusalLambdaMemo, reader="r", fix="f")
-    assert [changer.name for changer in found] == [
-        "the validator on RefusalLambdaMemo.title"
-    ]
-    assert who_changed(found) == (
-        "the validator on RefusalLambdaMemo.title",
-        "Change the validator on RefusalLambdaMemo.title",
+
+InfoTitle = Annotated[str, ferro.AfterValidator(_titled, skip_on_load=True)]
+
+
+class RefusalBlamePage(Model):
+    """A code a model validator derives, beside a validator on the code itself."""
+
+    __ferro_table__ = "model_input_refusal_blame_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default="", max_length=5)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _code_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "code": str(data["title"])}
+        return data
+
+    @field_validator("code")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        return value.lower()
+
+
+class RefusalBlamePageCreate(ModelInput[RefusalBlamePage]):
+    title: str
+
+
+class RefusalInfoWrappedPage(Model):
+    """A code a model validator derives, beside a wrapped validator that reads `info`."""
+
+    __ferro_table__ = "model_input_refusal_info_wrapped_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: InfoTitle
+    code: str = Field(default="", max_length=5)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _code_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "code": str(data["title"])}
+        return data
+
+
+class RefusalInfoWrappedPageCreate(ModelInput[RefusalInfoWrappedPage]):
+    title: InfoTitle
+
+
+class RefusalSlugged(Model):
+    """A constrained column beside a validator, which Pydantic runs as functions."""
+
+    __ferro_table__ = "model_input_refusal_slugged"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    slug: Annotated[str, AfterValidator(str.strip), Field(max_length=5)] = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _slug(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "slug": str(data["title"])}
+        return data
+
+
+class RefusalSluggedCreate(ModelInput[RefusalSlugged]):
+    title: str
+
+
+class RefusalAliasedPage(Model):
+    """A code the model reads at an alias, which a model validator derives."""
+
+    __ferro_table__ = "model_input_refusal_aliased_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default="", max_length=5, validation_alias="codeKey")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _code_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "codeKey": str(data["title"])}
+        return data
+
+    @field_validator("code")
+    @classmethod
+    def _lower(cls, value: str) -> str:
+        return value.lower()
+
+
+class RefusalAliasedPageCreate(ModelInput[RefusalAliasedPage]):
+    title: str
+
+
+# Only what the user declared is named; anything else is said in words.
+@pytest.mark.parametrize(
+    ("form", "key", "who", "change"),
+    [
+        (
+            RefusalBlamePageCreate,
+            "code",
+            "one of: the model validator RefusalBlamePage._code_from_title, the "
+            "validator RefusalBlamePage._lower",
+            "Change that validator",
+        ),
+        (
+            RefusalInfoWrappedPageCreate,
+            "code",
+            "one of: the model validator RefusalInfoWrappedPage._code_from_title, "
+            "the validator _titled on RefusalInfoWrappedPage.title",
+            "Change that validator",
+        ),
+        (
+            RefusalSluggedCreate,
+            "slug",
+            "one of: the model validator RefusalSlugged._slug, a validator in "
+            "RefusalSlugged's schema",
+            "Change that validator",
+        ),
+        (
+            RefusalAliasedPageCreate,
+            "codeKey",
+            "one of: the model validator RefusalAliasedPage._code_from_title, the "
+            "validator RefusalAliasedPage._lower",
+            "Change that validator",
+        ),
+    ],
+    ids=["several", "wrapped-reads-info", "constrained-annotated", "aliased"],
+)
+def test_a_derived_column_names_what_the_user_declared(form, key, who, change):
+    body = _sent(form, {"title": "A Long Title"})
+    refusal = classify_refusal(_refusal(lambda: body.create_instance()), 422)
+    model = form.dto_model.__name__
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model=model, status=422)
+        + f" The value at {key} came from {who}. {change} so it gives {key} a "
+        f"value {model} accepts.",
+    )
+    assert "partial" not in refusal.message
+    assert " at 0x" not in refusal.message
+
+
+class RefusalDefaultedPage(Model):
+    """A code with a validated default, which a model validator derives."""
+
+    __ferro_table__ = "model_input_refusal_defaulted_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default="", max_length=5, validate_default=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _code_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "code": str(data["title"])}
+        return data
+
+
+class RefusalDefaultedPageCreate(ModelInput[RefusalDefaultedPage]):
+    title: str
+
+
+class RefusalDefaultedPageEdit(ModelUpdate[RefusalDefaultedPage]):
+    title: str
+
+
+# Only a create fills an unsent column with its default, so an update never names it.
+@pytest.mark.parametrize(
+    ("form", "who", "change"),
+    [
+        (
+            RefusalDefaultedPageCreate,
+            "one of: the default of RefusalDefaultedPage.code, the model validator "
+            "RefusalDefaultedPage._code_from_title",
+            "Change that one",
+        ),
+        (
+            RefusalDefaultedPageEdit,
+            "the model validator RefusalDefaultedPage._code_from_title",
+            "Change RefusalDefaultedPage._code_from_title",
+        ),
+    ],
+    ids=["create", "update"],
+)
+def test_a_validated_default_is_a_candidate_on_a_create_only(form, who, change):
+    body = _sent(form, {"title": "A Long Title"})
+    if form is RefusalDefaultedPageCreate:
+        error = _refusal(lambda: body.create_instance())
+    else:
+        error = _refusal(
+            lambda: body.update_instance(RefusalDefaultedPage(id=1, title="t"))
+        )
+    refusal = classify_refusal(error, 422)
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model="RefusalDefaultedPage", status=422)
+        + f" The value at code came from {who}. {change} so it gives code a value "
+        "RefusalDefaultedPage accepts.",
     )
 
 

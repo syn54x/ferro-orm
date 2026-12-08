@@ -887,7 +887,7 @@ def test_a_column_a_model_validator_derives_is_a_server_error_naming_it(method, 
     assert str(raised) == (
         "RestPage refused values the client did not send, so Ferro answers this as "
         "a server error rather than show them to the client in a 422. The value at "
-        "slug was set by the model validator RestPage._slug_from_title. Change "
+        "slug came from the model validator RestPage._slug_from_title. Change "
         "RestPage._slug_from_title so it gives slug a value RestPage accepts."
     )
 
