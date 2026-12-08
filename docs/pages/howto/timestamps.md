@@ -46,7 +46,7 @@ A save with `only=` writes only the columns it names, so the mixin adds `updated
 --8<-- "docs/examples/timestamps.py:partial"
 ```
 
-The row read back holds the new text and a later `updated_at`. A partial save that names only the primary key, `save(only={"id"})`, writes the stamp alone; without the mixin, `Model.save` writes nothing for that call, because the key is never written. If you pass `exclude={"updated_at"}`, the row keeps its old stamp, because you named the column not to write; the instance still holds the mixin's new value until you refresh it. [Partial updates with `only=` and `exclude=`](../guide/mutations.md#partial-updates-with-only-and-exclude) gives the rules for both keywords.
+The row read back holds the new text and a later `updated_at`. A save that writes nothing, `save(only=set())` or `save(only={"id"})` (the primary key is never written), sends no statement, and the mixin leaves `updated_at` as it was: it asks [`save_writes_nothing`][ferro.save_writes_nothing] before it stamps. An update route that saves `only=body.update_instance(row)` therefore answers an empty body with the row and the instance unchanged. If you pass `exclude={"updated_at"}`, the row keeps its old stamp, because you named the column not to write; the instance still holds the mixin's new value until you refresh it. [Partial updates with `only=` and `exclude=`](../guide/mutations.md#partial-updates-with-only-and-exclude) gives the rules for both keywords.
 
 ## Batch updates
 

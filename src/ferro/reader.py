@@ -45,7 +45,6 @@ from .dto import (
     _target_name,
     declared_class_dto,
     dto_record,
-    mark_declared_class,
     refuse_declared_fields,
 )
 from .exceptions import ModelDoesNotExist
@@ -89,9 +88,13 @@ class _ModelReaderMeta(ModelMetaclass, DtoClassMeta):
             name, bases, namespace, sys._getframe(1).f_locals, settings=kwargs
         )
 
-    if (
-        not TYPE_CHECKING
-    ):  # as Pydantic's own, so a type checker reads no attribute as Any
+    @property
+    def dto_model(cls: type[ModelReader[M]]) -> type[M]:
+        """The model whose table the reader reads."""
+        return cast("type[M]", dto_record(cls).model)
+
+    # As Pydantic's own, hidden so a type checker reads no attribute as Any.
+    if not TYPE_CHECKING:
 
         def __getattr__(cls, item: str) -> Any:
             # Pydantic's fallback would replace the refusal a dto_* fact raises on a base.
@@ -779,7 +782,6 @@ def _declared_reader(
     # Python 3.13+ records the class line, which `inspect.getsource` reads.
     if "__firstlineno__" in namespace:
         type.__setattr__(built, "__firstlineno__", namespace["__firstlineno__"])
-    mark_declared_class(built)
     return built
 
 

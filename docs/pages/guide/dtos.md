@@ -421,7 +421,7 @@ SET "summary" = ?, "is_draft" = ?
 WHERE "id" = ?;
 ```
 
-The `UPDATE` sets `summary` and `is_draft` and leaves `title` alone. `update_instance(row)` applies the body through the row's [`patch()`](mutations.md#partial-updates-from-a-mapping-with-patch), so only the sent columns are validated and written. An empty body sends no columns, so `update_instance(row)` returns an empty set and the save sends no statement. A `null` for `summary` clears it, since the column stores `NULL`. A `null` for `title` is refused, since the column does not:
+The `UPDATE` sets `summary` and `is_draft` and leaves `title` alone. `update_instance(row)` applies the body through the row's [`patch()`](mutations.md#partial-updates-from-a-mapping-with-patch), so each sent column is validated once and written. A column a validator changes, such as a `slug` a model validator derives from `title`, is applied with the sent ones; [Partial updates from a mapping](mutations.md#partial-updates-from-a-mapping-with-patch) shows it. An empty body sends no columns, so `update_instance(row)` returns an empty set and the save sends no statement. A `null` for `summary` clears it, since the column stores `NULL`. A `null` for `title` is refused, since the column does not:
 
 ```python
 --8<-- "docs/examples/dtos.py:null-title"

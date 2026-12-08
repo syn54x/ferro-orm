@@ -6,6 +6,7 @@ Checked by tests/test_static_contracts.py with `ty check`; never run.
 from typing import Any, assert_type
 
 from ferro import Field, Model, ModelReader, Read, create_dto
+from ferro.dto import DtoKind
 
 
 class Article(Model):
@@ -16,6 +17,7 @@ class Article(Model):
 def facts(reader: type[ModelReader[Article]]) -> None:
     assert_type(reader.dto_columns, tuple[str, ...])
     assert_type(reader.dto_name, str)
+    assert_type(reader.dto_kind, DtoKind)
 
 
 made = create_dto(

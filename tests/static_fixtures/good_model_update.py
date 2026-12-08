@@ -4,7 +4,7 @@ Its constructor is untyped, `(**values: Any)`, since a partial body is the
 usual one. Checked by tests/test_static_contracts.py with `ty check`; never run.
 """
 
-from typing import assert_type
+from typing import Literal, assert_type
 
 from ferro import Field, Model, ModelUpdate
 
@@ -27,3 +27,5 @@ assert_type(ArticleEdit(title="x"), ArticleEdit)
 body = ArticleEdit(title="x")
 assert_type(body.update_instance(row), frozenset[str])
 assert_type(ArticleEdit.dto_columns, tuple[str, ...])
+assert_type(ArticleEdit.dto_kind, Literal["write", "update"])
+assert_type(ArticleEdit.dto_model, type[Model])

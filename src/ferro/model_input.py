@@ -30,6 +30,7 @@ from typing import (
     Literal,
     NoReturn,
     TypeVar,
+    cast,
     dataclass_transform,
     get_args,
     get_origin,
@@ -43,7 +44,6 @@ from .dto import (
     DtoClassMeta,
     declared_class_dto,
     dto_record,
-    mark_declared_class,
     refuse_declared_fields,
 )
 
@@ -111,7 +111,6 @@ class _ModelBodyMeta(abc.ABCMeta, DtoClassMeta):
         if dto is None and kind is None:
             # a base of the forms, or a form itself
             return super().__new__(mcs, name, bases, namespace, **kwargs)
-        declared = dto is None
         if dto is None:
             assert kind is not None
             form = next((b for b in bases if b in _FORMS), None)
@@ -154,9 +153,12 @@ class _ModelBodyMeta(abc.ABCMeta, DtoClassMeta):
             "__ferro_keys__",
             SchemaValidator(_keys_schema(accepted), core_schema.CoreConfig(title=name)),
         )
-        if declared:
-            mark_declared_class(cls)
         return cls
+
+    @property
+    def dto_kind(cls) -> Literal["write", "update"]:
+        """`"write"` for a body that makes a row, `"update"` for one that changes it."""
+        return cast('Literal["write", "update"]', dto_record(cls).kind)
 
 
 def _keys_schema(accepted: Mapping[str, tuple[str, ...]]) -> core_schema.CoreSchema:

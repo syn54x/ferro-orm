@@ -116,7 +116,7 @@ A DTO listing the columns a client may send to make a row. It may list the key, 
 _Avoid_: Create DTO, input schema
 
 **Update DTO**:
-A DTO listing the columns a client may change on a saved row: a column left out is unchanged, and `null` clears a nullable one. It never lists the key, a frozen column or a generated column. It resolves to a model input.
+A DTO listing the columns a client may change on a saved row: a column left out is unchanged unless a validator changes it, which then goes with the sent ones, and `null` clears a nullable one. It never lists the key, a frozen column or a generated column. It resolves to a model input.
 _Avoid_: Patch DTO, partial model
 
 **Model reader**:

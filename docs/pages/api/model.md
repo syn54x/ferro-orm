@@ -14,6 +14,12 @@ description: "API reference for Model, the base class every Ferro model inherits
 
 ::: ferro.ModelConnection
 
+## A save that writes nothing
+
+`save(only=...)` with no column to write, an empty set or only the primary key, sends no statement. Code that changes a column on every save, such as the [timestamps mixin](../howto/timestamps.md), asks first so it leaves the instance alone.
+
+::: ferro.save_writes_nothing
+
 ## Table-level declarations
 
 A model declares its table checks in `__ferro_checks__` and its row security in `__ferro_rls__`; see [Table checks](../guide/models-and-fields.md#table-checks) and [Using with Postgres RLS](../guide/row-level-security.md).
