@@ -101,9 +101,14 @@ questions they answer need opposite errors:
   overridden `model_post_init`, and on a create the column's validated
   default. Any other function, such as the `functools.partial` Pydantic
   runs for `Field(max_length=5)` beside an `AfterValidator`, is "a
-  validator in the model's schema", never a repr. A column patch never
-  validated is put down only to what reaches every column, never to its
-  own field validator.
+  validator in the model's schema", never a repr. On a patch, `blame` is
+  given the sent names: `patch()` validates only the sent fields, so a
+  column it carried is put down to a model validator, the post-init hook,
+  or a validator that reads `info` on a sent field. The carried column's
+  own validators, with or without `info`, and those of any other unsent
+  field never ran, so none is named. A server refusal is different: every
+  field of the body was validated, so the refused column's own validators
+  count there too.
 
 On any other model the validators run over a deep copy of the stored row,
 so one that changes a value in place changes the copy and never the

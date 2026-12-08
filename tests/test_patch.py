@@ -1298,6 +1298,72 @@ def test_a_refused_carried_column_never_names_its_own_validator():
     )
 
 
+# patch() validates only the sent fields, so an info validator on the carried
+# column itself or on another unsent field never ran.
+@pytest.mark.parametrize("where", ["carried", "unsent"])
+def test_a_refused_carried_column_never_names_a_validator_that_did_not_run(where):
+    from pydantic import ValidationInfo, field_validator
+
+    class DerivedElsewhere(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        note: str = ""
+        code: str = Field(default="", frozen=True)
+
+        @model_validator(mode="before")
+        @classmethod
+        def _derive(cls, data: Any) -> Any:
+            return {**data, "code": str(data.get("title", ""))}
+
+        @field_validator("code" if where == "carried" else "note")
+        @classmethod
+        def _peek(cls, value: str, info: ValidationInfo) -> str:
+            return value
+
+    row = DerivedElsewhere.model_construct(id=1, title="old", note="n", code="old")
+
+    with pytest.raises(TypeError) as refused:
+        row.patch({"title": "new"})
+
+    assert str(refused.value) == (
+        "patch() cannot keep DerivedElsewhere.code, which the model validator "
+        "DerivedElsewhere._derive changed: it is a frozen field, which keeps the "
+        "value the instance was built with. Change DerivedElsewhere._derive to "
+        "leave code as it is."
+    )
+
+
+def test_a_refused_carried_column_names_a_sent_fields_info_validator():
+    from pydantic import ValidationInfo, field_validator
+
+    class DerivedBySent(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        code: str = Field(default="", frozen=True)
+
+        @model_validator(mode="before")
+        @classmethod
+        def _derive(cls, data: Any) -> Any:
+            return {**data, "code": str(data.get("title", ""))}
+
+        @field_validator("title")
+        @classmethod
+        def _peek(cls, value: str, info: ValidationInfo) -> str:
+            return value
+
+    row = DerivedBySent.model_construct(id=1, title="old", code="old")
+
+    with pytest.raises(TypeError) as refused:
+        row.patch({"title": "new"})
+
+    assert str(refused.value) == (
+        "patch() cannot keep DerivedBySent.code, which one of: the model validator "
+        "DerivedBySent._derive, the validator DerivedBySent._peek changed: it is a "
+        "frozen field, which keeps the value the instance was built with. Change "
+        "that validator to leave code as it is."
+    )
+
+
 def test_a_refused_carried_column_names_a_hook_beside_a_validator():
     from pydantic import field_validator
 

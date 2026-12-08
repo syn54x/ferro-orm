@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import copy
 import functools
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, get_args
 
 from pydantic import ValidationError
@@ -145,7 +145,7 @@ def validate_patch(
         elif copies:
             value = validated.__dict__.get(name, _ABSENT)
             if value is not _ABSENT and not _same(value, stored.get(name, _ABSENT)):
-                _refuse_carried(model_cls, name, "after")
+                _refuse_carried(model_cls, name, "after", sent)
                 changed[name] = value
     return changed
 
@@ -176,13 +176,16 @@ def never_written(model_cls: type[Model], name: str) -> str | None:
 
 
 def _refuse_carried(
-    model_cls: type[Model], name: str, phase: Literal["before", "after"]
+    model_cls: type[Model],
+    name: str,
+    phase: Literal["before", "after"],
+    sent: Iterable[str],
 ) -> None:
     """Refuse an unsent column a validator changed in a patch, when patch never writes it."""
     reason = never_written(model_cls, name)
     if reason is None:
         return
-    who, change = blame(model_cls, phase, name)
+    who, change = blame(model_cls, phase, name, sent=frozenset(sent))
     raise TypeError(
         f"patch() cannot keep {model_cls.__name__}.{name}, which {who} changed: it "
         f"is {reason}. {change} to leave {name} as it is."
@@ -237,6 +240,7 @@ def blame(
     column: str | None = None,
     *,
     create: bool = False,
+    sent: frozenset[str] = frozenset(),
 ) -> Blame:
     """Name what could have changed a value, none as certain, and only what the user declared.
 
@@ -254,6 +258,9 @@ def blame(
             which only a model validator hands on.
         create: Whether the row is a new one, which fills an unsent column
             with its default. Defaults to an existing row.
+        sent: The fields a patch sent, for `"before"` and `"after"`: patch()
+            validates only those, so a field validator elsewhere never ran.
+            Defaults to none.
 
     Returns:
         Who changed it, and the sentence that starts the fix.
@@ -300,8 +307,12 @@ def blame(
                 anonymous = True
     for field, schema in node["fields"].items() if column is not None else ():
         for function, reads_info in _functions(schema, definitions):
-            # A column patch() never validated was changed by something that reaches every column.
-            if not (reads_info or (phase == "refused" and field == column)):
+            if phase == "refused":
+                # Every field of the body was validated, the refused one included.
+                if not (reads_info or field == column):
+                    continue
+            elif not (reads_info and field in sent):
+                # patch() validated only the sent fields; one reading `info` reaches the rest.
                 continue
             raw = _raw(function)
             user = wrapped(function)
@@ -524,7 +535,7 @@ def _build(
                 # or changed the held copy of its stored one in place.
                 if name not in data or _same(data[name], stored.get(name, _ABSENT)):
                     continue
-                _refuse_carried(model_cls, name, "before")
+                _refuse_carried(model_cls, name, "before", sent)
             try:
                 row, _, _ = fields.validate_assignment(
                     row, name, data[name], context=info.context
