@@ -294,3 +294,36 @@ def test_a_server_value_under_an_alias_never_reaches_a_422(sent):
     assert response.status_code == 422, response.text
     assert [error["input"] for error in response.json()["detail"]] == [sent]
     assert "ownerId" not in response.text and "owner_id" not in response.text
+
+
+def test_the_body_is_the_dtos_component_and_nested_input_definitions_are_apart():
+    document = _app().openapi()
+    schemas = document["components"]["schemas"]
+    content = document["paths"]["/articles"]["post"]["requestBody"]["content"]
+    assert content["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ArticleCreate"
+    }
+    create = schemas["ArticleCreate"]
+    assert list(create["properties"]) == ["title", "body", "card", "pet"]
+    assert create["required"] == ["title"]
+    assert create["properties"]["card"]["anyOf"] == [
+        {"$ref": "#/components/schemas/Card-In"},
+        {"type": "null"},
+    ]
+    for name in ("Card-In", "Cat-In", "Dog-In"):
+        assert schemas[name]["title"] == name
+    # The input keeps the field the response excludes; the response keeps its name.
+    assert "cvv" in schemas["Card-In"]["properties"]
+    assert schemas["Card-Output"]["title"] == "Card"
+    assert "cvv" not in schemas["Card-Output"]["properties"]
+    pet = create["properties"]["pet"]["anyOf"][0]
+    assert pet["oneOf"] == [
+        {"$ref": "#/components/schemas/Cat-In"},
+        {"$ref": "#/components/schemas/Dog-In"},
+    ]
+    assert pet["discriminator"]["mapping"] == {
+        "cat": "#/components/schemas/Cat-In",
+        "dog": "#/components/schemas/Dog-In",
+    }
+    assert "$defs" not in json.dumps(document)
+    assert not {"Card-Input", "Cat", "Dog"} & set(schemas)
