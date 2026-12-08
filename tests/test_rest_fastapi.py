@@ -42,7 +42,6 @@ from pydantic import Field as PydanticField
 
 import ferro
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
-from ferro.model_input import sent_key
 from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
@@ -643,32 +642,6 @@ async def test_an_empty_update_body_answers_200_and_leaves_the_row(db_url):
         assert (kept.title, kept.rank) == ("kept", 1)
 
 
-class ArticleRanked(ModelInput[RestArticle]):
-    title: str
-    rank: int
-
-
-@pytest.mark.parametrize(
-    ("dto", "sent", "name", "key"),
-    [
-        # create_instance names a field by the key the model read: its alias.
-        (ArticleRanked, {"rankNo": -5}, "rankNo", "rankNo"),
-        # update_instance names it by the field's name.
-        (ArticleEdit, {"rankNo": -5}, "rank", "rankNo"),
-        (ArticleEdit, {"title": 5}, "title", "title"),
-        # A field the client did not send, or a place that is no field.
-        (ArticleRanked, {"title": "t"}, "rankNo", None),
-        (ArticleEdit, {"title": "t"}, "rank", None),
-        (ArticleRanked, {"title": "t"}, "owner_id", None),
-        (ArticleEdit, {"title": "t"}, 0, None),
-    ],
-)
-def test_sent_key_names_the_key_the_client_sent_for_a_refused_field(
-    dto, sent, name, key
-):
-    assert sent_key(dto, sent, name) == key
-
-
 def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullability():
     document = _app(extra=_edits).openapi()
     content = document["paths"]["/articles/{pk}"]["patch"]["requestBody"]["content"]
@@ -823,6 +796,7 @@ class RestPage(Model):
     id: int | None = Field(default=None, primary_key=True)
     title: str
     slug: str = Field(default="", max_length=10)
+    owner_id: int = 0
 
     @model_validator(mode="before")
     @classmethod
@@ -830,6 +804,12 @@ class RestPage(Model):
         if isinstance(data, dict) and "title" in data:
             return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
         return data
+
+    @model_validator(mode="after")
+    def _not_bad(self) -> "RestPage":
+        if self.title == "bad":
+            raise ValueError("title is bad")
+        return self
 
 
 class RestPageCreate(ModelInput[RestPage]):
@@ -840,15 +820,54 @@ class RestPageEdit(ModelUpdate[RestPage]):
     title: str
 
 
+class RestPageControl(BaseModel):
+    """A body FastAPI parses itself, refused as a whole as `RestPage` refuses one."""
+
+    title: str
+
+    @model_validator(mode="after")
+    def _not_bad(self) -> "RestPageControl":
+        if self.title == "bad":
+            raise ValueError("title is bad")
+        return self
+
+
 def _pages(app: FastAPI) -> None:
+    # Each update builds the row as a fetch returns it, so it needs no database.
     @app.post("/pages")
     async def create_page(body: RestPageCreate) -> None:
         body.create_instance()
 
+    @app.post("/pages/owned")
+    async def create_owned_page(body: RestPageCreate) -> None:
+        body.create_instance(owner_id=7)
+
+    @app.post("/pages/built")
+    async def create_built_page() -> None:
+        RestPageCreate(title="bad").create_instance()
+
     @app.patch("/pages/{pk}")
     async def update_page(pk: int, body: RestPageEdit) -> None:
-        # The row as a fetch returns it, so the request needs no database.
         body.update_instance(RestPage(id=pk, title="short"))
+
+    @app.patch("/pages/{pk}/built")
+    async def update_built_page(pk: int) -> None:
+        RestPageEdit(title="bad").update_instance(RestPage(id=pk, title="short"))
+
+    @app.post("/pages/control")
+    async def control_page(body: RestPageControl) -> None:
+        return None
+
+
+def _server_error(app: FastAPI, method: str, path: str, sent: Any) -> RuntimeError:
+    """The 500 a route answers, then the error behind it, which shows no value."""
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.request(method, path, json=sent)
+    assert response.status_code == 500
+    with TestClient(app) as client, pytest.raises(RuntimeError) as raised:
+        client.request(method, path, json=sent)
+    assert isinstance(raised.value.__cause__, ValidationError)
+    return raised.value
 
 
 # The client sent only the title; the model validator derived a slug the
@@ -858,17 +877,48 @@ def _pages(app: FastAPI) -> None:
 )
 def test_a_column_a_model_validator_derives_is_a_server_error_naming_it(method, path):
     app = _app(extra=_pages)
-    sent = {"title": "A Much Longer Title"}
     with TestClient(app, raise_server_exceptions=False) as client:
-        response = client.request(method, path, json=sent)
-    assert response.status_code == 500
+        response = client.request(method, path, json={"title": "A Much Longer Title"})
     assert "a-much-longer-title" not in response.text
-    with TestClient(app) as client, pytest.raises(RuntimeError) as raised:
-        client.request(method, path, json=sent)
-    assert str(raised.value) == (
+    raised = _server_error(app, method, path, {"title": "A Much Longer Title"})
+    assert str(raised) == (
         "RestPage refused values the client did not send, so Ferro answers this as "
         "a server error rather than show them to the client in a 422. The value at "
         "slug was set by the model validator RestPage._slug_from_title. Change "
         "RestPage._slug_from_title so it gives slug a value RestPage accepts."
     )
-    assert isinstance(raised.value.__cause__, ValidationError)
+
+
+# A refusal with no place is about the body as a whole: the client's 422 at the
+# body, as FastAPI answers its own body, when the body came from the request.
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/pages"), ("POST", "/pages/owned"), ("PATCH", "/pages/1")],
+    ids=["create", "create-with-server-values", "update"],
+)
+def test_a_refusal_of_the_body_as_a_whole_is_fastapis_own_422(method, path):
+    with TestClient(_app(extra=_pages)) as client:
+        response = client.request(method, path, json={"title": "bad"})
+        control = client.post("/pages/control", json={"title": "bad"})
+    assert response.status_code == control.status_code == 422, response.text
+    assert response.json() == control.json()
+    assert response.json()["detail"][0]["loc"] == ["body"]
+    assert response.json()["detail"][0]["input"] == {"title": "bad"}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "dto"),
+    [
+        ("POST", "/pages/built", "RestPageCreate"),
+        ("PATCH", "/pages/1/built", "RestPageEdit"),
+    ],
+    ids=["create", "update"],
+)
+def test_a_refusal_of_a_built_body_as_a_whole_is_a_server_error(method, path, dto):
+    raised = _server_error(_app(extra=_pages), method, path, None)
+    assert str(raised) == (
+        "RestPage refused values the client did not send, so Ferro answers this as "
+        "a server error rather than show them to the client in a 422. The row was "
+        "refused as a whole, and the code that built the body gave its values: fix "
+        f"the values passed to {dto}()."
+    )

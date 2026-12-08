@@ -179,35 +179,98 @@ def _refuse_carried(
 def changing_validators(
     model_cls: type[Model], phase: Literal["before", "after"]
 ) -> tuple[str, str]:
-    """Name the model validators that may have changed a column the caller did not set.
+    """Name what may have changed a column the caller did not set, as candidates.
+
+    Every candidate is named and none as certain: a single one gets the
+    definite wording, several are "one of".
 
     Args:
         model_cls: The model whose validators to name.
         phase: `"before"` for a change made to the input (a `before` or
-            `wrap` validator), `"after"` for one made to the built row (an
-            `after` or `wrap` validator).
+            `wrap` model validator, or a validator that receives `info`),
+            `"after"` for one made to the built row (an `after` or `wrap`
+            model validator, a validator that receives `info`, or
+            `model_post_init`).
 
     Returns:
         Who changed it, such as "the model validator Page._slug", and the
             sentence that starts the fix, such as "Change Page._slug".
     """
-    model = model_cls.__name__
-    # Only a message reads the decorators, to name the model validators
-    # that may have made the change.
-    modes = ("before", "wrap") if phase == "before" else ("after", "wrap")
-    names = [
-        f"{model}.{validator}"
-        for validator, decorator in model_cls.__pydantic_decorators__.model_validators.items()
-        if decorator.info.mode in modes
+    found = [
+        (name, model) for name, phases, model in _changers(model_cls) if phase in phases
     ]
+    names = [name for name, _ in found]
+    kind = "model validator" if all(model for _, model in found) else "validator"
     if len(names) == 1:
-        return f"the model validator {names[0]}", f"Change {names[0]}"
+        return f"the {kind} {names[0]}", f"Change {names[0]}"
     if names:
-        return (
-            f"one of the model validators {', '.join(names)}",
-            "Change that validator",
-        )
+        return f"one of the {kind}s {', '.join(names)}", "Change that validator"
     return "a validator", "Change the validator"
+
+
+_PHASES = {
+    "before": ("before",),
+    "after": ("after",),
+    "wrap": ("before", "after"),
+    "plain": ("before",),
+}
+"""The phases a model validator of each mode can change a column in."""
+
+
+def _changers(model_cls: type[Model]) -> list[tuple[str, tuple[str, ...], bool]]:
+    """Everything the model's validation runs that can change a column it was not sent.
+
+    Each is named by the model's own name for it where it has one, with the
+    phases it can change a column in and whether it is a model validator,
+    the model's own validators in the order it declares them. A model
+    validator can, as can `model_post_init` (the `model` node's
+    `post_init`) and any validator that receives `info`, whose `info.data`
+    holds the unsent values. A validator without `info` sees only its own
+    field's value. Read from the whole core schema, so a validator a type's
+    own `__get_pydantic_core_schema__` adds counts too.
+    """
+    _, _, path = fields_schema(
+        model_cls,
+        reader="patch()",
+        fix="patch the row by assigning its fields and saving it",
+    )
+    model = model_cls.__name__
+    decorators = model_cls.__pydantic_decorators__
+    declared = [
+        (name, decorator.func)
+        for group in (decorators.model_validators, decorators.field_validators)
+        for name, decorator in group.items()
+    ]
+    own = {
+        id(getattr(func, "__func__", func)): (index, f"{model}.{name}")
+        for index, (name, func) in enumerate(declared)
+    }
+
+    def named(function: Any) -> tuple[int, str]:
+        raw = getattr(function, "__func__", function)
+        return own.get(id(raw), (len(own), getattr(raw, "__qualname__", repr(raw))))
+
+    found: dict[str, tuple[int, tuple[str, ...], bool]] = {}
+    for node in path:
+        if node["type"] != "model":
+            index, name = named(node["function"]["function"])
+            mode = node["type"].removeprefix("function-")
+            found[name] = (index, _PHASES[mode], True)
+        elif node.get("post_init"):
+            found[f"{model}.{node['post_init']}"] = (len(own) + 1, ("after",), False)
+    pending: list[Any] = [model_cls.__pydantic_core_schema__]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            function = node.get("function")
+            if isinstance(function, dict) and function.get("type") == "with-info":
+                index, name = named(function["function"])
+                found.setdefault(name, (index, ("before", "after"), False))
+            pending.extend(node.values())
+        elif isinstance(node, (list, tuple)):
+            pending.extend(node)
+    ordered = sorted(found.items(), key=lambda item: (item[1][0], item[0]))
+    return [(name, phases, model) for name, (_, phases, model) in ordered]
 
 
 def fields_schema(
@@ -270,32 +333,8 @@ def _validator(model_cls: type[Model]) -> tuple[SchemaValidator, bool]:
 
 
 def _reaches_unsent(model_cls: type[Model]) -> bool:
-    """Whether anything the model's validation runs can change a column it was not sent.
-
-    A model validator can, as can `model_post_init` (the `model` node's
-    `post_init`) and any validator that receives `info`, whose `info.data`
-    holds the unsent stored values. A validator without `info` sees only
-    its own field's new value. Read from the whole core schema, so a
-    validator a type's own `__get_pydantic_core_schema__` adds counts too.
-    """
-    _, _, path = fields_schema(
-        model_cls,
-        reader="patch()",
-        fix="patch the row by assigning its fields and saving it",
-    )
-    if any(n["type"] != "model" or n.get("post_init") for n in path):
-        return True
-    pending: list[Any] = [model_cls.__pydantic_core_schema__]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            function = node.get("function")
-            if isinstance(function, dict) and function.get("type") == "with-info":
-                return True
-            pending.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            pending.extend(node)
-    return False
+    """Whether anything the model's validation runs can change a column it was not sent."""
+    return bool(_changers(model_cls))
 
 
 def _build(model_cls: type[Model]) -> SchemaValidator:

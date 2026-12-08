@@ -20,7 +20,7 @@ import abc
 import logging
 import sys
 import types
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -634,8 +634,9 @@ class ModelUpdate(_ModelBody[M]):
     body parameter or with `pydantic.TypeAdapter`, and
     [`update_instance`][ferro.ModelUpdate.update_instance] applies it to a
     fetched row through [`Model.patch`][ferro.Model.patch] and returns the
-    names sent. An update never lists the primary key, a frozen column or a
-    generated column.
+    columns it changed: the names sent, and any column a validator changed.
+    An update never lists the primary key, a frozen column or a generated
+    column.
 
     A key the body leaves out leaves its column unchanged, so the class's
     JSON schema requires nothing, gives no property a default, and admits
@@ -723,24 +724,13 @@ def refused_by_model_input(error: BaseException) -> _ModelBody[Any] | None:
     return marked if isinstance(marked, _ModelBody) else None
 
 
-def sent_key(
+def _sent_key(
     model_input: type[_ModelBody[Any]], sent: Mapping[str, Any], name: str | int
 ) -> str | None:
-    """Return the key the client sent for the field a refusal names, if it sent one.
+    """The key the client sent for the field a refusal names, if it sent one.
 
     `update_instance` names a field by its name; `create_instance` names it
     by the key the model read, its alias where it has one.
-
-    Args:
-        model_input: The class of the body `refused_by_model_input` returned
-            for the refusal.
-        sent: The body the client sent.
-        name: The first place in one of the refusal's errors.
-
-    Returns:
-        The key in `sent` the DTO took that field's value from; `None` when
-            the client sent none, so the value the model refused, if any,
-            came from the server.
     """
     accepted = model_input.__ferro_accepted__
     if model_input.dto_kind == "write" and name in sent:
@@ -750,77 +740,65 @@ def sent_key(
     return next((key for key in keys if key in sent), None)
 
 
-def as_sent(error: ErrorDetails, body: _ModelBody[Any]) -> ErrorDetails | None:
-    """Place one of the model's errors at the key the client sent, if it is the client's.
+def _as_sent(
+    error: ErrorDetails, body: _ModelBody[Any], sent: Mapping[str, Any]
+) -> ErrorDetails | None:
+    """One of the model's errors at the key the client sent, or `None` when it is not the client's.
 
     Only a body made by validation (a framework decoding a request, or
-    `pydantic.TypeAdapter` in a route) holds keys a client sent. A body built
-    by keyword in code holds the server's values, so every error on it is the
-    server's. On a validated body, the model validated the sent values merged
-    with the server values, so an error at a field the client did not send is
-    about a server value; a field the DTO lists that the client left out is
-    the client's missing field.
-
-    Args:
-        error: One error of the refusal `refused_by_model_input` recognised.
-        body: The refused body it returned.
-
-    Returns:
-        The error with its first place replaced by the key the client sent;
-            the error unchanged when it has no place or is a listed field the
-            client left out; `None` when it is about a server value.
+    `pydantic.TypeAdapter` in a route) holds keys a client sent; every error
+    on a body built by keyword in code is the server's. On a validated body,
+    an error with no place is about the body as a whole and the client's, a
+    field the DTO lists that the client left out is the client's missing
+    field, and an error at any other field the client did not send is about
+    a value the server gave.
     """
     if body._sent is None:
         return None
     loc = error["loc"]
     if not loc:
         return error
-    sent = {key: body[key] for key in body._sent}
-    key = sent_key(type(body), sent, loc[0])
+    key = _sent_key(type(body), sent, loc[0])
     if key is not None:
         return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
     listed = any(loc[0] in keys for keys in type(body).__ferro_accepted__.values())
     return error if error["type"] == "missing" and len(loc) == 1 and listed else None
 
 
-def server_values_refusal(
+def _server_message(
+    error: ValidationError,
     body: _ModelBody[Any],
-    servers: Iterable[ErrorDetails],
+    servers: list[ErrorDetails],
     client_status: int,
-    server_keys: Iterable[str] = (),
 ) -> str:
-    """Word the server error a refusal of values the client did not send is answered with.
+    """Word the server error for the refused values the client did not send.
 
-    Each refused key is put down to its source and given that source's fix:
-    a server value passed to `create_instance()` (a required column nobody
-    gave included), the code that built the body by keyword, or a model
-    validator that derived it from what the client sent. The stored row is
-    never a source: an update validates no stored value it leaves.
-
-    Args:
-        body: The refused body.
-        servers: The refusal's errors `as_sent` found to be about values the
-            client did not send.
-        client_status: The status the framework answers a client's refusal
-            with, which this one is not.
-        server_keys: The keys the server values passed to `create_instance()`
-            sit at. Defaults to none.
-
-    Returns:
-        The message naming the model, the first place of each error and the
-            fix for each source.
+    Each is put down to its source and given that source's fix: a server
+    value passed to `create_instance()` (a required column nobody gave
+    included), the code that built the body by keyword (the row as a whole
+    too, when the model refused it with no place), or a validator that
+    derived it from what the client sent. The stored row is never a source:
+    an update validates no stored value it leaves.
     """
     from ._patch import changing_validators
 
     cls = type(body)
     model = cls.dto_model.__name__
-    server = frozenset(server_keys)
+    server_keys = getattr(error, _SERVER_KEYS, frozenset())
     sources: dict[str, list[str]] = {"server": [], "built": [], "derived": []}
-    for error in servers:
-        key = str(error["loc"][0])
-        if body._sent is None and sent_key(cls, body, key) is not None:
+    whole = False
+    for refused in servers:
+        loc = refused["loc"]
+        if not loc:
+            # Only a body built in code has a refusal with no place that is not the client's.
+            whole = True
+            continue
+        key = str(loc[0])
+        if body._sent is None and _sent_key(cls, body, key) is not None:
             source = "built"
-        elif cls.dto_kind == "write" and (key in server or error["type"] == "missing"):
+        elif cls.dto_kind == "write" and (
+            key in server_keys or refused["type"] == "missing"
+        ):
             source = "server"
         else:
             source = "derived"
@@ -838,6 +816,11 @@ def server_values_refusal(
         parts.append(
             f"{_values_at(sources['built'])} came from the code that built the "
             f"body: fix the values passed to {cls.__name__}()."
+        )
+    if whole:
+        parts.append(
+            "The row was refused as a whole, and the code that built the body "
+            f"gave its values: fix the values passed to {cls.__name__}()."
         )
     if sources["derived"]:
         keys = list(dict.fromkeys(sources["derived"]))
@@ -891,7 +874,7 @@ class ServerRefusal:
     body: _ModelBody[Any]
     """The refused body."""
     message: str
-    """The server error's message, naming the model, the places and the fix."""
+    """The server error's message, naming the model, the places and the fix for each."""
 
 
 def classify_refusal(
@@ -899,8 +882,11 @@ def classify_refusal(
 ) -> ClientRefusal | ServerRefusal | None:
     """Decide whose error a model's refusal of a body is: the client's or the server's.
 
-    One error about a value the client did not send makes the whole refusal
-    the server's, so none of it is shown to the client.
+    An error is the client's when it sits at a key the client sent, at a
+    field the DTO lists that the client left out, or at no place on a body
+    made by validation. Any other is about a value the client did not send,
+    and one such error makes the whole refusal the server's, so none of it
+    is shown to the client.
 
     Args:
         error: Any exception.
@@ -908,21 +894,20 @@ def classify_refusal(
             with, which the server's message names.
 
     Returns:
-        A `ClientRefusal` when every error is about a value the client sent;
-            a `ServerRefusal` when any is not; `None` when `error` is no
-            model refusal of a body.
+        A `ClientRefusal` when every error is the client's; a
+            `ServerRefusal` when any is not, its message naming the fix for
+            each source of the values; `None` when `error` is no model
+            refusal of a body.
     """
     body = refused_by_model_input(error)
     if body is None or not isinstance(error, ValidationError):
         return None
+    sent = {key: body[key] for key in body._sent or ()}
     errors = error.errors(include_url=False)
-    placed = [as_sent(e, body) for e in errors]
+    placed = [_as_sent(e, body, sent) for e in errors]
     servers = [e for e, at in zip(errors, placed) if at is None]
     if servers:
-        server_keys = getattr(error, _SERVER_KEYS, frozenset())
-        message = server_values_refusal(body, servers, client_status, server_keys)
-        return ServerRefusal(body, message)
-    sent = {key: body[key] for key in body._sent or ()}
+        return ServerRefusal(body, _server_message(error, body, servers, client_status))
     return ClientRefusal(
         body,
         tuple(
