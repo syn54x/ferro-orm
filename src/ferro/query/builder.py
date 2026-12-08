@@ -371,13 +371,15 @@ class _ProjectedField(NamedTuple):
     projection). ``agg`` is the aggregate function applied to the source
     (``None`` = a plain column field); an aggregate field serializes as a v5
     ``expr`` — its traversal rides ``expr.path`` as hop facts, never the
-    field-level ``path``.
+    field-level ``path``. ``nested`` marks a nested reader's column, whose
+    numbered ``name`` is an internal alias and never an output field name.
     """
 
     name: str
     column: str
     path: tuple[str, ...]
     agg: str | None = None
+    nested: bool = False
 
     def dotted(self, row: str) -> str:
         """The selector expression this field came from, read from `row` (errors)."""
@@ -1785,9 +1787,11 @@ class ProjectedQuery(Query[T]):
         path = (relation,)
         new._projection = (
             *self._projection,
-            _ProjectedField(name=str(index), column=key, path=path),
+            _ProjectedField(name=str(index), column=key, path=path, nested=True),
             *(
-                _ProjectedField(name=f"{index}.{position}", column=column, path=path)
+                _ProjectedField(
+                    name=f"{index}.{position}", column=column, path=path, nested=True
+                )
                 for position, column in enumerate(columns)
             ),
         )
@@ -1830,7 +1834,9 @@ class ProjectedQuery(Query[T]):
         """Sort the records by an output field, a column or an aggregate.
 
         A string names an output field first and a column of the model
-        second, the way SQL's `ORDER BY` reads names. A lambda names a
+        second, the way SQL's `ORDER BY` reads names. On a reader that nests
+        another, `"author.name"` names the nested reader's column and sorts
+        as `lambda post: post.author.name` does. A lambda names a
         column, which may reach into a related model, or an aggregate that
         the projection returns, such as `lambda post: post.views.sum()`.
 
@@ -1871,40 +1877,41 @@ class ProjectedQuery(Query[T]):
             raise ValueError("direction must be 'asc' or 'desc'")
         nulls_norm = _normalize_order_by_nulls(nulls)
         has_aggregate = self._has_aggregate()
-        output_names = {f.name for f in self._projection}
+        # A nested reader's numbered aliases are internal: never sorted by name.
+        output_names = {f.name for f in self._projection if not f.nested}
 
         if isinstance(field, str):
             # Rule 1: output field names first (group keys and aggregates
-            # both sort by name), then root columns.
+            # both sort by name), then a nested reader's `relation.column`,
+            # which sorts as the lambda reaching it does, then root columns.
             if field in output_names:
                 return self._append_order_by(field, direction, (), nulls=nulls_norm)
-            try:
-                validate_query_column(self.model_cls, field)
-            except AttributeError as exc:
-                raise AttributeError(
-                    f"{exc.args[0]} On this projected query, output field "
-                    f"names also sort: {', '.join(sorted(output_names))}.",
-                    name=getattr(exc, "name", None),
-                    obj=getattr(exc, "obj", None),
-                ) from None
-            if has_aggregate and not self._is_group_key_source(field, ()):
-                raise ValueError(
-                    f"order_by({field!r}) on an aggregate projection must "
-                    "name a group key or an aggregate: it is neither an "
-                    "output field nor a group key's source column, so each "
-                    "group would answer with an arbitrary row's value. Sort "
-                    "by an output field name, or project the column as a "
-                    "group key."
-                )
-            return self._append_order_by(field, direction, (), nulls=nulls_norm)
-
-        if not callable(field):
+            row = _snake(self.model_cls.__name__)
+            relation, _, column = field.partition(".")
+            nested = getattr(self._record_cls, "__ferro_nested__", {})
+            if relation in nested and column.isidentifier():
+                proxy = QueryProxy(self.model_cls, root=row)
+                selected = getattr(getattr(proxy, relation), column)
+            else:
+                self._check_root_order_column(field, output_names, row)
+                if has_aggregate and not self._is_group_key_source(field, ()):
+                    raise ValueError(
+                        f"order_by({field!r}) on an aggregate projection must "
+                        "name a group key or an aggregate: it is neither an "
+                        "output field nor a group key's source column, so each "
+                        "group would answer with an arbitrary row's value. Sort "
+                        "by an output field name, or project the column as a "
+                        "group key."
+                    )
+                return self._append_order_by(field, direction, (), nulls=nulls_norm)
+        elif callable(field):
+            row = _row_name(field, self.model_cls)
+            selected = field(QueryProxy(self.model_cls, root=row))
+        else:
             raise TypeError(
                 "order_by() expected a column-name string or a lambda "
                 f"selector, got {type(field).__name__}"
             )
-        row = _row_name(field, self.model_cls)
-        selected = field(QueryProxy(self.model_cls, root=row))
         # Rule 2: the lambda form spells source expressions — aggregates
         # resolve to the projected field carrying the same expression and
         # sort by its output name.
@@ -1953,6 +1960,40 @@ class ProjectedQuery(Query[T]):
         return self._append_order_by(
             selected.column, direction, selected.path, nulls=nulls_norm
         )
+
+    def _check_root_order_column(
+        self, name: str, output_names: set[str], row: str
+    ) -> None:
+        """Check that a sort key string names a column of the queried model.
+
+        Raises:
+            AttributeError: The model has no such column. The message lists
+                the output field names, and for a dotted name the lambda
+                that sorts by a related column.
+        """
+        try:
+            validate_query_column(self.model_cls, name)
+        except AttributeError as exc:
+            message = (
+                f"{exc.args[0]} On this projected query, output field "
+                f"names also sort: {', '.join(sorted(output_names))}."
+            )
+            if "." in name:
+                parts = name.split(".")
+                reach = (
+                    name
+                    if all(part.isidentifier() for part in parts)
+                    else "<relation>.<column>"
+                )
+                message += (
+                    " Sort by a related column with a lambda: "
+                    f"order_by(lambda {row}: {row}.{reach})."
+                )
+            raise AttributeError(
+                message,
+                name=getattr(exc, "name", None),
+                obj=getattr(exc, "obj", None),
+            ) from None
 
     def _is_group_key_source(self, column: str, path: tuple[str, ...]) -> bool:
         """True when ``(column, path)`` is some plain field's source (#295)."""

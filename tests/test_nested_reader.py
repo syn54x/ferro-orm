@@ -295,6 +295,66 @@ async def test_a_nesting_reader_pages_by_a_nested_column(db_url):
     assert [row.id for row in after_key] == [4, 2, 3]
 
 
+@pytest.mark.asyncio
+async def test_a_dotted_nested_column_name_sorts_and_pages_as_the_lambda_does(db_url):
+    Article, Author = _models()
+    ArticleRead = Article.dtos()["ArticleRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        ada = await Author.create(name="Ada")
+        bob = await Author.create(name="Bob")
+        await Article.create(title="One", author_id=bob.id)
+        await Article.create(title="Two", author_id=ada.id)
+        await Article.create(title="Three")
+        await Article.create(title="Four", author_id=ada.id)
+        reader = ArticleRead.where(lambda article: article.id > 0)
+        by_string = reader.order_by("author.name", "desc", nulls="first").order_by("id")
+        by_lambda = reader.order_by(
+            lambda article: article.author.name, "desc", nulls="first"
+        ).order_by(lambda article: article.id)
+        sent = {
+            form: (await query.all.sql()).sql
+            for form, query in (("string", by_string), ("lambda", by_lambda))
+        }
+        rows = await by_string.all()
+        first = await by_string.limit(2).all()
+        rest = await by_string.after(first[-1]).all()
+
+    assert sent["string"] == sent["lambda"]
+    assert [row.id for row in rows] == [3, 1, 2, 4]
+    assert by_string.position_of(first[-1]) == ("Bob", 1)
+    assert [row.id for row in rest] == [2, 4]
+
+
+@pytest.mark.parametrize(
+    ("name", "fix"),
+    [
+        ("0", None),
+        ("0.1", "order_by(lambda article: article.<relation>.<column>)"),
+        (
+            "author.publisher.name",
+            "order_by(lambda article: article.author.publisher.name)",
+        ),
+    ],
+    ids=["nested-key-alias", "nested-column-alias", "two-hops"],
+)
+def test_order_by_neither_takes_nor_lists_a_nested_alias(name, fix):
+    Article, _ = _models()
+    ArticleRead = Article.dtos()["ArticleRead"]
+    query = ArticleRead.where(lambda article: article.id > 0)
+
+    with pytest.raises(AttributeError) as refused:
+        query.order_by(name)
+
+    message = str(refused.value)
+    assert "On this projected query, output field names also sort: id, title." in (
+        message
+    )
+    assert "0.0" not in message
+    if fix is not None:
+        assert f"Sort by a related column with a lambda: {fix}." in message
+
+
 def _long_names() -> Any:
     """`Invoice` nesting `Contact` under a relation and column 65 bytes long together."""
 
