@@ -1,19 +1,23 @@
-"""A model input's JSON schema as OpenAPI components, for every framework piece.
+"""A DTO class's JSON schema as OpenAPI components, for every framework piece.
 
-The body is the component named after its DTO, and each definition nested in
-it is `<Name>-In`, titled `<Name>-In`, so a response's definition of the same
-class never shares its name or title. This module imports no web framework,
-and it holds the one wording of a schema-name clash.
+A model input's body or a reader's response is the component named after its
+DTO. Each definition nested in a body is `<Name>-In` and each one nested in a
+response is `<Name>-Out`, titled the same, so a body and a response never
+share a nested component. Each component carries its owner, the words a
+clash message names it by. This module imports no web framework, and it
+holds the one wording of a schema-name clash.
 """
 
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import TypeAdapter
 
 from ferro.model_input import _ModelBody
+from ferro.reader import ModelReader
 
-_PREFIX = "#/components/schemas/"
+REF_PREFIX = "#/components/schemas/"
+"""What an OpenAPI reference to a component starts with."""
 
 
 def _relinked(node: Any, refs: dict[str, str]) -> Any:
@@ -33,29 +37,61 @@ def _relinked(node: Any, refs: dict[str, str]) -> Any:
     return node
 
 
-def input_components(model_input: type[_ModelBody[Any]]) -> dict[str, dict[str, Any]]:
-    """Return the OpenAPI components that document one model input's body.
+class Component(NamedTuple):
+    """One OpenAPI component a DTO class is documented by."""
+
+    name: str
+    """The component's name in the document."""
+    schema: dict[str, Any]
+    """Its JSON schema, every reference pointing at a component."""
+    owner: str
+    """What it documents, as a clash message names it."""
+
+
+def dto_components(
+    dto_class: type[_ModelBody[Any]] | type[ModelReader[Any]],
+) -> list[Component]:
+    """Return the OpenAPI components that document one DTO class.
 
     Args:
-        model_input: A model input class, the write or the update form.
+        dto_class: A model input class, whose body is documented as it is
+            validated, or a model reader class, whose response is documented
+            as it is serialised.
 
     Returns:
-        The body under the class's `dto_name`, then each definition nested in
-            it under `<Name>-In`, titled `<Name>-In`, with every reference on
-            those components and no `$defs` left.
+        The top component under the class's `dto_name`, then each definition
+            nested in it under `<Name>-In` for a body or `<Name>-Out` for a
+            response, titled the same, with every reference on those
+            components and no `$defs` left.
     """
-    schema = dict(TypeAdapter(model_input).json_schema())
+    if issubclass(dto_class, ModelReader):
+        mode, side, top = "serialization", "Out", owner_of_response(dto_class)
+    else:
+        mode, side, top = "validation", "In", owner_of_body(dto_class)
+    schema = dict(TypeAdapter(dto_class).json_schema(mode=mode))
     defs = schema.pop("$defs", {})
-    refs = {f"#/$defs/{name}": f"{_PREFIX}{name}-In" for name in defs}
-    components = {model_input.dto_name: _relinked(schema, refs)}
-    for name, nested in defs.items():
-        components[f"{name}-In"] = {**_relinked(nested, refs), "title": f"{name}-In"}
-    return components
+    refs = {f"#/$defs/{name}": f"{REF_PREFIX}{name}-{side}" for name in defs}
+    return [
+        Component(dto_class.dto_name, _relinked(schema, refs), top),
+        *(
+            Component(
+                f"{name}-{side}",
+                {**_relinked(nested, refs), "title": f"{name}-{side}"},
+                owner_of_nested(name, top),
+            )
+            for name, nested in defs.items()
+        ),
+    ]
 
 
 def owner_of_body(model_input: type[_ModelBody[Any]]) -> str:
     """Name a model input's body as a clash message names it."""
     return f"the body of the DTO {model_input.dto_name} on {model_input.dto_model.__name__}"
+
+
+def owner_of_response(reader: type[ModelReader[Any]]) -> str:
+    """Name a reader's response as a clash message names it."""
+    return f"the response of the reader {reader.dto_name}"
 
 
 def owner_of_nested(class_name: str, within: str) -> str:
@@ -110,14 +146,7 @@ def collect_input_components(
     merged: dict[str, dict[str, Any]] = {}
     owners: dict[str, str] = {}
     for model_input in model_inputs:
-        body = owner_of_body(model_input)
-        for name, schema in input_components(model_input).items():
-            # A DTO's name is an identifier, so only a nested name holds "-In".
-            owner = (
-                body
-                if name == model_input.dto_name
-                else owner_of_nested(name.removesuffix("-In"), body)
-            )
+        for name, schema, owner in dto_components(model_input):
             if name in merged and merged[name] != schema:
                 raise SchemaNameClash(name, owners[name], owner)
             merged.setdefault(name, schema)

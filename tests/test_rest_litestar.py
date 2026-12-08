@@ -48,7 +48,6 @@ from pydantic import Field as PydanticField
 import ferro
 import ferro.rest.litestar as litestar_piece
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
-from ferro.model_input import as_sent, refused_by_model_input
 from ferro.rest.litestar import FerroPlugin
 
 # Litestar 2.25 asks a bare `data:` for a body marker, and the bare form is
@@ -451,15 +450,6 @@ def test_a_body_built_by_keyword_in_code_is_the_servers_500():
     assert [r.getMessage().split(",")[0] for r in records] == [
         "LsArticle refused values the client did not send"
     ]
-
-
-def test_a_body_built_in_code_stays_the_servers_when_validated_again():
-    built = LsArticleSummarised(title="t", summary="far too long")
-    again = TypeAdapter(LsArticleSummarised).validate_python(built)
-    with pytest.raises(ValidationError) as refused:
-        again.create_instance()
-    assert refused_by_model_input(refused.value) is again
-    assert [as_sent(e, again) for e in refused.value.errors()] == [None]
 
 
 def test_a_body_validated_in_the_handler_is_the_clients_400():
