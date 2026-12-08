@@ -119,7 +119,8 @@ def _refuse_reserved_field(name: str, bases: tuple, annotations: dict) -> None:
         ):
             raise TypeError(
                 f"{name}.{field}: {field} is {what} and cannot be a field. "
-                "Rename the field."
+                f'Rename the field and declare renamed_from="{field}" on it, '
+                "so your next migration renames the column and keeps its data."
             )
 
 

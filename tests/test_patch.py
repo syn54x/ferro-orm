@@ -936,7 +936,9 @@ def test_a_field_named_patch_is_refused_naming_the_rename():
 
     assert str(refusal.value) == (
         "Release.patch: patch is the method that applies a partial update and "
-        "cannot be a field. Rename the field."
+        "cannot be a field. "
+        'Rename the field and declare renamed_from="patch" on it, so your next '
+        "migration renames the column and keeps its data."
     )
 
 
