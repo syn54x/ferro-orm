@@ -16,6 +16,7 @@ is never validated. A refusal leaves the instance as it was.
 import re
 from enum import StrEnum
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -223,8 +224,8 @@ def test_a_field_validator_refusal_leaves_the_instance_unchanged():
         ),
         (
             "id",
-            "patch() cannot write Article.id, the primary key: patch never "
-            "changes a row's key. Drop 'id' from the sent fields.",
+            "patch() cannot write Article.id: it is the primary key, which patch "
+            "never changes. Drop 'id' from the sent fields.",
         ),
         (
             "spread",
@@ -1114,8 +1115,9 @@ def _meddler(target: str, mode: str, *, twice: bool = False) -> type[Model]:
             "after",
             False,
             "patch() cannot keep Ledger.spread, which the model validator "
-            "Ledger.meddle changed: it is a generated column, which the database "
-            "computes. Change Ledger.meddle to leave spread as it is.",
+            "Ledger.meddle changed: it is a generated column the database "
+            "computes from high, low. Change Ledger.meddle to leave spread as it "
+            "is.",
         ),
         (
             "code",
@@ -1150,6 +1152,125 @@ def test_a_model_validator_changing_a_column_patch_never_writes_is_refused(
 
     assert str(refused.value) == message
     assert _state(ledger) == before
+
+
+def test_a_model_no_validator_can_reach_an_unsent_column_through_is_never_copied(
+    monkeypatch,
+):
+    from pydantic import field_validator
+
+    import ferro._patch
+
+    class Doc(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        items: list[dict] = Field(default_factory=list)
+
+        # Without `info`, it sees only the title's new value.
+        @field_validator("title")
+        @classmethod
+        def strip(cls, title: str) -> str:
+            return title.strip()
+
+    def refuse(value, memo=None):
+        raise AssertionError("patch copied the stored row")
+
+    monkeypatch.setattr(ferro._patch.copy, "deepcopy", refuse)
+    items = [{"n": n} for n in range(1000)]
+    doc = Doc.model_construct(id=1, title="t", items=items)
+
+    assert doc.patch({"title": " u "}) == {"title"}
+    assert doc.title == "u" and doc.items is items
+
+
+def test_a_field_validator_changing_an_unsent_column_through_info_data_is_kept():
+    from pydantic import ValidationInfo, field_validator
+
+    class Post(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        slug: str = ""
+        tags: list[str] = Field(default_factory=list)
+
+        @field_validator("title")
+        @classmethod
+        def tag(cls, title: str, info: ValidationInfo) -> str:
+            info.data["tags"].append("edited")
+            # An assignment to `info.data` reaches no row: Pydantic drops it.
+            info.data["slug"] = "dropped"
+            return title
+
+    stored_tags: list[str] = []
+    post = Post.model_construct(id=1, title="a", slug="a", tags=stored_tags)
+
+    assert post.patch({"title": "b"}) == {"title", "tags"}
+    assert (post.tags, post.slug) == (["edited"], "a")
+    assert stored_tags == []
+
+
+def test_a_column_model_post_init_changes_is_kept():
+    class Post(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        slug: str = ""
+
+        def model_post_init(self, context: Any) -> None:
+            self.__dict__["slug"] = self.title.lower()
+
+    post = Post.model_construct(id=1, title="Old", slug="old")
+
+    assert post.patch({"title": "New"}) == {"title", "slug"}
+    assert post.slug == "new"
+
+
+def test_a_column_a_types_own_info_validator_changes_is_kept():
+    from pydantic_core import core_schema
+
+    class Tagged(str):
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            def tag(value, info):
+                info.data["tags"].append("edited")
+                return value
+
+            return core_schema.with_info_after_validator_function(
+                tag, core_schema.str_schema()
+            )
+
+    class Post(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: Tagged = Tagged("")
+        tags: list[str] = Field(default_factory=list)
+
+    stored_tags: list[str] = []
+    post = Post.model_construct(id=1, title="a", tags=stored_tags)
+
+    assert post.patch({"title": "b"}) == {"title", "tags"}
+    assert (post.tags, stored_tags) == (["edited"], [])
+
+
+def test_a_before_model_validator_changing_an_unsent_column_in_place_is_validated():
+    class Post(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        tags: list[str] = Field(default_factory=list)
+
+        @model_validator(mode="before")
+        @classmethod
+        def tag(cls, data):
+            data["tags"].append(5)
+            return data
+
+    post = Post.model_construct(id=1, title="a", tags=["x"])
+    before = _state(post)
+
+    with pytest.raises(ValidationError) as refused:
+        post.patch({"title": "b"})
+
+    (error,) = refused.value.errors(include_url=False)
+    assert (error["loc"], error["type"]) == (("tags", 1), "string_type")
+    assert _state(post) == before
+    assert post.tags == ["x"]
 
 
 @pytest.mark.parametrize(

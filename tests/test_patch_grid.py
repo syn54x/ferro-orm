@@ -37,6 +37,7 @@ from ferro import (
     clear_registry,
     reset_engine,
 )
+from tests.test_migrate_new import pkg, project  # noqa: F401 - fixtures
 from ferro.registry import REGISTRY
 
 CALLS: list[Any] = []
@@ -303,6 +304,58 @@ async def test_a_model_that_refers_to_itself_is_stored_patched_and_read_back(db_
         await tree.save(only=tree.patch({"kids": [{"name": "leaf"}]}))
     async with ferro.engines.session():
         assert [kid.name for kid in (await Tree.get(tree.id)).kids] == ["leaf"]
+
+
+TREE = """
+class Tree(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(default="", max_length=8)
+    kids: list["Tree"] = Field(default_factory=list)
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.usefixtures("isolated_imports", "clean_registry")
+async def test_every_emitter_gives_a_model_that_refers_to_itself_the_same_columns(
+    project, pkg, db_url, db_backend
+):
+    import json
+
+    import ferro
+    from ferro._core import _live_schema_ir, _plan_from_ir
+    from ferro.migrations.alembic import get_metadata
+    from tests.test_migrate_new import run, statements, write_config, write_models
+
+    write_config(project, pkg, f'["{db_backend}"]')
+    write_models(project, pkg, TREE)
+    assert run("migrate", "new", "tree") == 0
+    migration = project / "migrations/0001_tree"
+    snapshot = (migration / "ir.json").read_text()
+
+    # The generator's snapshot lists the columns build_column_specs gives.
+    (model,) = json.loads(snapshot)["payload"]["models"]
+    assert {c["name"]: c["logical_type"] for c in model["columns"]} == {
+        "id": "integer",
+        "name": "string",
+        "kids": "json",
+    }
+    # The Alembic bridge renders the same envelope.
+    assert set(get_metadata().tables["tree"].columns.keys()) == {"id", "name", "kids"}
+
+    await ferro.connect(db_url)
+    report = await ferro.create_tables()
+
+    # The generated up file is what the create pass ran, and the snapshot
+    # describes exactly the table it built: column names and types alike.
+    assert statements(migration / f"01_schema.up.{db_backend}.sql") == [
+        s.sql for s in report.statements if s.role == "schema"
+    ]
+    live, facts = await _live_schema_ir(None, snapshot)
+    plan = _plan_from_ir(
+        live, snapshot, db_backend, '{"destructive": true}', facts_json=facts
+    )
+    assert json.loads(plan)["operations"] == []
 
 
 def _tree_body(Tree: type[Model], kind: str) -> type:
