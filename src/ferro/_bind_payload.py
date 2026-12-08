@@ -563,10 +563,12 @@ def _keep_write_set(
 
 def apply_save_only(
     instance: Any, payload: dict[str, Any], only: object
-) -> dict[str, Any]:
-    """Keep the PK plus ``only=`` columns; drop every other bind key.
+) -> dict[str, Any] | None:
+    """Keep the ``only=`` columns plus the PK; drop every other bind key.
 
     ``save_bind_payload`` stays a full dump. This is the allowlist filter.
+    Returns ``None`` for an empty write-set (``only=set()`` or only the PK,
+    which is never SET), so ``save`` writes nothing.
     """
     names = normalize_save_columns(only, param="only")
     model_cls = type(instance)
@@ -576,11 +578,7 @@ def apply_save_only(
 
     write = {name for name in names if name != pk}
     if not write:
-        raise ValueError(
-            "save(only=...) produced an empty write-set "
-            "(only=set() or only the primary key). "
-            "Name at least one non-primary-key persisted column."
-        )
+        return None
     return _keep_write_set(payload, write, pk=pk, param="only", legal=legal)
 
 

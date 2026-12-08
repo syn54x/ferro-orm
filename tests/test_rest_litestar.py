@@ -578,6 +578,21 @@ async def test_an_update_changes_only_the_sent_columns(db_url):
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
+async def test_an_empty_update_body_answers_200_and_leaves_the_row(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        saved = LsArticle(title="old", body="kept")
+        await saved.save()
+    with TestClient(_app()) as client:
+        response = client.patch(f"/articles/{saved.id}", json={})
+    assert response.status_code == 200, response.text
+    async with ferro.engines.session():
+        stored = await LsArticle.get(saved.id)
+        assert (stored.title, stored.body) == ("old", "kept")
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
 @pytest.mark.parametrize("encoding", ["json", "msgpack"])
 async def test_an_update_the_model_refuses_is_litestars_400_at_the_sent_key(
     db_url, encoding

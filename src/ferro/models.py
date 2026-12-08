@@ -750,7 +750,10 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 already exists, updates it, whether or not the instance was
                 saved before. Defaults to `None`, a plain insert or update.
             only: On an update, the columns to write, as a set, list or
-                tuple of field names. Defaults to `None`, every column.
+                tuple of field names. Defaults to `None`, every column. A
+                write-set with no column to write, such as the empty set an
+                empty [`patch`][ferro.Model.patch] returns or one holding only
+                the primary key, writes nothing and sends no statement.
             exclude: On an update, the columns not to write. Defaults to
                 `None`; `exclude=set()` writes every column.
 
@@ -767,8 +770,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 model](../guide/models-and-fields.md#serializers-on-a-nested-model).
             ValueError: `on_conflict` is neither `None` nor `"update"`; `only`
                 or `exclude` is given on an insert or with `on_conflict`, both
-                are given, or one names an unknown field or a relation; or a
-                saved instance has no primary key value.
+                are given, or one names an unknown field or a relation;
+                `exclude` leaves no column to write; or a saved instance has
+                no primary key value.
 
         Note:
             The instance is not reloaded after a partial update, so a field
@@ -842,7 +846,10 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 )
             payload = save_bind_payload(self)
             if only is not None:
-                payload = apply_save_only(self, payload, only)
+                kept = apply_save_only(self, payload, only)
+                if kept is None:
+                    return
+                payload = kept
             elif exclude is not None:
                 payload = apply_save_exclude(self, payload, exclude)
             stored_as_held(self, payload)
@@ -965,7 +972,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
         Returns:
             The names sent, fit to pass as `save(only=...)`. An empty mapping
-                returns an empty set and validates nothing.
+                returns an empty set and validates nothing, and saving it
+                writes nothing.
 
         Raises:
             InstanceNotLoaded: The instance is unloaded; load it with

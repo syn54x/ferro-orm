@@ -628,6 +628,21 @@ async def test_an_update_the_model_refuses_is_the_422_and_leaves_the_row(
         assert (kept.title, kept.rank) == ("kept", 1)
 
 
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_an_empty_update_body_answers_200_and_leaves_the_row(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        saved = RestArticle(title="kept")
+        await saved.save()
+    with TestClient(_app(extra=_edits)) as client:
+        response = client.patch(f"/articles/{saved.id}", json={})
+    assert response.status_code == 200, response.text
+    async with ferro.engines.session():
+        kept = await RestArticle.get(saved.id)
+        assert (kept.title, kept.rank) == ("kept", 1)
+
+
 class ArticleRanked(ModelInput[RestArticle]):
     title: str
     rank: int
