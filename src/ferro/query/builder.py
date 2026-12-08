@@ -1775,9 +1775,7 @@ class ProjectedQuery(Query[T]):
         Returns:
             A new query that projects the nested row beside its own columns.
         """
-        new = self._add_explicit_join(
-            lambda row: getattr(row, relation), "left"
-        )
+        new = self._add_explicit_join(lambda row: getattr(row, relation), "left")
         path = (relation,)
         new._projection = (
             *self._projection,

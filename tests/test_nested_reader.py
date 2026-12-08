@@ -94,7 +94,7 @@ def _related() -> Any:
         id: int | None = Field(default=None, primary_key=True)
         label: str
 
-        articles: Relation[list["Article"]] = Reverse("tags")
+        articles: Relation[list["Article"]] = Reverse("tags")  # noqa: F821
 
     return Author, Tag
 
@@ -153,7 +153,9 @@ def _oracle(article: Any, author: Any, mode: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_one_statement_loads_each_article_with_its_author(db_url, statement_records):
+async def test_one_statement_loads_each_article_with_its_author(
+    db_url, statement_records
+):
     Article, Author = _models()
     ArticleRead = Article.dtos()["ArticleRead"]
     AuthorRead = Author.dtos()["AuthorRead"]
@@ -188,7 +190,9 @@ async def test_one_statement_loads_each_article_with_its_author(db_url, statemen
     for row, article, author in zip(rows, articles, authors, strict=True):
         assert row.model_dump() == _oracle(article, author, "python")
         assert row.model_dump(mode="json") == _oracle(article, author, "json")
-        assert row.model_dump_json() == to_json(_oracle(article, author, "json")).decode()
+        assert (
+            row.model_dump_json() == to_json(_oracle(article, author, "json")).decode()
+        )
     assert VALIDATOR_RUNS == []
 
 
@@ -284,7 +288,9 @@ def test_the_nested_field_is_typed_by_the_foreign_key(nullable):
     made = create_dto(
         "ArticleMade",
         Article,
-        Read(lambda article: (article.title, article.id), nested={"author": "AuthorRead"}),
+        Read(
+            lambda article: (article.title, article.id), nested={"author": "AuthorRead"}
+        ),
     )
 
     for reader in (Article.dtos()["ArticleRead"], made):
@@ -429,7 +435,7 @@ def test_a_nesting_of_a_model_not_defined_yet_names_the_import():
         id: int | None = Field(default=None, primary_key=True)
         editor_id: int | None = Field(default=None, foreign_key="Editor")
 
-        editor: Relation["Editor | None"] = Forward("editor_id")
+        editor: Relation["Editor | None"] = Forward("editor_id")  # noqa: F821
 
     with pytest.raises(TypeError) as refused:
         create_dto("ArticleMade", Article, _nesting({"editor": "EditorRead"}))

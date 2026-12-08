@@ -773,7 +773,8 @@ def _checked_nesting(
             f"relation of {row} to a read DTO's name: nest {row}.{example} as "
             f"{_example_nesting(relations, example, None)}"
         )
-    for name, value in nested.items():
+    checked: dict[str, str] = {}
+    for name, value in cast("Mapping[str, object]", nested).items():
         relation = relations.get(name)
         nests = f"{where} nests {row}.{name}"
         if isinstance(relation, (ReverseRelation, ManyToManyRelation)):
@@ -812,7 +813,8 @@ def _checked_nesting(
                 "is made"
             )
         _check_nested_name(related, f"{nests} as {value!r}", value)
-    return dict(nested)
+        checked[name] = value
+    return checked
 
 
 def _example_nesting(relations: Mapping[str, Any], name: str, value: object) -> str:

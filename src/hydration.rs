@@ -384,8 +384,7 @@ pub fn hydrate_record_instance<'py>(
                     .and_then(|rest| rest.strip_prefix('.'))
                 {
                     if let Some(converter) = converters.get(&name) {
-                        row.converters
-                            .insert(column.to_string(), converter.clone());
+                        row.converters.insert(column.to_string(), converter.clone());
                     }
                     row.fields.push((column.to_string(), value));
                     continue 'field;

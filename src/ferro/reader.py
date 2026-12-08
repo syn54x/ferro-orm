@@ -519,17 +519,22 @@ def reader_from_dto(dto: Dto) -> type[ModelReader[Any]]:
     }
     nested: dict[str, type[ModelReader[Any]]] = {}
     for relation, name in dto.nested.items():
-        related = _related_model(model.__ferro_relations__[relation])
-        reader = cast("type[Model]", related).dtos()[name]
-        optional = _key_is_nullable(model, relation)
+        forward = _relations(model)[relation]
+        related = cast("type[Model]", _related_model(forward))
+        row_reader = cast("type[ModelReader[Any]]", related.dtos()[name])
+        optional = _key_is_nullable(model, forward)
         refusal = nested_reader_refusal(
-            model, relation, reader, optional=optional, where=f"{dto.name}.{relation}"
+            model,
+            relation,
+            row_reader,
+            optional=optional,
+            where=f"{dto.name}.{relation}",
         )
         if refusal is not None:
             raise TypeError(refusal)
-        nested[relation] = reader
+        nested[relation] = row_reader
         # Required, with no default: a fetched row always says whether it has one.
-        annotations[relation] = reader | None if optional else reader
+        annotations[relation] = row_reader | None if optional else row_reader
     namespace = {
         "__module__": model.__module__,
         "__qualname__": dto.name,
@@ -548,10 +553,14 @@ def reader_from_dto(dto: Dto) -> type[ModelReader[Any]]:
     return reader
 
 
-def _key_is_nullable(model: type[Model], relation: str) -> bool:
+def _relations(model: type[Model]) -> Mapping[str, Any]:
+    """The relations a model declares, by name."""
+    return getattr(model, "__ferro_relations__", {})
+
+
+def _key_is_nullable(model: type[Model], forward: ForwardRelation) -> bool:
     """Whether the foreign-key column a forward relation reads allows `None`."""
-    fk_column = model.__ferro_relations__[relation].fk_column
-    return annotation_allows_none(model.model_fields[fk_column].annotation)
+    return annotation_allows_none(model.model_fields[forward.fk_column].annotation)
 
 
 def nested_reader_refusal(
@@ -574,7 +583,7 @@ def nested_reader_refusal(
         `None` when the field matches, else the refusal, which ends with the
             line to write in place of the field.
     """
-    forward = model.__ferro_relations__.get(relation)
+    forward = _relations(model).get(relation)
     row = f"{_snake(model.__name__)}.{relation}"
     if not isinstance(forward, ForwardRelation):
         return (
@@ -583,7 +592,7 @@ def nested_reader_refusal(
         )
     target = _related_model(forward)
     target_name = _target_name(forward)
-    nullable = _key_is_nullable(model, relation)
+    nullable = _key_is_nullable(model, forward)
     none = " | None" if nullable else ""
     record = (
         reader.__dict__.get("__ferro_dto__")
