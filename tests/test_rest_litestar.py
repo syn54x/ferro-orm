@@ -17,7 +17,9 @@ body is a Pydantic class, is the oracle for every 400.
 """
 
 import asyncio
+import json
 import logging
+import re
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -570,11 +572,11 @@ def _assert_ferro_components(document: dict[str, Any]) -> None:
             "cat": f"{ref}LsCat-{side}",
             "dog": f"{ref}LsDog-{side}",
         }
-    edit = {
-        name: TypeAdapter(LsArticleEdit).json_schema()[name]
-        for name in ("properties", "title", "type", "additionalProperties")
-    }
-    assert schemas["LsArticleEdit"] == edit
+    # The update schema itself, each nested definition renamed `<Name>-In`.
+    update = TypeAdapter(LsArticleEdit).json_schema()
+    update.pop("$defs", None)
+    renamed = re.sub(r'"#/\$defs/(\w+)"', rf'"{ref}\1-In"', json.dumps(update))
+    assert schemas["LsArticleEdit"] == json.loads(renamed)
     assert "required" not in schemas["LsArticleEdit"]
     assert schemas["LsArticleEdit"]["properties"]["title"] == {
         "title": "Title",
