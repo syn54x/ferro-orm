@@ -5,6 +5,7 @@ same columns as the oracle: the same metaclass, fields, schema, statement,
 rows and refusals.
 """
 
+import inspect
 import re
 import textwrap
 from typing import Annotated, Any, ClassVar, TypeVar
@@ -352,11 +353,6 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
             OWN_CLASS,
         ),
         ("limit: ClassVar[int] = 3", "EssayCard.limit", OWN_CLASS),
-        (
-            "model_config = ConfigDict(extra='forbid')",
-            "EssayCard.model_config",
-            OWN_CLASS,
-        ),
         (None, "class EssayCard(ModelReader[Essay]) lists no column", "`id: int`"),
         ("titel: str", "EssayCard.titel", "Did you mean essay.title?"),
         (
@@ -394,6 +390,84 @@ def test_a_misspelled_column_is_refused_as_create_dto_refuses_it():
         "Did you mean essay.title? A DTO lists its model's own columns only: "
         "remove EssayCard.titel, or write that class yourself."
     )
+
+
+def test_a_declared_reader_is_found_where_it_was_written():
+    Essay, *_ = _models()
+
+    class EssayCard(ModelReader[Essay]):
+        id: int
+
+    assert inspect.getsource(EssayCard).splitlines()[0].strip() == (
+        "class EssayCard(ModelReader[Essay]):"
+    )
+
+
+# -- model configuration, as a class keyword or as model_config -----------------------
+
+_SPELLINGS = {
+    "keyword": "class EssayCard(ModelReader[Essay], {key}={value!r}):\n    id: int\n",
+    "body": (
+        "class EssayCard(ModelReader[Essay]):\n    id: int\n"
+        "    model_config = ConfigDict({key}={value!r})\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("spelling", ["keyword", "body"])
+@pytest.mark.parametrize(("key", "value"), [("frozen", True), ("extra", "forbid")])
+def test_a_setting_the_reader_already_has_is_honoured(spelling, key, value):
+    Essay, *_ = _models()
+
+    card = _declare(_SPELLINGS[spelling].format(key=key, value=value), Essay=Essay)
+
+    assert card.model_config[key] == value
+    assert card.dto_columns == ("id",)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "reason", "fix"),
+    [
+        (
+            "frozen",
+            False,
+            "but a reader's rows are always frozen",
+            "",
+        ),
+        (
+            "extra",
+            "allow",
+            "but a reader takes Essay's model_config, which sets extra='forbid'",
+            " To change it for Essay and its readers, set it in Essay's model_config.",
+        ),
+        (
+            "title_x",
+            1,
+            "but title_x is not a Pydantic model setting",
+            "",
+        ),
+    ],
+)
+def test_a_setting_the_reader_does_not_honour_is_refused_in_either_spelling(
+    key, value, reason, fix
+):
+    Essay, *_ = _models()
+    before = dict(REGISTRY.models())
+    messages = {}
+    for spelling, source in _SPELLINGS.items():
+        with pytest.raises(TypeError) as refused:
+            _declare(source.format(key=key, value=value), Essay=Essay)
+        messages[spelling] = str(refused.value)
+
+    assert messages["keyword"] == (
+        f"class EssayCard(ModelReader[Essay], {key}={value!r}) sets {key}={value!r}, "
+        f"{reason}. Remove {key}={value!r} from the class line.{fix}"
+    )
+    assert messages["body"] == (
+        f"EssayCard.model_config sets {key}={value!r}, {reason}. Remove {key!r} "
+        f"from EssayCard.model_config.{fix}"
+    )
+    assert dict(REGISTRY.models()) == before
 
 
 # -- a nested reader, declared --------------------------------------------------------

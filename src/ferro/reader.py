@@ -104,7 +104,9 @@ class _ModelReaderMeta(ModelMetaclass):
         ):
             return super().__new__(mcs, name, bases, namespace, **kwargs)
         # The class statement's own frame, for an annotation written as a string.
-        return _declared_reader(name, bases, namespace, sys._getframe(1).f_locals)
+        return _declared_reader(
+            name, bases, namespace, sys._getframe(1).f_locals, settings=kwargs
+        )
 
     @property
     def dto_name(cls) -> str:
@@ -165,7 +167,10 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     class is the reader `create_dto` makes for the same columns; a field the
     reader would type differently, or anything in the body but the fields
     and a docstring, is refused when the class is defined, naming the line
-    to write. [`Model.dtos`][ferro.Model.dtos] does not list it.
+    to write. A model setting, as a class keyword or in `model_config`, is
+    accepted only when it restates the reader's own, the model's
+    `model_config` with `frozen=True`; any other is refused, naming it.
+    [`Model.dtos`][ferro.Model.dtos] does not list it.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -722,6 +727,8 @@ def _declared_reader(
     bases: tuple[type, ...],
     namespace: dict[str, Any],
     local_names: Mapping[str, Any],
+    *,
+    settings: Mapping[str, Any],
 ) -> type[ModelReader[Any]]:
     """Check a class declared on `ModelReader[<Model>]` and build its reader.
 
@@ -731,21 +738,30 @@ def _declared_reader(
         namespace: The class body.
         local_names: The names the class statement sees, for an annotation
             written as a string.
+        settings: The model settings given as keywords on the class line.
 
     Returns:
         The reader `reader_from_dto` builds for the declared fields, under
-            the class's `__module__`, `__qualname__` and `__doc__`.
+            the class's `__module__`, `__qualname__`, `__doc__` and
+            `__firstlineno__`.
 
     Raises:
-        TypeError: The class line binds no model, the body holds anything but
-            the model's columns and forward relations restated, or a field is
-            declared differently from the reader's field; each names the fix.
+        TypeError: The class line binds no model, a model setting differs
+            from the reader's, the body holds anything but the model's
+            columns and forward relations restated, or a field is declared
+            differently from the reader's field; each names the fix.
     """
     model = _declared_model(name, bases)
+    _refuse_unheld_settings(name, model, settings, keyword=True)
+    config = namespace.get("model_config")
+    if isinstance(config, Mapping):
+        _refuse_unheld_settings(name, model, config, keyword=False)
     # A plain class reads the body's annotations as Python evaluates them.
     probe = type(name, (), dict(namespace))
     annotations = inspect.get_annotations(probe, eval_str=True, locals=local_names)
     for key, value in namespace.items():
+        if key == "model_config" and isinstance(value, Mapping):
+            continue
         if key not in _CLASS_BODY and key not in annotations:
             what = "a method" if hasattr(type(value), "__get__") else "an attribute"
             _refuse_not_a_column(name, key, model, what)
@@ -813,7 +829,54 @@ def _declared_reader(
             raise TypeError(refusal)
     for attribute in ("__module__", "__qualname__", "__doc__"):
         type.__setattr__(built, attribute, namespace.get(attribute))
+    # Python 3.13+ records the class line, which `inspect.getsource` reads.
+    if "__firstlineno__" in namespace:
+        type.__setattr__(built, "__firstlineno__", namespace["__firstlineno__"])
     return built
+
+
+def _refuse_unheld_settings(
+    name: str, model: type[Model], settings: Mapping[str, Any], *, keyword: bool
+) -> None:
+    """Refuse a model setting a declared reader does not hold, naming the fix.
+
+    A reader holds its model's `model_config` with `frozen=True`, so a
+    setting that restates it is honoured and any other is refused, whether
+    written as a class keyword or in the body's `model_config`.
+
+    Args:
+        name: The class's name.
+        model: The model the reader reads.
+        settings: The settings the class gives.
+        keyword: Whether they are class keywords rather than `model_config`.
+    """
+    held = {**model.model_config, "frozen": True}
+    model_name = model.__name__
+    for key, value in settings.items():
+        if key in held and held[key] == value:
+            continue
+        setting = f"{key}={value!r}"
+        change = ""
+        if key not in ConfigDict.__annotations__:
+            reason = f"{key} is not a Pydantic model setting"
+        elif key == "frozen":
+            reason = "a reader's rows are always frozen"
+        else:
+            sets = f"sets {key}={held[key]!r}" if key in held else f"does not set {key}"
+            reason = f"a reader takes {model_name}'s model_config, which {sets}"
+            change = (
+                f" To change it for {model_name} and its readers, set it in "
+                f"{model_name}'s model_config."
+            )
+        if keyword:
+            where = f"class {name}(ModelReader[{model_name}], {setting})"
+            remove = f"{setting} from the class line"
+        else:
+            where = f"{name}.model_config"
+            remove = f"{key!r} from {name}.model_config"
+        raise TypeError(
+            f"{where} sets {setting}, but {reason}. Remove {remove}.{change}"
+        )
 
 
 def _declared_model(name: str, bases: tuple[type, ...]) -> type[Model]:
