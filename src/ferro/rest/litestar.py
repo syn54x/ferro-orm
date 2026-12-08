@@ -122,13 +122,19 @@ def _served(app: ASGIApp) -> ASGIApp:
     return middleware
 
 
-def _entry(error: ErrorDetails) -> dict[str, str]:
-    """One error as an entry of Litestar's 400, as its signature model writes it."""
-    # Litestar keeps a message up to its first " - ".
-    entry = {"message": error["msg"].split(" - ", maxsplit=1)[0]}
-    if error["loc"]:
-        entry["key"] = ".".join(str(part) for part in error["loc"])
-    return entry
+def _entry(request: Request[Any, Any, Any], error: ErrorDetails) -> Any:
+    """One error as an entry of Litestar's 400, written by Litestar itself.
+
+    Private to Litestar: the handler's signature model writes each entry of
+    its own 400 for a body, adding `"source"` where a key starts with `data`
+    or names a path or query parameter (litestar/_signature/model.py,
+    `SignatureModel._build_error_message`).
+    """
+    return request.route_handler.signature_model._build_error_message(
+        keys=[str(part) for part in error["loc"]],
+        exc_msg=error["msg"],
+        connection=request,
+    )
 
 
 def _answer_as_litestar(
@@ -345,7 +351,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
             path = URL.from_components(path=request.url.path, query=request.url.query)
             refused = ValidationException(
                 detail=f"Validation failed for {request.method} {path}",
-                extra=[_entry(at) for at in placed if at is not None],
+                extra=[_entry(request, at) for at in placed if at is not None],
             )
             return _answer_as_litestar(request, refused, handlers)
 

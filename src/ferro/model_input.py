@@ -340,7 +340,10 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
     core and JSON schemas, and the methods a body offers.
     """
 
-    __slots__ = ("_values",)
+    # `_sent`: the keys a body made by validation was given, which a client
+    # sent; `None` for a body built by keyword in code, whose values are the
+    # server's.
+    __slots__ = ("_values", "_sent")
 
     if TYPE_CHECKING:
         __ferro_dto__: ClassVar[Dto]
@@ -363,6 +366,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             )
         keys.validate_python(values)
         self._values = values
+        self._sent: frozenset[str] | None = None
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -372,6 +376,9 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             check(raw)
             body = cls.__new__(cls)
             body._values = dict(raw)
+            # A body validated again keeps what it was given; any other input
+            # is what a client sent.
+            body._sent = raw._sent if isinstance(raw, _ModelBody) else frozenset(raw)
             return body
 
         _record(cls)
@@ -844,10 +851,13 @@ def sent_key(
 def as_sent(error: ErrorDetails, body: _ModelBody[Any]) -> ErrorDetails | None:
     """Place one of the model's errors at the key the client sent, if it is the client's.
 
-    The model validated the body's values merged with the server values, so
-    an error at a field the body does not hold is about a server value. One
-    exception: a field the DTO lists that the body left out is the client's
-    missing field.
+    Only a body made by validation (a framework decoding a request, or
+    `pydantic.TypeAdapter` in a route) holds keys a client sent. A body built
+    by keyword in code holds the server's values, so every error on it is the
+    server's. On a validated body, the model validated the sent values merged
+    with the server values, so an error at a field the client did not send is
+    about a server value; a field the DTO lists that the client left out is
+    the client's missing field.
 
     Args:
         error: One error of the refusal `refused_by_model_input` recognised.
@@ -856,12 +866,15 @@ def as_sent(error: ErrorDetails, body: _ModelBody[Any]) -> ErrorDetails | None:
     Returns:
         The error with its first place replaced by the key the client sent;
             the error unchanged when it has no place or is a listed field the
-            body left out; `None` when it is about a server value.
+            client left out; `None` when it is about a server value.
     """
+    if body._sent is None:
+        return None
     loc = error["loc"]
     if not loc:
         return error
-    key = sent_key(type(body), body, loc[0])
+    sent = {key: body[key] for key in body._sent}
+    key = sent_key(type(body), sent, loc[0])
     if key is not None:
         return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
     listed = any(loc[0] in keys for keys in type(body).__ferro_accepted__.values())
