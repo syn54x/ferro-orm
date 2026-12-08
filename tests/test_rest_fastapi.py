@@ -16,18 +16,22 @@ the app starts. FastAPI's own answer for the same body, on a route whose body
 FastAPI parses itself, is the oracle for every 422.
 """
 
+import asyncio
 import json
+import re
 from contextlib import ExitStack, asynccontextmanager
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic import Field as PydanticField
 
 from ferro import Field, Model, ModelInput
+from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
 
@@ -198,3 +202,95 @@ def test_an_app_served_without_ferros_startup_check_refuses_a_body_request(
         with pytest.raises(RuntimeError, match=r"install\(app\) last") as refused:
             client.post("/articles", json={"title": "t"})
     assert "with TestClient(app) as client:" in str(refused.value)
+
+
+def test_without_install_a_model_refusal_is_a_500_whose_note_names_install():
+    app = _app(installed=False)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.post("/articles", json={"title": "t"}).status_code == 200
+        refused_key = client.post("/articles", json={"title": "t", "is_admin": True})
+        assert refused_key.status_code == 422
+        assert refused_key.json()["detail"][0]["loc"] == ["body", "is_admin"]
+        assert client.post("/articles", json={"title": 5}).status_code == 500
+    with TestClient(app) as client:
+        with pytest.raises(ValidationError) as unanswered:
+            client.post("/articles", json={"title": 5})
+    assert unanswered.value.__notes__ == [
+        "ArticleCreate refused this body. To answer it as the framework's validation "
+        "response, call ferro.rest.fastapi.install(app) on FastAPI, or add FerroPlugin() "
+        "from ferro.rest.litestar to your Litestar app."
+    ]
+    schemas = app.openapi()["components"]["schemas"]
+    assert [name for name in schemas if name.endswith("-In")] == []
+    assert {"Card-Input", "Cat", "Dog"} <= set(schemas)
+
+
+def _threaded(app: FastAPI) -> None:
+    @app.post("/articles/threaded")
+    async def threaded(body: ArticleCreate):
+        try:
+            await asyncio.to_thread(body.create_instance, owner_id=9)
+        except ValidationError as error:
+            raise error.with_traceback(None) from None
+
+
+def test_a_refusal_raised_from_a_thread_without_its_traceback_is_still_the_422():
+    with TestClient(_app(extra=_threaded)) as client:
+        response = client.post("/articles/threaded", json={"title": 5})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "title"]
+    source = Path(fastapi_piece.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"__traceback__|tb_frame|f_back|inspect|traceback", source)
+
+
+def test_a_422_shows_the_clients_body_and_never_a_server_value():
+    with TestClient(_app()) as client:
+        response = client.post("/articles", json={"body": "b"})
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": [
+            {
+                "type": "missing",
+                "loc": ["body", "title"],
+                "msg": "Field required",
+                "input": {"body": "b"},
+            }
+        ]
+    }
+    assert "owner_id" not in response.text
+
+
+class Note(Model):
+    __ferro_table__ = "rest_note"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    body: str = ""
+    owner_id: int = PydanticField(default=0, alias="ownerId")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_a_draft(cls, row: Any) -> Any:
+        if isinstance(row, dict) and row.get("body") == "draft":
+            raise ValueError("a draft is not published")
+        return row
+
+
+class NoteCreate(ModelInput[Note]):
+    title: str
+    body: str
+
+
+def _notes(app: FastAPI) -> None:
+    @app.post("/notes")
+    async def create_note(body: NoteCreate):
+        body.create_instance(owner_id=9)
+
+
+@pytest.mark.parametrize("sent", [{"body": "b"}, {"title": "t", "body": "draft"}])
+def test_a_server_value_under_an_alias_never_reaches_a_422(sent):
+    with TestClient(_app(extra=_notes)) as client:
+        response = client.post("/notes", json=sent)
+    assert response.status_code == 422, response.text
+    assert [error["input"] for error in response.json()["detail"]] == [sent]
+    assert "ownerId" not in response.text and "owner_id" not in response.text
