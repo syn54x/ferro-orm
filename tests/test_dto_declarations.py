@@ -12,6 +12,7 @@ from pydantic import ConfigDict, computed_field
 
 import ferro
 from ferro import (
+    Dto,
     Field,
     Forward,
     ManyToMany,
@@ -218,6 +219,7 @@ def test_a_model_without_a_declaration_and_a_subclass_list_no_dtos():
 _REMOVE_UPDATE = "remove {row}.{name} from the Update lambda"
 _WRITE_YOURSELF = "write that class yourself"
 _FOREIGN_KEY = "list its foreign-key column {row}.author_id"
+_NEST = 'list {row}.author_id, or nest it with nested={{"author": "<a read DTO of Author>"}}'
 _RETIRED = "Article.legacy is retired in this release"
 
 _REFUSED = [
@@ -231,7 +233,8 @@ _REFUSED = [
         for name in ("excerpt", "headline", "comments", "tags", "summary")
         for kind in ("Read", "Write", "Update")
     ],
-    *[(_article, kind, "author", _FOREIGN_KEY) for kind in ("Read", "Write", "Update")],
+    (_article, "Read", "author", _NEST),
+    *[(_article, kind, "author", _FOREIGN_KEY) for kind in ("Write", "Update")],
     *[(_article, kind, "legacy", _RETIRED) for kind in ("Read", "Write", "Update")],
 ]  # fmt: skip
 _WRAPPERS = {"Read": Read, "Write": Write, "Update": Update}
@@ -345,6 +348,18 @@ def test_a_refused_declaration_leaves_the_registry_and_a_corrected_class_defines
     )
     assert Article.dtos()["ArticleUpdate"].dto_columns == ("title",)
     assert REGISTRY.models()[Article.__ferro_identity__] is Article
+
+
+def test_a_dto_record_nests_nothing_unless_its_read_says_so():
+    Article = _article()
+
+    plain = Dto(name="ArticleCard", kind="read", model=Article, columns=("id",))
+
+    assert plain.nested == {}
+    assert repr(plain) == (
+        "Dto(name='ArticleCard', kind='read', model=Article, columns=('id',))"
+    )
+    assert Read(lambda article: (article.id,)).nested is None
 
 
 def test_the_dto_names_are_exported():
