@@ -176,21 +176,27 @@ def _reachable(document: dict[str, Any]) -> set[str]:
     return seen
 
 
+def _documented_routes(app: FastAPI) -> list[APIRoute]:
+    """The routes and webhooks FastAPI writes into the OpenAPI document."""
+    return [
+        route
+        for route in (*app.routes, *app.webhooks.routes)
+        if isinstance(route, APIRoute) and route.include_in_schema
+    ]
+
+
 def _app_class_named(app: FastAPI, name: str) -> type | None:
     """The class among the routes' response and body models that FastAPI names `name`."""
     seen: set[int] = set()
     todo: list[Any] = []
-    for route in app.routes:
-        if isinstance(route, APIRoute):
-            todo.append(route.response_model)
-            todo.extend(response.get("model") for response in route.responses.values())
-            dependants = [route.dependant]
-            while dependants:
-                dependant = dependants.pop()
-                todo.extend(
-                    param.field_info.annotation for param in dependant.body_params
-                )
-                dependants.extend(dependant.dependencies)
+    for route in _documented_routes(app):
+        todo.append(route.response_model)
+        todo.extend(response.get("model") for response in route.responses.values())
+        dependants = [route.dependant]
+        while dependants:
+            dependant = dependants.pop()
+            todo.extend(param.field_info.annotation for param in dependant.body_params)
+            dependants.extend(dependant.dependencies)
     while todo:
         annotation = todo.pop()
         if id(annotation) in seen:
@@ -208,7 +214,9 @@ def _app_class_named(app: FastAPI, name: str) -> type | None:
 
 def _document_input_bodies(app: FastAPI, document: dict[str, Any]) -> None:
     """Put each model input body's own components in the document, refusing a clash."""
-    bodies = dict.fromkeys(body for route in app.routes for body in _bodies(route))
+    bodies = dict.fromkeys(
+        body for route in _documented_routes(app) for body in _bodies(route)
+    )
     try:
         components = collect_input_components(bodies)
     except SchemaNameClash as clash:

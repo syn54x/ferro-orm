@@ -406,6 +406,9 @@ class _App:
     class ArticleCreate(BaseModel):
         other: int
 
+    class HiddenCreate(BaseModel):
+        other: int
+
     class Card(BaseModel):
         serial: int
 
@@ -480,6 +483,39 @@ def test_a_schema_name_clash_stops_startup_naming_both_owners(
     with pytest.raises(TypeError) as from_openapi:
         app.openapi()
     assert str(from_openapi.value) == message
+
+
+class HiddenCreate(ModelInput[RestArticle]):
+    title: str
+
+
+def _hidden(app: FastAPI, *, named_like_it: bool) -> None:
+    # FastAPI writes no component for a route left out of the schema.
+    @app.post("/internal", include_in_schema=False)
+    async def internal(body: HiddenCreate) -> dict:
+        return {"title": body.create_instance().title}
+
+    if named_like_it:
+        # A class named like the hidden body is no clash: that body is not documented.
+        @app.get("/hidden-name")
+        async def hidden_name() -> _App.HiddenCreate:
+            return _App.HiddenCreate(other=1)
+
+
+@pytest.mark.parametrize("named_like_it", [False, True], ids=["alone", "app-class"])
+def test_a_body_route_left_out_of_the_schema_starts_and_serves(named_like_it):
+    app = _app(extra=lambda app: _hidden(app, named_like_it=named_like_it))
+    with TestClient(app) as client:
+        response = client.post("/internal", json={"title": "t"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"title": "t"}
+    schemas = app.openapi()["components"]["schemas"]
+    if named_like_it:
+        assert schemas["HiddenCreate"]["properties"] == {
+            "other": {"title": "Other", "type": "integer"}
+        }
+    else:
+        assert "HiddenCreate" not in schemas
 
 
 class ArticleEdit(ModelUpdate[RestArticle]):
