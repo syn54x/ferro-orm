@@ -57,6 +57,12 @@ jobs:
         run: |
           python -c "import ferro; print('Ferro imported successfully')"
 
+      - name: Import check with the fastapi extra
+        shell: bash
+        run: |
+          python -m pip install --find-links dist "ferro-orm[fastapi]"
+          python -c "import ferro.rest.fastapi"
+
   # GitHub at times has no macOS arm64 runner for a push to main and cancels
   # the job after 900 s (#1003). A release and a manual run still run it.
   packaging-smoke-macos:
@@ -98,3 +104,9 @@ jobs:
         shell: bash
         run: |
           python -c "import ferro; print('Ferro imported successfully')"
+
+      - name: Import check with the fastapi extra
+        shell: bash
+        run: |
+          python -m pip install --find-links dist "ferro-orm[fastapi]"
+          python -c "import ferro.rest.fastapi"

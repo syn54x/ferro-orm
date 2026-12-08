@@ -310,11 +310,13 @@ jobs:
 
       # The floors are read from pyproject.toml, the one place that states them.
       # `uv pip install --resolution lowest-direct` would keep a newer installed
-      # version, so the resolution is written out and installed as pins.
+      # version, so the resolution is written out and installed as pins. The
+      # fastapi extra's floor brings a Starlette whose TestClient imports
+      # httpx, where the ci-test group's newer one imports httpx2.
       - name: Install the dependency floors
         run: |
-          uv pip compile --resolution lowest-direct pyproject.toml -o floors.txt
-          uv pip install -r floors.txt
+          uv pip compile --resolution lowest-direct --extra fastapi pyproject.toml -o floors.txt
+          uv pip install -r floors.txt httpx
 
       # From here on every `uv run` passes --no-sync: a bare one puts the
       # locked versions back. UV_NO_SYNC covers the `uv run` a test spawns

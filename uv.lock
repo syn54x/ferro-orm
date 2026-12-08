@@ -608,6 +608,9 @@ cli = [
     { name = "cyclopts" },
     { name = "rich" },
 ]
+fastapi = [
+    { name = "fastapi" },
+]
 
 [package.dev-dependencies]
 ci-lint = [
@@ -669,12 +672,13 @@ release = [
 requires-dist = [
     { name = "alembic", marker = "extra == 'alembic'", specifier = ">=1.18.1" },
     { name = "cyclopts", marker = "extra == 'cli'", specifier = ">=5,<6" },
+    { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.128" },
     { name = "pydantic", specifier = ">=2.12" },
     { name = "pydantic-settings", specifier = ">=2.15" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=14" },
     { name = "sqlalchemy", marker = "extra == 'alembic'", specifier = ">=2.0.46" },
 ]
-provides-extras = ["alembic", "cli"]
+provides-extras = ["alembic", "cli", "fastapi"]
 
 [package.metadata.requires-dev]
 ci-lint = [{ name = "prek", specifier = ">=0.2.25" }]
