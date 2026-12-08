@@ -280,7 +280,7 @@ def _refuse_not_a_column(name: str, key: str, model: type[Model], what: str) -> 
         f"{name}.{key} is {what}, which is not a column of {model.__name__}: a "
         "model input lists its model's columns by annotation and nothing else. "
         "To accept a value that is not a column, write a class of your own and "
-        f"hand its column values to the input, as {name}(**values)."
+        f"hand its column values to the input, as TypeAdapter({name}).validate_python(values)."
     )
 
 

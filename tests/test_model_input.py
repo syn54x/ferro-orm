@@ -909,7 +909,7 @@ NOT_A_COLUMN = (
     "SheetDraft.{name} is {what}, which is not a column of Sheet: a model input "
     "lists its model's columns by annotation and nothing else. To accept a value "
     "that is not a column, write a class of your own and hand its column values "
-    "to the input, as SheetDraft(**values)."
+    "to the input, as TypeAdapter(SheetDraft).validate_python(values)."
 )
 BODIES = {
     "default": ('title: str = "x"', OPTION),
