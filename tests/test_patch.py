@@ -1243,6 +1243,28 @@ def test_a_column_model_post_init_changes_is_kept():
     assert post.slug == "new"
 
 
+def test_a_refused_change_by_model_post_init_names_it_a_post_init_hook():
+    class PostInitKey(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+
+        def model_post_init(self, context: Any) -> None:
+            if self.title == "New":
+                self.__dict__["id"] = 99
+
+    row = PostInitKey.model_construct(id=1, title="Old")
+
+    with pytest.raises(TypeError) as refused:
+        row.patch({"title": "New"})
+
+    assert str(refused.value) == (
+        "patch() cannot keep PostInitKey.id, which the post-init hook "
+        "PostInitKey.model_post_init changed: it is the primary key, which patch "
+        "never changes. Change PostInitKey.model_post_init to leave id as it is."
+    )
+    assert (row.id, row.title) == (1, "Old")
+
+
 def test_a_column_a_types_own_info_validator_changes_is_kept():
     from pydantic_core import core_schema
 

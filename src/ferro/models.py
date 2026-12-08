@@ -956,20 +956,17 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         its type and its `@field_validator`s, with `info.data` holding the
         rest of the row (a later sent field reads as stored). Then the
         model's `@model_validator`s run once on the row the sent fields make
-        with the stored ones. An unsent column is not validated, so a row
-        saved before a rule was tightened is patchable when the patch leaves
-        that column alone, and a column holding a retired enum label keeps
-        it. A `@field_validator` on an unsent column does not run, as with
-        Pydantic's own validated assignment: write a rule over two columns
-        as a `@model_validator`. A `None` for a nullable column clears it; for
+        with the stored ones. A `@field_validator` on a column the patch
+        leaves as it is does not run, as with Pydantic's own validated
+        assignment: write a rule over two columns as a `@model_validator`. A `None` for a nullable column clears it; for
         a column the model declares non-nullable, it is refused.
 
         A refusal reports only what was sent: an error at a sent field keeps
         its own input, and any other error, such as a model validator's,
         carries the sent mapping as its input, never the stored row. On
         success the sent fields are set and the instance stays saved; on any
-        refusal it is left as it was. Write the change with
-        `await instance.save(only=sent)`. The
+        refusal it is left as it was. Write the change by saving the names
+        it returns: `await instance.save(only=instance.patch(sent))`. The
         [Mutations guide](../guide/mutations.md#partial-updates-from-a-mapping-with-patch)
         shows it in use.
 
@@ -998,7 +995,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a retired column, a frozen field, a column
                 of a frozen model or no column of the model; or a validator
                 changed the primary key, a generated column or a frozen
-                field. The message names the fix. Also raised when
+                field, or a `before` model validator returned a row without
+                a sent field. The message names the fix. Also raised when
                 the model's Pydantic schema has a layout `patch` cannot
                 read, such as one a custom `__get_pydantic_core_schema__`
                 wraps.

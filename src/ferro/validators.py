@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import pydantic
 from pydantic import ValidationInfo
@@ -21,6 +21,38 @@ from .serializers import _positional_count
 # Pydantic's decorators are overloaded on the function's shape, which a wrapper
 # built at runtime cannot state; called untyped.
 _pydantic: Any = pydantic
+
+
+class Wrapped(NamedTuple):
+    """The user's function a load-skipping wrapper runs."""
+
+    function: Callable[..., Any]
+    """The function the user wrote."""
+    takes_info: bool
+    """Whether it reads `info`; the wrapper always takes it, to read the load marker."""
+
+
+_WRAPPED = "__ferro_wrapped__"
+"""The attribute a load-skipping wrapper keeps the user's function in."""
+
+
+def _wraps(wrapper: Callable[..., Any], function: Any, takes_info: bool) -> None:
+    """Mark `wrapper` as running the user's `function`."""
+    setattr(wrapper, _WRAPPED, Wrapped(function, takes_info))
+
+
+def wrapped(validator: Any) -> Wrapped | None:
+    """Return the user's function a load-skipping wrapper runs.
+
+    Args:
+        validator: A validator function as a core schema holds it, bound or
+            not.
+
+    Returns:
+        The user's function and whether it reads `info`; `None` for any
+            validator Ferro did not wrap.
+    """
+    return getattr(getattr(validator, "__func__", validator), _WRAPPED, None)
 
 
 def _loading(info: ValidationInfo) -> bool:
@@ -82,6 +114,8 @@ def _skipping(function: Any, mode: str, *, handled: bool) -> Any:
             return value
         return run(cls, value, None, info)
 
+    _wraps(with_handler, raw, takes_info)
+    _wraps(without_handler, raw, takes_info)
     return classmethod(with_handler) if handled else classmethod(without_handler)
 
 
@@ -214,6 +248,7 @@ def model_validator(
                 return self
             return method(self, info) if takes_info else method(self)
 
+        _wraps(validate, method, takes_info)
         return decorate(validate)
 
     return wrap
@@ -261,6 +296,7 @@ def AfterValidator(  # noqa: N802
             return value
         return func(value, info) if takes_info else func(value)
 
+    _wraps(validate, func, takes_info)
     return _pydantic.AfterValidator(validate)
 
 
@@ -310,6 +346,7 @@ def BeforeValidator(  # noqa: N802
             return value
         return func(value, info) if takes_info else func(value)
 
+    _wraps(validate, func, takes_info)
     return _pydantic.BeforeValidator(validate, json_schema_input_type)
 
 
@@ -360,6 +397,7 @@ def PlainValidator(  # noqa: N802
             return handler(value)
         return func(value, info) if takes_info else func(value)
 
+    _wraps(validate, func, takes_info)
     return _pydantic.WrapValidator(validate, json_schema_input_type)
 
 
@@ -413,4 +451,5 @@ def WrapValidator(  # noqa: N802
             return handler(value)
         return func(value, handler, info) if takes_info else func(value, handler)
 
+    _wraps(validate, func, takes_info)
     return _pydantic.WrapValidator(validate, json_schema_input_type)

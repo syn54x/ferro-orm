@@ -19,10 +19,12 @@ response and a `ServerRefusal` as a server error; this file holds the split
 once, without a framework.
 """
 
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import BaseModel, ConfigDict
 from pydantic import (
+    AfterValidator,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -30,6 +32,7 @@ from pydantic import (
     model_validator,
 )
 
+import ferro
 from ferro import Field, Model, ModelInput, ModelUpdate
 from ferro.model_input import ClientRefusal, ServerRefusal, classify_refusal
 
@@ -317,18 +320,20 @@ def test_a_required_column_nobody_gave_is_a_server_value_to_pass():
     )
 
 
+# The tag's default is validated, so it is a candidate beside the validators.
 @pytest.mark.parametrize(
     ("form", "candidates"),
     [
         (
             RefusalTagPageCreate,
-            "the validator RefusalTagPage._tag_from_title. Change "
+            "the default of RefusalTagPage.tag, the validator "
             "RefusalTagPage._tag_from_title",
         ),
         (
             RefusalBusyTagPageCreate,
-            "one of the validators RefusalBusyTagPage.unrelated, "
-            "RefusalBusyTagPage._tag_from_title. Change that validator",
+            "the default of RefusalBusyTagPage.tag, the model validator "
+            "RefusalBusyTagPage.unrelated, the validator "
+            "RefusalBusyTagPage._tag_from_title",
         ),
     ],
     ids=["field-validator", "with-an-unrelated-model-validator"],
@@ -340,15 +345,9 @@ def test_a_derived_column_names_every_candidate_and_none_as_certain(form, candid
     assert refusal == ServerRefusal(
         body=body,
         message=HEAD.format(model=model, status=422)
-        + f" The value at tag was set by {candidates} so it gives tag a value "
-        f"{model} accepts.",
+        + f" The value at tag came from one of: {candidates}. Change that one so it "
+        f"gives tag a value {model} accepts.",
     )
-
-
-WHOLE = (
-    " The row was refused as a whole, and the code that built the body gave its "
-    "values: fix the values passed to {form}()."
-)
 
 
 @pytest.mark.parametrize("kind", ["create", "update"])
@@ -374,8 +373,258 @@ def test_a_refusal_of_the_row_as_a_whole_is_the_codes_on_a_built_body(form):
         error = _refusal(lambda: body.update_instance(RefusalNote(id=1, title="t")))
     assert error.errors()[0]["loc"] == ()
     refusal = classify_refusal(error, 400)
+    # The create passed a server value, which may be the one at fault too.
+    gave, fix = (
+        (
+            "the code that built the body and the server gave",
+            "RefusalNoteTitled() and to RefusalNoteTitled.create_instance()",
+        )
+        if form is RefusalNoteTitled
+        else ("the code that built the body gave", "RefusalNoteEdit()")
+    )
     assert refusal == ServerRefusal(
         body=body,
         message=HEAD.format(model="RefusalNote", status=400)
-        + WHOLE.format(form=form.__name__),
+        + f" The row was refused as a whole, and {gave} its values: fix the "
+        f"values passed to {fix}.",
     )
+
+
+def _strip(value: str) -> str:
+    return value.strip()
+
+
+WrappedTitle = Annotated[str, ferro.AfterValidator(_strip, skip_on_load=True)]
+
+
+class RefusalMeta(BaseModel):
+    """A nested JSON value whose own validator reads `info`."""
+
+    label: str = ""
+
+    @field_validator("label")
+    @classmethod
+    def _labelled(cls, value: str, info: ValidationInfo) -> str:
+        return value
+
+
+class RefusalWrappedPage(Model):
+    """A page whose slug a model validator derives, beside Ferro's load-skipping wrappers."""
+
+    __ferro_table__ = "model_input_refusal_wrapped_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: WrappedTitle
+    tag: Annotated[str, ferro.BeforeValidator(_strip, skip_on_load=True)] = ""
+    meta: RefusalMeta | None = None
+    slug: str = Field(default="", max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
+        return data
+
+
+class RefusalWrappedPageCreate(ModelInput[RefusalWrappedPage]):
+    title: WrappedTitle
+
+
+def test_a_derived_column_names_only_the_users_own_candidates():
+    # A wrapper whose function reads no info validates only its own field, and
+    # a nested model's validators cannot set a column of this row.
+    body = _sent(RefusalWrappedPageCreate, {"title": "A Much Longer Title"})
+    refusal = classify_refusal(_refusal(lambda: body.create_instance()), 422)
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model="RefusalWrappedPage", status=422)
+        + " The value at slug was set by the model validator "
+        "RefusalWrappedPage._slug_from_title. Change "
+        "RefusalWrappedPage._slug_from_title so it gives slug a value "
+        "RefusalWrappedPage accepts.",
+    )
+
+
+def _too_long() -> str:
+    return "far too long a code"
+
+
+class RefusalMemo(Model):
+    __ferro_table__ = "model_input_refusal_memo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default_factory=_too_long, max_length=10, validate_default=True)
+
+
+class RefusalMemoCreate(ModelInput[RefusalMemo]):
+    title: str
+
+
+class RefusalStrictMemo(Model):
+    __ferro_table__ = "model_input_refusal_strict_memo"
+
+    model_config = ConfigDict(validate_default=True)
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    rank: int = Field(default=-1, gt=0)
+
+
+class RefusalStrictMemoCreate(ModelInput[RefusalStrictMemo]):
+    title: str
+
+
+@pytest.mark.parametrize(
+    ("form", "key", "source"),
+    [
+        (RefusalMemoCreate, "code", "RefusalMemo.code's default_factory"),
+        (RefusalStrictMemoCreate, "rank", "RefusalStrictMemo.rank's default"),
+    ],
+    ids=["field", "model-config"],
+)
+def test_a_refused_default_names_the_default_as_its_source(form, key, source):
+    # Nothing could have changed the column, so its value is the default.
+    body = _sent(form, {"title": "t"})
+    refusal = classify_refusal(_refusal(lambda: body.create_instance()), 422)
+    model = form.dto_model.__name__
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model=model, status=422)
+        + f" The value at {key} came from {source}. Change {source} so it gives "
+        f"{key} a value {model} accepts.",
+    )
+
+
+class RefusalNormalMemo(Model):
+    """A validated default beside a model validator that never touches it."""
+
+    __ferro_table__ = "model_input_refusal_normal_memo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default_factory=_too_long, max_length=10, validate_default=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("title"), str):
+            return {**data, "title": data["title"].strip()}
+        return data
+
+
+class RefusalNormalMemoCreate(ModelInput[RefusalNormalMemo]):
+    title: str
+
+
+LambdaTitle = Annotated[str, AfterValidator(lambda value, info: value.strip())]
+
+
+class RefusalLambdaMemo(Model):
+    """A validated default beside an anonymous validator that reads `info`."""
+
+    __ferro_table__ = "model_input_refusal_lambda_memo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: LambdaTitle
+    rank: int = Field(default=-1, gt=0, validate_default=True)
+
+
+class RefusalLambdaMemoCreate(ModelInput[RefusalLambdaMemo]):
+    title: LambdaTitle
+
+
+# A validated default is a candidate beside every validator that could have set
+# the column; neither is named as certain.
+@pytest.mark.parametrize(
+    ("form", "key", "listed"),
+    [
+        (
+            RefusalNormalMemoCreate,
+            "code",
+            "the default_factory of RefusalNormalMemo.code, the model validator "
+            "RefusalNormalMemo._normalize",
+        ),
+        (
+            RefusalLambdaMemoCreate,
+            "rank",
+            "the default of RefusalLambdaMemo.rank, the validator on "
+            "RefusalLambdaMemo.title",
+        ),
+    ],
+    ids=["default-and-model-validator", "default-and-anonymous-validator"],
+)
+def test_a_validated_default_is_listed_beside_the_validators(form, key, listed):
+    body = _sent(form, {"title": " hi "})
+    refusal = classify_refusal(_refusal(lambda: body.create_instance()), 422)
+    model = form.dto_model.__name__
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model=model, status=422)
+        + f" The value at {key} came from one of: {listed}. Change that one so it "
+        f"gives {key} a value {model} accepts.",
+    )
+
+
+def test_an_anonymous_validator_is_named_by_the_field_it_sits_on():
+    from ferro._patch import changers, who_changed
+
+    found = changers(RefusalLambdaMemo, reader="r", fix="f")
+    assert [changer.name for changer in found] == [
+        "the validator on RefusalLambdaMemo.title"
+    ]
+    assert who_changed(found) == (
+        "the validator on RefusalLambdaMemo.title",
+        "Change the validator on RefusalLambdaMemo.title",
+    )
+
+
+class RefusalDropper(Model):
+    """A model whose before validator hands patch() back a broken row."""
+
+    __ferro_table__ = "model_input_refusal_dropper"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tidy(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("title") == "drop":
+            return {key: value for key, value in data.items() if key != "title"}
+        if isinstance(data, dict) and data.get("title") == "list":
+            return list(data.items())
+        if isinstance(data, dict) and data.get("title") == "none":
+            return None  # the forgotten `return data`
+        if isinstance(data, dict) and data.get("title") == "int":
+            return 1
+        return data
+
+
+class RefusalDropperEdit(ModelUpdate[RefusalDropper]):
+    title: str
+
+
+@pytest.mark.parametrize(
+    ("title", "returned"),
+    [
+        ("drop", "a dict without title"),
+        ("list", "a list"),
+        ("none", "None"),
+        ("int", "an int"),
+    ],
+)
+def test_a_before_validator_that_breaks_the_patch_row_is_the_developers_type_error(
+    title, returned
+):
+    body = _sent(RefusalDropperEdit, {"title": title})
+    with pytest.raises(TypeError) as refused:
+        body.update_instance(RefusalDropper(id=1, title="t"))
+    assert str(refused.value) == (
+        "patch() cannot read the row the model validator RefusalDropper._tidy "
+        f"returned: it is {returned}, and patch() needs a dict holding every field "
+        "it sends. Change RefusalDropper._tidy to return the row it was given as a "
+        "dict, with every field in it."
+    )
+    assert classify_refusal(refused.value, 422) is None

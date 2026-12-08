@@ -816,6 +816,9 @@ class LsPage(Model):
     @model_validator(mode="before")
     @classmethod
     def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("title") == "drop":
+            # Breaks the row patch() hands it: the developer's bug, never the client's.
+            return {key: value for key, value in data.items() if key != "title"}
         if isinstance(data, dict) and "title" in data:
             return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
         return data
@@ -908,6 +911,31 @@ def test_a_column_a_model_validator_derives_is_a_500_naming_it(method, path):
         "server error rather than show them to the client in a 400. The value at "
         "slug was set by the model validator LsPage._slug_from_title. Change "
         "LsPage._slug_from_title so it gives slug a value LsPage accepts."
+    )
+
+
+# A before model validator that breaks the row patch() reads is the
+# developer's bug: patch() raises a TypeError naming it, never a 400.
+def test_a_validator_that_breaks_the_patch_row_is_a_500_naming_it():
+    raised: list[Exception] = []
+
+    def caught(request: Any, error: Exception) -> Response[None]:
+        raised.append(error)
+        return Response(None, status_code=500)
+
+    app = Litestar(
+        route_handlers=[update_page],
+        plugins=[FerroPlugin()],
+        exception_handlers={TypeError: caught},
+    )
+    with _logged() as records, TestClient(app) as client:
+        response = client.patch("/pages/1", json={"title": "drop"})
+    assert response.status_code == 500, response.text
+    assert records == []
+    [error] = raised
+    assert (
+        str(error)
+        == "patch() cannot read the row the model validator LsPage._slug_from_title returned: it is a dict without title, and patch() needs a dict holding every field it sends. Change LsPage._slug_from_title to return the row it was given as a dict, with every field in it."
     )
 
 
