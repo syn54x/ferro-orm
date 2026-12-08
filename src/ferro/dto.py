@@ -5,9 +5,12 @@ around a lambda that names columns. `create_dto` checks one declaration and
 raises every refusal; the metaclass calls it once per entry of a class's own
 `__ferro_dtos__`, so a declared DTO and a made one pass the same checks. A
 read DTO resolves to a model reader class (`ferro.reader`), a write or update
-DTO to a model input class (`ferro.model_input`), and a class declared on
-`ModelInput` or `ModelUpdate` runs the same checks through `_resolve_dto`.
+DTO to a model input class (`ferro.model_input`).
 
+A class declared on `ModelReader`, `ModelInput` or `ModelUpdate` is checked
+by `declared_class_dto`, whose refusals name the class line or field, over
+the column checks a listed column gets (`_check_column`). Every DTO class's
+metaclass answers its record's facts through `DtoClassMeta`.
 `declared_field_refusal` is the one comparison of a field a developer
 declares on a DTO class with the field it must match.
 """
@@ -27,6 +30,8 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    NoReturn,
+    TypeVar,
     Union,
     get_args,
     cast,
@@ -51,6 +56,8 @@ if TYPE_CHECKING:
 
 FERRO_DTOS = "__ferro_dtos__"
 """The class attribute a model declares its DTOs in."""
+
+M = TypeVar("M", bound="Model")
 
 DtoKind = Literal["read", "write", "update"]
 """What a DTO carries: a saved row out, a new row in, or a change to a row."""
@@ -411,7 +418,6 @@ def _resolve_dto(
     declaration: Read | Write | Update,
     *,
     where: str | None = None,
-    declared_class: bool = False,
 ) -> Dto:
     """Run every check of `create_dto` and return the DTO's `Dto` record.
 
@@ -421,9 +427,6 @@ def _resolve_dto(
         declaration: The `Read`, `Write` or `Update` to check.
         where: What a refusal names as the place it was made. Defaults to
             the `__ferro_dtos__` entry, or the `create_dto(...)` call.
-        declared_class: Whether the columns are the fields of a class
-            named `where`, so a refusal names the field to remove, not the
-            lambda. Defaults to `False`.
 
     Returns:
         The DTO's record, its columns in the order the model declares them.
@@ -466,9 +469,16 @@ def _resolve_dto(
         )
     row = _row_name(declaration.columns, model)
     listed = _listed_names(where, declaration, row)
+    kind = type(declaration).__name__
     for column in listed:
         _check_column(
-            model, where, declaration, column, row, declared_class=declared_class
+            model,
+            declaration.kind,
+            column,
+            row,
+            listed=f"{where} lists {row}.{column}",
+            drop=f"remove {row}.{column} from the {kind} lambda",
+            leave_out=f"leave {row}.{column} out of the Read lambda",
         )
     nested = (
         _checked_nesting(model, where, declaration.nested, row)
@@ -574,25 +584,28 @@ def _listed_names(where: str, declaration: _Declaration, row: str) -> list[str]:
 
 def _check_column(
     model: type[Model],
-    where: str,
-    declaration: _Declaration,
+    kind: DtoKind,
     name: str,
     row: str,
     *,
-    declared_class: bool = False,
+    listed: str,
+    drop: str,
+    leave_out: str,
 ) -> None:
-    """Refuse one listed name its DTO's kind may not carry, naming the fix."""
+    """Refuse one listed name a DTO of `kind` may not carry, naming the fix.
+
+    Args:
+        model: The model whose columns the DTO lists.
+        kind: The DTO's kind.
+        name: The listed name.
+        row: The name a refusal gives the model's row, as `article`.
+        listed: Where the name is listed, the refusal's subject.
+        drop: How to stop listing it.
+        leave_out: How a reader leaves it out.
+    """
     model_name = model.__name__
-    kind = type(declaration).__name__
-    if declared_class:
-        listed = f"{where}.{name} reads {row}.{name}"
-        drop = leave_out = f"remove {where}.{name}"
-    else:
-        listed = f"{where} lists {row}.{name}"
-        drop = f"remove {row}.{name} from the {kind} lambda"
-        leave_out = f"leave {row}.{name} out of the Read lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
-    if isinstance(relation, ForwardRelation) and declaration.kind == "read":
+    if isinstance(relation, ForwardRelation) and kind == "read":
         raise TypeError(
             f"{listed}, a relation, not a column of {model_name}: list "
             f"{row}.{relation.fk_column}, or nest it with "
@@ -609,10 +622,12 @@ def _check_column(
         )
     field_info = model.model_fields.get(name)
     if field_info is None:
+        why = ""
         if relation is not None:
             what = _list_relation_kind(relation)
-            if declared_class:
-                raise TypeError(f"{listed}, {what}: {drop}: {_beside_owner(relation)}")
+            if kind == "read":
+                reason = _beside_owner(relation)
+                why = f" {reason[:1].upper()}{reason[1:]}."
         elif name in model.model_computed_fields:
             what = "a computed field"
         elif isinstance(inspect.getattr_static(model, name, None), property):
@@ -625,10 +640,10 @@ def _check_column(
                 f"{_RAILS}: {drop}, or write that class yourself."
             )
         raise TypeError(
-            f"{listed}, {what}, which is not a column of {model_name}. "
+            f"{listed}, {what}, which is not a column of {model_name}.{why} "
             f"{_RAILS}: {drop}, or write that class yourself."
         )
-    if declaration.kind == "read":
+    if kind == "read":
         _check_read_column(model, listed, field_info, name, leave_out)
         return
     if name in model.__ferro_generated__:
@@ -636,7 +651,7 @@ def _check_column(
             f"{listed}, a generated column the database computes, which a "
             f"client cannot set: {drop}, and list it in a Read DTO to send it out"
         )
-    if declaration.kind == "write":
+    if kind == "write":
         return
     if name == model.__ferro_pk__:
         raise TypeError(
@@ -689,6 +704,347 @@ def _check_read_column(
             f"{_type_text(field_info.annotation)}, PlainSerializer(...)]`, or "
             f"{leave_out}"
         )
+
+
+# A DTO declared as a class, `class ArticleCard(ModelReader[Article])`.
+
+_CLASS_BODY = frozenset(
+    {
+        "__module__",
+        "__qualname__",
+        "__doc__",
+        "__annotations__",
+        "__annotate__",
+        "__annotate_func__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__orig_bases__",
+        "__classcell__",
+        "__classdictcell__",
+        "__type_params__",
+    }
+)
+"""The names Python itself puts in a class body."""
+
+_FORM_NAMES: dict[DtoKind, str] = {
+    "read": "ModelReader",
+    "write": "ModelInput",
+    "update": "ModelUpdate",
+}
+"""The base a class of each kind is declared on."""
+
+_VERBS: dict[DtoKind, str] = {"read": "reads", "write": "takes", "update": "takes"}
+"""What a class of each kind does with a column."""
+
+
+def _noun(kind: DtoKind) -> str:
+    """What a class of `kind` is called in a refusal."""
+    return "model reader" if kind == "read" else "model input"
+
+
+def dto_record(cls: type) -> Dto:
+    """The checked DTO record a DTO's class keeps, refused on the form it is declared on.
+
+    Args:
+        cls: A model reader or model input class.
+
+    Returns:
+        Its `Dto` record.
+
+    Raises:
+        AttributeError: `cls` is `ModelReader`, `ModelInput`, `ModelUpdate`
+            or a parametrization of one, which keeps none.
+    """
+    dto = cls.__dict__.get("__ferro_dto__")
+    if dto is None:
+        from .model_input import ModelInput, ModelUpdate
+        from .reader import ModelReader
+
+        forms: dict[type, DtoKind] = {
+            ModelReader: "read",
+            ModelInput: "write",
+            ModelUpdate: "update",
+        }
+        kind = next(kind for form, kind in forms.items() if issubclass(cls, form))
+        example = {"read": "Card", "write": "Draft", "update": "Edit"}[kind]
+        raise AttributeError(
+            f"{cls.__name__} is the base a DTO is declared on, not a DTO: take "
+            f"one from Model.dtos(), make one with create_dto(name, Model, "
+            f"{kind.capitalize()}(...)), or declare one, as class "
+            f"Article{example}({_FORM_NAMES[kind]}[Article])"
+        )
+    return dto
+
+
+class DtoClassMeta(type):
+    """The facts every DTO's class answers, read from its `Dto` record.
+
+    The builder sets the record after the class is made: while Pydantic
+    builds a reader it reads `getattr(cls, field)` as a bare field's
+    default, so a property that answered then would become the default of
+    a column named `dto_kind`.
+    """
+
+    @property
+    def dto_name(cls) -> str:
+        """The DTO's name: the class's own name."""
+        return dto_record(cls).name
+
+    @property
+    def dto_kind(cls) -> DtoKind:
+        """`"read"` for a reader, `"write"` for a new row, `"update"` for a change to one."""
+        return dto_record(cls).kind
+
+    @property
+    def dto_model(
+        cls: type[ModelReader[M]] | type[ModelInput[M]] | type[ModelUpdate[M]],
+    ) -> type[M]:
+        """The model whose columns the DTO lists."""
+        return cast("type[M]", dto_record(cls).model)
+
+    @property
+    def dto_columns(cls) -> tuple[str, ...]:
+        """The field names the DTO lists, in the order the model declares them."""
+        return dto_record(cls).columns
+
+
+def declared_class_dto(
+    name: str,
+    kind: DtoKind,
+    bases: tuple[type, ...],
+    namespace: Mapping[str, Any],
+    local_names: Mapping[str, Any],
+    *,
+    form: type | None,
+    bound: object,
+) -> tuple[Dto, dict[str, Any]]:
+    """Check a class declared on `ModelReader`, `ModelInput` or `ModelUpdate`.
+
+    Each form's class passes the same checks, and each refusal names the
+    class line or the class field to change.
+
+    Args:
+        name: The class's name.
+        kind: The kind of DTO the form makes.
+        bases: The class's bases.
+        namespace: The class body.
+        local_names: The names the class statement sees, for an annotation
+            written as a string.
+        form: The base the class line declares on, or `None` where it
+            names only a declared DTO's class.
+        bound: What `form` binds as the model, or `None` where it binds none.
+
+    Returns:
+        The DTO's record, and the body's annotations by field. A reader's
+            forward relations are among the annotations, not the columns.
+
+    Raises:
+        TypeError: The class line binds no model or has a second base, the
+            body holds anything but annotated fields, or a field names no
+            column a DTO of `kind` may list; each names the fix.
+    """
+    model = _declared_model(name, kind, bases, form, bound)
+    # A plain class reads the body's annotations as Python evaluates them.
+    probe = type(name, (), dict(namespace))
+    annotations = inspect.get_annotations(probe, eval_str=True, locals=local_names)
+    for key, value in namespace.items():
+        if key not in _CLASS_BODY and key not in annotations:
+            what = "a method" if hasattr(type(value), "__get__") else "an attribute"
+            _refuse_not_a_column(name, kind, key, model, what)
+    for key, annotation in annotations.items():
+        if annotation is ClassVar or get_origin(annotation) is ClassVar:
+            _refuse_not_a_column(name, kind, key, model, "a ClassVar")
+    relations = getattr(model, "__ferro_relations__", {})
+    columns = [
+        key for key in annotations
+        if kind != "read" or not isinstance(relations.get(key), ForwardRelation)
+    ]  # fmt: skip
+    where = f"class {name}({_FORM_NAMES[kind]}[{model.__name__}])"
+    if not columns:
+        raise TypeError(
+            f"{where} lists no column: declare each column it {_VERBS[kind]} by "
+            f"annotation, such as `{_first_line(model, kind)}`."
+        )
+    declared = model.__dict__.get(FERRO_DTOS)
+    if isinstance(declared, dict) and name in declared:
+        raise TypeError(
+            f"{where} takes the name {name}, which {model.__name__}.{FERRO_DTOS} "
+            "already declares: give the class another name"
+        )
+    row = _snake(model.__name__)
+    for column in columns:
+        _check_column(
+            model,
+            kind,
+            column,
+            row,
+            listed=f"{name}.{column} {_VERBS[kind]} {row}.{column}",
+            drop=f"remove {name}.{column}",
+            leave_out=f"remove {name}.{column}",
+        )
+    dto = Dto(
+        name=name,
+        kind=kind,
+        model=model,
+        columns=tuple(field for field in model.model_fields if field in columns),
+    )
+    return dto, annotations
+
+
+_DECLARED_CLASS = "__ferro_declared_class__"
+"""The attribute marking a DTO's class declared as a class, not made from a lambda."""
+
+
+def mark_declared_class(cls: type) -> None:
+    """Mark a DTO's class as declared, so a later refusal names a field to declare.
+
+    Args:
+        cls: The class `declared_class_dto` checked, once built.
+    """
+    type.__setattr__(cls, _DECLARED_CLASS, True)
+
+
+def _declared_model(
+    name: str,
+    kind: DtoKind,
+    bases: tuple[type, ...],
+    form: type | None,
+    bound: object,
+) -> type[Model]:
+    """The model a declared class's line binds, refusing any other line."""
+    from .models import Model
+
+    form_name = _FORM_NAMES[kind]
+    shown = getattr(bound, "__name__", repr(bound))
+    line = ", ".join(
+        (form_name if bound is None else f"{form_name}[{shown}]")
+        if base is form
+        else base.__name__
+        for base in bases
+    )
+    where = f"class {name}({line})"
+    parent = next((base for base in bases if "__ferro_dto__" in base.__dict__), None)
+    if parent is not None:
+        record = dto_record(parent)
+        declare = f"{_FORM_NAMES[record.kind]}[{record.model.__name__}]"
+        raise TypeError(
+            f"{where} subclasses {parent.__name__}, a {_noun(record.kind)}: declare "
+            f"it as class {name}({declare}) and list each column it "
+            f"{_VERBS[record.kind]}."
+        )
+    fix = (
+        f"declare it as class {name}({form_name}[<Model>]), with the Model whose "
+        f"columns it {_VERBS[kind]} in place of <Model>."
+    )
+    if bound is None:
+        raise TypeError(f"{where} names no model: {fix}")
+    if not (isinstance(bound, type) and issubclass(bound, Model)):
+        raise TypeError(f"{where} binds {shown}, which is not a Model: {fix}")
+    if len(bases) > 1:
+        other = next(base for base in bases if base is not form)
+        raise TypeError(
+            f"{where} has a second base, {other.__name__}: declare it as class "
+            f"{name}({form_name}[{bound.__name__}]), and write a class of your "
+            "own for what is not a column."
+        )
+    return bound
+
+
+def _first_line(model: type[Model], kind: DtoKind) -> str:
+    """The field line a declared class of `kind` would start with, as `id: int`."""
+    key = model.__ferro_pk__
+    fields = list(model.model_fields)
+    if kind == "read":
+        return _column_line(model, kind, key or fields[0])
+    return _column_line(model, kind, next((f for f in fields if f != key), fields[0]))
+
+
+def _column_line(model: type[Model], kind: DtoKind, column: str) -> str:
+    """The line a declared class of `kind` writes for one column of `model`."""
+    info = model.model_fields[column]
+    if kind == "read" and column == model.__ferro_pk__:
+        from .reader import _key_field
+
+        info = _key_field(info)
+    return _field_line(column, info)
+
+
+def _refuse_not_a_column(
+    name: str, kind: DtoKind, key: str, model: type[Model], what: str
+) -> NoReturn:
+    """Refuse a class body entry that is not a column of the class's model."""
+    if kind == "read":
+        own = (
+            "For a value that is not a column, write a class of your own and "
+            "fill it from the reader's rows."
+        )
+    else:
+        own = (
+            "To accept a value that is not a column, write a class of your own "
+            "and hand its column values to the input, as "
+            f"TypeAdapter({name}).validate_python(values)."
+        )
+    raise TypeError(
+        f"{name}.{key} is {what}, which is not a column of {model.__name__}: a "
+        f"{_noun(kind)} lists its model's columns by annotation and nothing "
+        f"else. {own}"
+    )
+
+
+def refuse_declared_fields(
+    name: str,
+    annotations: Mapping[str, Any],
+    namespace: Mapping[str, Any],
+    expected: Mapping[str, FieldInfo],
+    *,
+    source: str,
+) -> None:
+    """Refuse a declared class's field written unlike the field it must match.
+
+    Args:
+        name: The class's name.
+        annotations: The body's annotations by field.
+        namespace: The class body, for each field's assigned value.
+        expected: The field each annotated name must match.
+        source: What `expected` comes from, as a refusal names it.
+
+    Raises:
+        TypeError: The first field `declared_field_refusal` refuses, in its
+            words.
+    """
+    for field_name, annotation in annotations.items():
+        declared = (
+            FieldInfo.from_annotated_attribute(annotation, namespace[field_name])
+            if field_name in namespace
+            else FieldInfo.from_annotation(annotation)
+        )
+        refusal = declared_field_refusal(
+            f"{name}.{field_name}",
+            field_name,
+            declared,
+            expected[field_name],
+            source=source,
+        )
+        if refusal is not None:
+            raise TypeError(refusal)
+
+
+def add_column_fix(dto_class: type, column: str) -> str:
+    """How to make a DTO's class list one more column, as its columns were written.
+
+    Args:
+        dto_class: A model reader or model input class.
+        column: A column of its model it does not list.
+
+    Returns:
+        The edit, as `list article.body in ArticleCard's Read lambda`, or,
+            for a declared class, as ``declare `body: str` on ArticleCard``.
+    """
+    dto = dto_record(dto_class)
+    if dto_class.__dict__.get(_DECLARED_CLASS):
+        return f"declare `{_column_line(dto.model, dto.kind, column)}` on {dto.name}"
+    row = _snake(dto.model.__name__)
+    return f"list {row}.{column} in {dto.name}'s {dto.kind.capitalize()} lambda"
 
 
 # A read DTO nests a forward-related row as the related model's own reader.
