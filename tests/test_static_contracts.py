@@ -653,3 +653,32 @@ def test_model_dtos_types_each_entry_as_what_it_resolves_to():
         f"Model.dtos() entries must type-check once narrowed:\n{result.stdout}\n"
         f"{result.stderr}"
     )
+
+
+def test_a_declared_reader_is_a_real_type_to_the_type_checker():
+    """A fetch through `class ColumnCard(ModelReader[Column])` returns it, a
+    list fetch a list of it, a row's field and nested reader read as declared,
+    and a predicate may name a column the reader does not list."""
+    result = _run_ty(FIXTURES / "good_declared_readers.py")
+    assert result.returncode == 0, (
+        f"declared readers must type-check cleanly:\n{result.stdout}\n"
+        f"{result.stderr}"
+    )
+
+
+def test_a_declared_reader_misuse_fails_the_type_checker():
+    """An unlisted column read off a row, a row assigned to the model's type
+    and a list of rows to `list[<Model>]` are each flagged, on their own lines."""
+    result = _run_ty(FIXTURES / "bad_declared_readers.py")
+    assert result.returncode != 0, "bad_declared_readers.py must fail ty"
+    # Every diagnostic, a warning included, so no other one slips by.
+    found = sorted(
+        (int(line.split(":")[1]), line.split("[", 1)[1].split("]")[0])
+        for line in result.stdout.splitlines()
+        if "bad_declared_readers.py:" in line
+    )
+    assert found == [
+        (22, "unresolved-attribute"),
+        (23, "invalid-assignment"),
+        (24, "invalid-assignment"),
+    ], result.stdout
