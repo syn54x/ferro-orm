@@ -134,7 +134,9 @@ def validate_patch(
     return changed
 
 
-def fields_schema(model_cls: type[Model], *, reader: str, fix: str) -> tuple[Any, list[Any], list[Any]]:
+def fields_schema(
+    model_cls: type[Model], *, reader: str, fix: str
+) -> tuple[Any, list[Any], list[Any]]:
     """Return the model's `model-fields` node, the definitions it may refer to, and the nodes around it.
 
     The nodes around it, outermost first, are the model's validators and

@@ -347,9 +347,7 @@ def test_a_fastapi_app_taking_a_model_input_over_a_model_that_refers_to_itself_s
     install(app)
     with TestClient(app) as client:
         assert "/trees" in client.get("/openapi.json").json()["paths"]
-        planted = client.post(
-            "/trees", json={"name": "oak", "kids": [{"name": "ash"}]}
-        )
+        planted = client.post("/trees", json={"name": "oak", "kids": [{"name": "ash"}]})
 
     assert planted.json() == {"name": "oak", "kids": ["ash"]}
 
