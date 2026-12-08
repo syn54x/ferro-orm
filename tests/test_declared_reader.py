@@ -152,9 +152,7 @@ async def test_a_declared_reader_is_the_reader_the_builder_makes(db_url):
         id: int
         title: str
 
-    built = create_dto(
-        "EssayRead", Essay, Read(lambda essay: (essay.id, essay.title))
-    )
+    built = create_dto("EssayRead", Essay, Read(lambda essay: (essay.id, essay.title)))
 
     assert type(EssayRead) is type(built)
     assert _fields(EssayRead) == _fields(built)
@@ -199,9 +197,7 @@ async def test_a_declared_reader_behaves_as_create_dtos_reader(db_url):
         id: int
         title: str
 
-    made = create_dto(
-        "EssayCard", Essay, Read(lambda essay: (essay.id, essay.title))
-    )
+    made = create_dto("EssayCard", Essay, Read(lambda essay: (essay.id, essay.title)))
 
     for fact in ("dto_name", "dto_kind", "dto_model", "dto_columns"):
         assert getattr(EssayCard, fact) == getattr(made, fact)
@@ -339,7 +335,11 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
             "EssayCard.title",
             "Write `title: str`.",
         ),
-        ("def shout(self) -> str:\n    return self.title", "EssayCard.shout", OWN_CLASS),
+        (
+            "def shout(self) -> str:\n    return self.title",
+            "EssayCard.shout",
+            OWN_CLASS,
+        ),
         (
             '@field_validator("id")\n@classmethod\ndef positive(cls, value):\n'
             "    return value",
@@ -352,7 +352,11 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
             OWN_CLASS,
         ),
         ("limit: ClassVar[int] = 3", "EssayCard.limit", OWN_CLASS),
-        ("model_config = ConfigDict(extra='forbid')", "EssayCard.model_config", OWN_CLASS),
+        (
+            "model_config = ConfigDict(extra='forbid')",
+            "EssayCard.model_config",
+            OWN_CLASS,
+        ),
         (None, "class EssayCard(ModelReader[Essay]) lists no column", "`id: int`"),
         ("titel: str", "EssayCard.titel", "Did you mean essay.title?"),
         (
@@ -365,11 +369,7 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
 def test_a_class_body_holds_only_its_columns_restated(body, where, fix):
     Essay, _, _, EssayRemark = _models()
     before = dict(REGISTRY.models())
-    lines = (
-        '"""Only a docstring."""'
-        if body is None
-        else "id: int\n" + body
-    )
+    lines = '"""Only a docstring."""' if body is None else "id: int\n" + body
     source = "class EssayCard(ModelReader[Essay]):\n" + textwrap.indent(lines, "    ")
 
     with pytest.raises(TypeError) as refused:
@@ -443,9 +443,11 @@ async def test_a_declared_nested_reader_loads_in_one_statement(
             .all()
         )
         [statement] = [record.sql for record in statement_records]
-        twins = await made.where(lambda essay: essay.id > 0).order_by(
-            lambda essay: essay.id
-        ).all()
+        twins = (
+            await made.where(lambda essay: essay.id > 0)
+            .order_by(lambda essay: essay.id)
+            .all()
+        )
         sqls = [
             (await reader.where(lambda essay: essay.id > 0).all.sql()).sql
             for reader in (EssayWithAuthor, made)
@@ -544,7 +546,10 @@ class Stamp:
     ("line", "fix"),
     [
         ("class EssayCard(ModelReader):", "class EssayCard(ModelReader[<Model>])"),
-        ("class EssayCard(ModelReader[Shade]):", "class EssayCard(ModelReader[<Model>])"),
+        (
+            "class EssayCard(ModelReader[Shade]):",
+            "class EssayCard(ModelReader[<Model>])",
+        ),
         ("class EssayCard(ModelReader[T]):", "class EssayCard(ModelReader[<Model>])"),
         (
             "class EssayCard(ModelReader[Essay], Stamp):",

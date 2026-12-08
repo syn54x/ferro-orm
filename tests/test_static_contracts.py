@@ -661,8 +661,7 @@ def test_a_declared_reader_is_a_real_type_to_the_type_checker():
     and a predicate may name a column the reader does not list."""
     result = _run_ty(FIXTURES / "good_declared_readers.py")
     assert result.returncode == 0, (
-        f"declared readers must type-check cleanly:\n{result.stdout}\n"
-        f"{result.stderr}"
+        f"declared readers must type-check cleanly:\n{result.stdout}\n{result.stderr}"
     )
 
 

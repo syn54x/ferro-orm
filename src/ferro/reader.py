@@ -761,7 +761,9 @@ def _declared_reader(
     if not columns:
         key = model.__ferro_pk__ or next(iter(model.model_fields))
         field = model.model_fields[key]
-        line = _field_line(key, _key_field(field) if key == model.__ferro_pk__ else field)
+        line = _field_line(
+            key, _key_field(field) if key == model.__ferro_pk__ else field
+        )
         raise TypeError(
             f"class {name}(ModelReader[{model.__name__}]) lists no column: declare "
             f"each column it reads by annotation, such as `{line}`."
