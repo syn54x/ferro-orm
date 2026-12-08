@@ -1,10 +1,15 @@
-"""Register Ferro on a FastAPI app."""
+"""Register Ferro on a FastAPI app whose hand-written routes take model inputs.
 
-from collections.abc import AsyncIterator, Mapping
+Install it with `pip install "ferro-orm[fastapi]"`, then call
+[`install`][ferro.rest.fastapi.install] once per app.
+"""
+
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 try:
     from fastapi import FastAPI, Request
@@ -73,17 +78,19 @@ class _StartupCheckGuard:
         await self.app(scope, receive, send)
 
 
-def _as_sent(error: dict[str, Any], sent: Any) -> dict[str, Any]:
-    """Show the client's own value where an error's input is a container.
+def _in_body(error: ErrorDetails, sent: Any) -> dict[str, Any]:
+    """One of the model's errors as a 422 entry: at `("body", ...)`, showing what was sent.
 
     The model validated the client's values merged with the server values, so
-    a container it reports (the row for a missing field or a model-level rule)
-    may hold a server value. The client's value at the same place holds none.
+    a container it reports as the input (the row, for a missing field or a
+    model-level rule) may hold a server value. The entry shows the client's
+    value at the same place instead, which holds none.
     """
-    if not isinstance(error.get("input"), Mapping):
-        return error
-    loc = error["loc"]
+    entry: dict[str, Any] = {**error, "loc": ("body", *error["loc"])}
+    if not isinstance(error["input"], Mapping):
+        return entry
     node = sent
+    loc = error["loc"]
     for step in loc[:-1] if error["type"] == "missing" else loc:
         if isinstance(node, Mapping):
             # A step that is not a key is a union's tag: its value is this mapping.
@@ -91,8 +98,16 @@ def _as_sent(error: dict[str, Any], sent: Any) -> dict[str, Any]:
         elif isinstance(node, list) and isinstance(step, int) and step < len(node):
             node = node[step]
         else:
-            return error
-    return {**error, "input": node}
+            return entry
+    return {**entry, "input": node}
+
+
+async def _answer_with(
+    handler: Callable[[Request, Exception], Any], request: Request, error: Exception
+) -> Any:
+    """Run an app's exception handler, which Starlette lets be sync or async."""
+    response = handler(request, error)
+    return await response if isinstance(response, Awaitable) else response
 
 
 def _referenced(node: Any) -> set[str]:
@@ -184,6 +199,51 @@ def _document_input_bodies(app: FastAPI, document: dict[str, Any]) -> None:
 
 
 def install(app: FastAPI) -> None:
+    """Register Ferro on a FastAPI app whose routes take model inputs as bodies.
+
+    A route takes a model input class itself as its body, `body: ArticleCreate`.
+    Once installed, a model's refusal of that body, raised out of
+    `create_instance` or `update_instance` and not caught by the route, is
+    answered as FastAPI's own 422, each error at `("body", <field>)`, with the
+    body the client sent as its input and never a server value. Every other
+    `ValidationError` goes to the handler the app registered before `install`,
+    or stays a 500. The OpenAPI document gives each body under its DTO's name
+    and each definition nested in it as `<Name>-In`, and the app refuses to
+    start when two different schemas claim one name.
+
+    Call it once per app, last: after the app's lifespan and every exception
+    handler. Without it, a model's refusal is a 500 whose error names this
+    call in its note.
+
+    Args:
+        app: The FastAPI app.
+
+    Raises:
+        TypeError: When the app starts, if a `ValidationError` handler was
+            added after `install`, or two different schemas claim one
+            OpenAPI name. The same clash is raised from `app.openapi()`.
+        RuntimeError: On a request to a route taking a model input body, if
+            the app runs without its lifespan or its lifespan was set after
+            `install`.
+
+    Examples:
+        ```python {test=compile reason="needs a FastAPI app and a connected model"}
+        from fastapi import FastAPI
+
+        from ferro.rest.fastapi import install
+
+        app = FastAPI()
+
+
+        @app.post("/articles")
+        async def create_article(body: ArticleCreate):
+            article = body.create_instance(owner_id=9)
+            await article.save()
+
+
+        install(app)
+        ```
+    """
     own = app.exception_handlers.get(ValidationError)
     build = app.openapi
 
@@ -198,30 +258,26 @@ def install(app: FastAPI) -> None:
         if not isinstance(error, ValidationError) or refused_by_model_input(error) is None:
             # Not Ferro's: the handler that would have taken it without Ferro's.
             if own is not None:
-                return await own(request, error)
+                return await _answer_with(own, request, error)
             for cls in type(error).__mro__[1:]:
                 # Starlette answers an `Exception` handler itself, after a re-raise.
                 if cls is Exception:
                     break
                 if (handler := app.exception_handlers.get(cls)) is not None:
-                    return await handler(request, error)
+                    return await _answer_with(handler, request, error)
             raise error
         sent = await request.json()
+        refused = RequestValidationError(
+            [_in_body(e, sent) for e in error.errors(include_url=False)]
+        )
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler
         )
-        return await handler(
-            request,
-            RequestValidationError(
-                [
-                    {**_as_sent(e, sent), "loc": ("body", *e["loc"])}
-                    for e in error.errors(include_url=False)
-                ]
-            ),
-        )
+        return await _answer_with(handler, request, refused)
 
     app.add_exception_handler(ValidationError, answer)
     inner = app.router.lifespan_context
+    checked: list[bool] = []
 
     @asynccontextmanager
     async def lifespan(running: Any) -> AsyncIterator[Any]:
@@ -237,6 +293,5 @@ def install(app: FastAPI) -> None:
         async with inner(running) as state:
             yield state
 
-    checked: list[bool] = []
     app.router.lifespan_context = lifespan
     app.add_middleware(_StartupCheckGuard, owner=app, checked=checked)

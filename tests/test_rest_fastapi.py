@@ -157,19 +157,29 @@ def test_a_validation_error_from_the_routes_own_code_stays_a_500():
         assert client.post("/articles/own-error", json={"title": "t"}).status_code == 500
 
 
-def _teapot(app: FastAPI, caught: type[Exception] = ValidationError) -> None:
+def _teapot(
+    app: FastAPI, caught: type[Exception] = ValidationError, *, sync: bool = False
+) -> None:
     async def teapot(request, error):
         return JSONResponse({"own": True}, status_code=418)
 
-    app.add_exception_handler(caught, teapot)
+    def sync_teapot(request, error):
+        return JSONResponse({"own": True}, status_code=418)
+
+    app.add_exception_handler(caught, sync_teapot if sync else teapot)
 
 
-# A `ValueError` handler took a `ValidationError` before Ferro's was added, too.
-@pytest.mark.parametrize("caught", [ValidationError, ValueError])
+# A `ValueError` handler took a `ValidationError` before Ferro's was added, and
+# Starlette takes a sync handler as well as an async one.
+@pytest.mark.parametrize(
+    ("caught", "sync"),
+    [(ValidationError, False), (ValueError, False), (ValidationError, True)],
+    ids=["ValidationError", "ValueError", "sync"],
+)
 def test_the_apps_own_handler_before_install_answers_every_other_validation_error(
-    caught,
+    caught, sync
 ):
-    with TestClient(_app(extra=lambda app: _teapot(app, caught))) as client:
+    with TestClient(_app(extra=lambda app: _teapot(app, caught, sync=sync))) as client:
         assert client.post("/own-error").status_code == 418
         assert client.post("/articles/own-error", json={"title": "t"}).status_code == 418
         refused = client.post("/articles", json={"title": 5})
