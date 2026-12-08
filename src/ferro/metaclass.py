@@ -111,16 +111,23 @@ _RESERVED_FIELDS = {
 """Each name every model defines, which a field would hide, and what it names."""
 
 
-def _refuse_reserved_field(name: str, bases: tuple, annotations: dict) -> None:
+def _refuse_reserved_field(
+    name: str, bases: tuple, annotations: dict, relations: dict
+) -> None:
     """Refuse a field named as something every model defines, such as `pk`."""
     for field, what in _RESERVED_FIELDS.items():
         if field in annotations or any(
             field in getattr(base, "__pydantic_fields__", ()) for base in bases
         ):
+            if field in relations:
+                fix = "Rename the relation."
+            else:
+                fix = (
+                    f'Rename the field and declare renamed_from="{field}" on it, '
+                    "so your next migration renames the column and keeps its data."
+                )
             raise TypeError(
-                f"{name}.{field}: {field} is {what} and cannot be a field. "
-                f'Rename the field and declare renamed_from="{field}" on it, '
-                "so your next migration renames the column and keeps its data."
+                f"{name}.{field}: {field} is {what} and cannot be a field. {fix}"
             )
 
 
@@ -587,7 +594,7 @@ class ModelMetaclass(type(BaseModel)):
         # snapshot cannot rename one: its `pk` column is a field there.
         historical = namespace.get("__ferro_historical__") is True
         if name != "Model" and not historical:
-            _refuse_reserved_field(name, bases, annotations)
+            _refuse_reserved_field(name, bases, annotations, local_relations)
         mcs._prepare_namespace_for_pydantic(namespace, annotations, local_relations)
 
         # Phase 2: Class Creation
