@@ -1834,9 +1834,7 @@ class ProjectedQuery(Query[T]):
         """Sort the records by an output field, a column or an aggregate.
 
         A string names an output field first and a column of the model
-        second, the way SQL's `ORDER BY` reads names. On a reader that nests
-        another, `"author.name"` names the nested reader's column and sorts
-        as `lambda post: post.author.name` does. A lambda names a
+        second, the way SQL's `ORDER BY` reads names. A lambda names a
         column, which may reach into a related model, or an aggregate that
         the projection returns, such as `lambda post: post.views.sum()`.
 
@@ -1882,36 +1880,29 @@ class ProjectedQuery(Query[T]):
 
         if isinstance(field, str):
             # Rule 1: output field names first (group keys and aggregates
-            # both sort by name), then a nested reader's `relation.column`,
-            # which sorts as the lambda reaching it does, then root columns.
+            # both sort by name), then root columns. A related column sorts
+            # only through a lambda.
             if field in output_names:
                 return self._append_order_by(field, direction, (), nulls=nulls_norm)
-            row = _snake(self.model_cls.__name__)
-            relation, _, column = field.partition(".")
-            nested = getattr(self._record_cls, "__ferro_nested__", {})
-            if relation in nested and column.isidentifier():
-                proxy = QueryProxy(self.model_cls, root=row)
-                selected = getattr(getattr(proxy, relation), column)
-            else:
-                self._check_root_order_column(field, output_names, row)
-                if has_aggregate and not self._is_group_key_source(field, ()):
-                    raise ValueError(
-                        f"order_by({field!r}) on an aggregate projection must "
-                        "name a group key or an aggregate: it is neither an "
-                        "output field nor a group key's source column, so each "
-                        "group would answer with an arbitrary row's value. Sort "
-                        "by an output field name, or project the column as a "
-                        "group key."
-                    )
-                return self._append_order_by(field, direction, (), nulls=nulls_norm)
-        elif callable(field):
-            row = _row_name(field, self.model_cls)
-            selected = field(QueryProxy(self.model_cls, root=row))
-        else:
+            self._check_root_order_column(field, output_names)
+            if has_aggregate and not self._is_group_key_source(field, ()):
+                raise ValueError(
+                    f"order_by({field!r}) on an aggregate projection must "
+                    "name a group key or an aggregate: it is neither an "
+                    "output field nor a group key's source column, so each "
+                    "group would answer with an arbitrary row's value. Sort "
+                    "by an output field name, or project the column as a "
+                    "group key."
+                )
+            return self._append_order_by(field, direction, (), nulls=nulls_norm)
+
+        if not callable(field):
             raise TypeError(
                 "order_by() expected a column-name string or a lambda "
                 f"selector, got {type(field).__name__}"
             )
+        row = _row_name(field, self.model_cls)
+        selected = field(QueryProxy(self.model_cls, root=row))
         # Rule 2: the lambda form spells source expressions — aggregates
         # resolve to the projected field carrying the same expression and
         # sort by its output name.
@@ -1961,15 +1952,13 @@ class ProjectedQuery(Query[T]):
             selected.column, direction, selected.path, nulls=nulls_norm
         )
 
-    def _check_root_order_column(
-        self, name: str, output_names: set[str], row: str
-    ) -> None:
+    def _check_root_order_column(self, name: str, output_names: set[str]) -> None:
         """Check that a sort key string names a column of the queried model.
 
         Raises:
             AttributeError: The model has no such column. The message lists
-                the output field names, and for a dotted name the lambda
-                that sorts by a related column.
+                the output field names, and for a dotted name that starts at a
+                relation, the lambda that sorts by the related column.
         """
         try:
             validate_query_column(self.model_cls, name)
@@ -1978,16 +1967,17 @@ class ProjectedQuery(Query[T]):
                 f"{exc.args[0]} On this projected query, output field "
                 f"names also sort: {', '.join(sorted(output_names))}."
             )
-            if "." in name:
-                parts = name.split(".")
-                reach = (
-                    name
-                    if all(part.isidentifier() for part in parts)
-                    else "<relation>.<column>"
-                )
+            parts = name.split(".")
+            relations = getattr(self.model_cls, "__ferro_relation_specs__", None) or {}
+            if (
+                len(parts) > 1
+                and parts[0] in relations
+                and all(part.isidentifier() for part in parts)
+            ):
+                row = _snake(self.model_cls.__name__)
                 message += (
-                    " Sort by a related column with a lambda: "
-                    f"order_by(lambda {row}: {row}.{reach})."
+                    " A related column sorts only through a lambda: "
+                    f"order_by(lambda {row}: {row}.{name})."
                 )
             raise AttributeError(
                 message,

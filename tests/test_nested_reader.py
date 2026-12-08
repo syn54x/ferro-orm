@@ -8,7 +8,7 @@ import enum
 from typing import Any
 
 import pytest
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator
 from pydantic_core import to_json
 
 import ferro
@@ -295,50 +295,21 @@ async def test_a_nesting_reader_pages_by_a_nested_column(db_url):
     assert [row.id for row in after_key] == [4, 2, 3]
 
 
-@pytest.mark.asyncio
-async def test_a_dotted_nested_column_name_sorts_and_pages_as_the_lambda_does(db_url):
-    Article, Author = _models()
-    ArticleRead = Article.dtos()["ArticleRead"]
-    await ferro.connect(db_url, auto_migrate=True)
-    async with ferro.engines.session():
-        ada = await Author.create(name="Ada")
-        bob = await Author.create(name="Bob")
-        await Article.create(title="One", author_id=bob.id)
-        await Article.create(title="Two", author_id=ada.id)
-        await Article.create(title="Three")
-        await Article.create(title="Four", author_id=ada.id)
-        reader = ArticleRead.where(lambda article: article.id > 0)
-        by_string = reader.order_by("author.name", "desc", nulls="first").order_by("id")
-        by_lambda = reader.order_by(
-            lambda article: article.author.name, "desc", nulls="first"
-        ).order_by(lambda article: article.id)
-        sent = {
-            form: (await query.all.sql()).sql
-            for form, query in (("string", by_string), ("lambda", by_lambda))
-        }
-        rows = await by_string.all()
-        first = await by_string.limit(2).all()
-        rest = await by_string.after(first[-1]).all()
-
-    assert sent["string"] == sent["lambda"]
-    assert [row.id for row in rows] == [3, 1, 2, 4]
-    assert by_string.position_of(first[-1]) == ("Bob", 1)
-    assert [row.id for row in rest] == [2, 4]
-
-
 @pytest.mark.parametrize(
     ("name", "fix"),
     [
         ("0", None),
-        ("0.1", "order_by(lambda article: article.<relation>.<column>)"),
+        ("0.1", None),
+        ("title.x", None),
+        ("author.name", "order_by(lambda article: article.author.name)"),
         (
             "author.publisher.name",
             "order_by(lambda article: article.author.publisher.name)",
         ),
     ],
-    ids=["nested-key-alias", "nested-column-alias", "two-hops"],
+    ids=["nested-key-alias", "nested-column-alias", "column", "nested", "two-hops"],
 )
-def test_order_by_neither_takes_nor_lists_a_nested_alias(name, fix):
+def test_order_by_refuses_a_dotted_or_internal_name_and_lists_no_alias(name, fix):
     Article, _ = _models()
     ArticleRead = Article.dtos()["ArticleRead"]
     query = ArticleRead.where(lambda article: article.id > 0)
@@ -347,12 +318,85 @@ def test_order_by_neither_takes_nor_lists_a_nested_alias(name, fix):
         query.order_by(name)
 
     message = str(refused.value)
-    assert "On this projected query, output field names also sort: id, title." in (
-        message
+    assert message.endswith(
+        "On this projected query, output field names also sort: id, title."
+        + ("" if fix is None else f" A related column sorts only through a lambda: {fix}.")
     )
     assert "0.0" not in message
-    if fix is not None:
-        assert f"Sort by a related column with a lambda: {fix}." in message
+
+
+def _keyless() -> Any:
+    """`Essay` nesting `Writer` as `WriterCard`, which lists `name` and not the key."""
+
+    class Writer(Model):
+        __ferro_dtos__ = {"WriterCard": Read(lambda writer: (writer.name,))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        name: str
+        token: SecretStr
+
+    class Essay(Model):
+        __ferro_dtos__ = {
+            "EssayRead": Read(
+                lambda essay: (essay.title,), nested={"writer": "WriterCard"}
+            )
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        writer_id: int | None = Field(default=None, foreign_key=Writer)
+
+        writer: Relation[Writer | None] = Forward("writer_id")
+
+    return Essay, Writer
+
+
+@pytest.mark.asyncio
+async def test_a_nested_reader_that_lists_no_key_never_selects_it(db_url):
+    Essay, Writer = _keyless()
+    EssayRead = Essay.dtos()["EssayRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        ada = await Writer.create(name="Ada", token=SecretStr("ada-token"))
+        await Essay.create(title="Signed", writer_id=ada.id)
+        await Essay.create(title="Unsigned")
+        query = EssayRead.where(lambda essay: essay.id > 0).order_by(
+            lambda essay: essay.id
+        )
+        sql = (await query.all.sql()).sql
+        rows = await query.all()
+
+    select_list = sql.partition(" FROM ")[0]
+    assert '"j1_writer"."id"' in select_list
+    assert '"j1_writer"."id" AS' not in select_list
+    assert [row.model_dump() for row in rows] == [
+        {"title": "Signed", "writer": {"name": "Ada"}},
+        {"title": "Unsigned", "writer": None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_lambda_filters_and_sorts_by_a_nested_column_no_reader_lists(db_url):
+    Essay, Writer = _keyless()
+    EssayRead = Essay.dtos()["EssayRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        ada = await Writer.create(name="Ada", token=SecretStr("b-token"))
+        bob = await Writer.create(name="Bob", token=SecretStr("a-token"))
+        await Essay.create(title="By Ada", writer_id=ada.id)
+        await Essay.create(title="By Bob", writer_id=bob.id)
+        query = EssayRead.where(
+            lambda essay: essay.writer.token != SecretStr("none")
+        ).order_by(lambda essay: essay.writer.token)
+        sql = (await query.all.sql()).sql
+        rows = await query.all()
+
+    select_list, _, rest = sql.partition(" FROM ")
+    assert '"token"' not in select_list and '"token"' in rest
+    assert [row.model_dump() for row in rows] == [
+        {"title": "By Bob", "writer": {"name": "Bob"}},
+        {"title": "By Ada", "writer": {"name": "Ada"}},
+    ]
 
 
 def _long_names() -> Any:
