@@ -4,6 +4,8 @@
 *[DBAPI]: Python Database API (PEP 249)
 *[DDL]: Data Definition Language: the CREATE, ALTER and DROP statements that change a schema
 *[DML]: Data Manipulation Language: the INSERT, UPDATE and DELETE statements that change rows
+*[DTO]: Data Transfer Object: one model's declared list of what may cross the application's boundary, as a read, a write or an update
+*[DTOs]: Data Transfer Objects: a model's declared lists of what may cross the application's boundary, each a read, a write or an update
 *[FFI]: Foreign Function Interface: the boundary between Ferro's Python layer and its Rust core
 *[FK]: Foreign key
 *[FKs]: Foreign keys

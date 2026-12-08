@@ -197,6 +197,19 @@ def test_acronyms_carry_their_glossary_definition(built_site: Path) -> None:
     assert "CREATE" in match.group(1)
 
 
+def test_the_dto_guide_has_declaration_tabs_and_the_dto_abbreviation(
+    built_site: Path,
+) -> None:
+    page = _page(built_site, "guide/dtos")
+    labels = set(re.findall(r'<label for="[^"]+">(Assignment|Annotated)<', page))
+    assert labels == {"Assignment", "Annotated"}, "no declaration tabs on the DTO guide"
+    match = re.search(r'<abbr title="([^"]+)">DTO</abbr>', page)
+    assert match, "DTO has no <abbr> on the DTO guide"
+    assert match.group(1).startswith("Data Transfer Object"), match.group(1)
+    _page(built_site, "api/dtos")
+    _page(built_site, "api/rest")
+
+
 def test_issue_references_link_to_github(built_site: Path) -> None:
     page = _page(built_site, "changelog")
     assert re.search(
@@ -319,9 +332,14 @@ def test_ci_docs_job_runs_the_lint() -> None:
     assert "python -m tests._docs_checks docs/pages docs/examples src/ferro" in commands
 
 
-RETURNED_TYPES = ("ferro.EngineManager.session",)
+RETURNED_TYPES = (
+    "ferro.EngineManager.session",
+    "ferro.rest.fastapi.install",
+    "ferro.rest.litestar.FerroPlugin",
+)
 """Paths no ``__all__`` lists that the reference must still document:
-``engines.session()``, a method of an exported class."""
+``engines.session()``, a method of an exported class, and the two framework
+pieces, each the one name its optional module offers."""
 
 _DOC_HEADING_ID = re.compile(r'id="([\w.]+)" class="doc doc-heading"')
 
