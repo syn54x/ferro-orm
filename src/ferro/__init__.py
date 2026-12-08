@@ -56,6 +56,7 @@ from .validators import (
     field_validator,
     model_validator,
 )
+from ._bind_payload import save_writes_nothing
 from .models import Model, ModelConnection, evict_instance, transaction
 from .pass_report import (
     ExecutedStatement,
@@ -697,6 +698,7 @@ __all__ = [
     "clear_registry",
     "ensure_resolved_modelset",
     "evict_instance",
+    "save_writes_nothing",
     "transaction",
     "execute",
     "fetch_all",

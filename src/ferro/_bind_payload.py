@@ -561,25 +561,56 @@ def _keep_write_set(
     return {key: value for key, value in payload.items() if key in keep}
 
 
+def save_writes_nothing(instance: Any, only: object) -> bool:
+    """Tell whether `instance.save(only=only)` has no column to write.
+
+    The primary key is never written, so an `only` that is empty or names
+    only the primary key writes nothing: such a save sends no statement and
+    returns. A mixin that changes a column on every save asks this first, so
+    a save that writes nothing leaves the instance as the row holds it.
+
+    Args:
+        instance: The model instance about to be saved.
+        only: The value about to be passed as `save(only=...)`.
+
+    Returns:
+        `True` when the save would write nothing. `False` for `None`, which
+            writes every column, for a set of names with a column to write,
+            and for a value `save` refuses, which raises there.
+
+    Examples:
+        ```python {test=run prelude=reference}
+        from ferro import save_writes_nothing
+
+        post = await Post.get(2)
+        assert save_writes_nothing(post, set())
+        assert save_writes_nothing(post, {"id"})
+        assert not save_writes_nothing(post, {"views"})
+        ```
+    """
+    try:
+        names = normalize_save_columns(only, param="only")
+    except TypeError:
+        return False
+    return names <= {getattr(type(instance), "__ferro_pk__", None)}
+
+
 def apply_save_only(
     instance: Any, payload: dict[str, Any], only: object
 ) -> dict[str, Any] | None:
     """Keep the ``only=`` columns plus the PK; drop every other bind key.
 
     ``save_bind_payload`` stays a full dump. This is the allowlist filter.
-    Returns ``None`` for an empty write-set (``only=set()`` or only the PK,
-    which is never SET), so ``save`` writes nothing.
+    Returns ``None`` when ``save_writes_nothing``, so ``save`` writes nothing.
     """
     names = normalize_save_columns(only, param="only")
     model_cls = type(instance)
     columns = _validate_save_column_names(model_cls, names, param="only")
+    if save_writes_nothing(instance, names):
+        return None
     pk = getattr(model_cls, "__ferro_pk__", None)
     legal = ", ".join(sorted(columns))
-
-    write = {name for name in names if name != pk}
-    if not write:
-        return None
-    return _keep_write_set(payload, write, pk=pk, param="only", legal=legal)
+    return _keep_write_set(payload, names - {pk}, pk=pk, param="only", legal=legal)
 
 
 def apply_save_exclude(
