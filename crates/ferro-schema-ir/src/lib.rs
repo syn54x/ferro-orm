@@ -397,8 +397,8 @@ pub enum CheckOperand {
 /// Query IR: filter, sort, pagination, joins, materialization plan, and
 /// optional M2M join context.
 ///
-/// `ir_version: 14` (unconditional, no earlier version emitted anywhere —
-/// #269, #278, #285, #292, #310, #314, #376, #377, #378, #379, #392, #393, #395). `set` is required
+/// `ir_version: 15` (unconditional, no earlier version emitted anywhere —
+/// #269, #278, #285, #292, #310, #314, #376, #377, #378, #379, #392, #393, #395, #1099). `set` is required
 /// and always present (`[]` outside updates); `joins` is required and always
 /// present (`[]` when the query traverses no relation); every leaf and
 /// `order_by` entry carries a `path` (required, `[]` = root model);
@@ -412,7 +412,8 @@ pub enum CheckOperand {
 /// `+` / `-` and the `now` clock; v11 adds Postgres ``merge``; v12 requires
 /// explicit ``nulls`` on every ``order_by`` term (#392); v13 adds an optional
 /// ``after`` position bound on fetch payloads (#393); v14 adds an optional
-/// ``before`` position bound (#395).
+/// ``before`` position bound (#395); v15 adds the optional ``present`` flag on
+/// a ``record`` field, a nested reader's joined row (#1099).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueryIrPayload {
     /// Model class name the query targets.
@@ -559,6 +560,11 @@ pub struct RecordField {
     /// Expression source instead of a column (aggregations, #294/#295).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expr: Option<RecordExpr>,
+    /// The field holds whether the row `path` reaches exists, read as
+    /// `column IS NOT NULL`, and never `column`'s value (v15, #1099). Only on
+    /// a `column` field with a non-empty `path`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub present: bool,
 }
 
 /// The expression source of an aggregate record field (v5, #292, ADR-0009).
@@ -602,6 +608,8 @@ struct RecordFieldWire {
     path: Vec<String>,
     #[serde(default)]
     expr: Option<RecordExpr>,
+    #[serde(default)]
+    present: bool,
 }
 
 impl TryFrom<RecordFieldWire> for RecordField {
@@ -625,11 +633,18 @@ impl TryFrom<RecordFieldWire> for RecordField {
                  `expr.path` (hop facts), so its field `path` must be empty",
                 wire.name, wire.path
             )),
+            _ if wire.present && (wire.expr.is_some() || wire.path.is_empty()) => Err(format!(
+                "record field {:?} is `present` but is not a column on a \
+                 relation path; presence reads a joined row's key, so it \
+                 needs a `column` and a non-empty `path`",
+                wire.name
+            )),
             _ => Ok(RecordField {
                 name: wire.name,
                 column: wire.column,
                 path: wire.path,
                 expr: wire.expr,
+                present: wire.present,
             }),
         }
     }
@@ -1181,7 +1196,7 @@ mod tests {
     #[test]
     fn query_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_compound_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_compound_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query fixture must parse");
         let ir = parsed
@@ -1202,7 +1217,7 @@ mod tests {
     #[test]
     fn query_literal_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_literal_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_literal_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query literal-set fixture must parse");
         let ir = parsed
@@ -1211,7 +1226,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query literal-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         assert_eq!(envelope.payload.set_assignments.len(), 3);
         assert_eq!(envelope.payload.set_assignments[0].column, "active");
         match &envelope.payload.set_assignments[2].value {
@@ -1228,7 +1243,7 @@ mod tests {
     #[test]
     fn query_mixed_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_mixed_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_mixed_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query mixed-set fixture must parse");
         let ir = parsed
@@ -1237,7 +1252,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query mixed-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         assert_eq!(envelope.payload.set_assignments.len(), 2);
         assert_eq!(envelope.payload.set_assignments[0].column, "email");
         match &envelope.payload.set_assignments[0].value {
@@ -1259,7 +1274,7 @@ mod tests {
     #[test]
     fn query_add_literal_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_add_literal_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_add_literal_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query add-literal-set fixture must parse");
         let ir = parsed
@@ -1268,7 +1283,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query add-literal-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         match &envelope.payload.set_assignments[0].value {
             QueryValueExpr::Add { left, right } => {
                 match left.as_ref() {
@@ -1296,7 +1311,7 @@ mod tests {
     #[test]
     fn query_add_columns_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_add_columns_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_add_columns_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query add-columns-set fixture must parse");
         let ir = parsed
@@ -1305,7 +1320,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query add-columns-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         match &envelope.payload.set_assignments[0].value {
             QueryValueExpr::Add { left, right } => {
                 match left.as_ref() {
@@ -1330,7 +1345,7 @@ mod tests {
     #[test]
     fn query_now_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_now_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_now_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query now-set fixture must parse");
         let ir = parsed
@@ -1339,7 +1354,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query now-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         match &envelope.payload.set_assignments[0].value {
             QueryValueExpr::Now => {}
             other => panic!("expected now assignment, got {other:?}"),
@@ -1351,7 +1366,7 @@ mod tests {
     #[test]
     fn query_merge_set_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_merge_set_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_merge_set_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query merge-set fixture must parse");
         let ir = parsed
@@ -1360,7 +1375,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query merge-set IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         match &envelope.payload.set_assignments[0].value {
             QueryValueExpr::Merge { left, right } => {
                 match left.as_ref() {
@@ -1388,7 +1403,7 @@ mod tests {
         // leaf `IN` comparison (the NOT IN spelling) — and must survive a
         // deserialize/serialize round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_not_leaf_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_not_leaf_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query not-leaf fixture must parse");
         let ir = parsed
@@ -1415,7 +1430,7 @@ mod tests {
         // OR compound whole — no De Morgan expansion on the wire — and must
         // survive a deserialize/serialize round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_not_compound_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_not_compound_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query not-compound fixture must parse");
         let ir = parsed
@@ -1443,7 +1458,7 @@ mod tests {
         // condition tree, and must survive a deserialize/serialize
         // round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_account_exists_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_account_exists_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query exists fixture must parse");
         let ir = parsed
@@ -1475,7 +1490,7 @@ mod tests {
         // node — the exists node carries no negation flag (ADR-0008
         // composition; #314).
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_owner_not_exists_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_owner_not_exists_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query not-exists fixture must parse");
         let ir = parsed
@@ -1502,7 +1517,7 @@ mod tests {
         // ride the exists node's own `joins` section (rendered INSIDE the
         // subquery). Must survive a deserialize/serialize round-trip.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_account_scoped_exists_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_account_scoped_exists_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query scoped-exists fixture must parse");
         let ir = parsed
@@ -1536,7 +1551,7 @@ mod tests {
         // mechanism, and the bare inner node omits `joins` entirely (absent,
         // not empty — pinned wire bytes via skip_serializing_if).
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_owner_nested_exists_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_owner_nested_exists_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query nested-exists fixture must parse");
         let ir = parsed
@@ -1567,7 +1582,7 @@ mod tests {
         // the target — with the scoped inner tree over the target model.
         // Must survive a deserialize/serialize round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_user_m2m_exists_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_user_m2m_exists_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query m2m-exists fixture must parse");
         let ir = parsed
@@ -1598,7 +1613,7 @@ mod tests {
         // Multi-hop `joins` section + path-carrying leaves must survive a
         // deserialize/serialize round-trip without drift (#270 wire stability).
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_traversal_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_traversal_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query traversal fixture must parse");
         let ir = parsed
@@ -1626,7 +1641,7 @@ mod tests {
         // deserialize/serialize round-trip without drift, and the join_type
         // tokens must reach Rust exactly as written on the wire.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_left_join_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_left_join_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query left_join fixture must parse");
         let ir = parsed
@@ -1652,7 +1667,7 @@ mod tests {
         // payload — predicate, order, limit, and a two-field record plan —
         // survives a deserialize/serialize round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_record_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_record_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query record fixture must parse");
         let ir = parsed
@@ -1800,7 +1815,7 @@ mod tests {
         // identity) — survives a deserialize/serialize round-trip without
         // drift. No group keys: the whole result collapses to one record.
         let fixture = include_str!(
-            "../../../tests/fixtures/ir_vectors/query_transaction_global_aggregate_v14.json"
+            "../../../tests/fixtures/ir_vectors/query_transaction_global_aggregate_v15.json"
         );
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("global aggregate fixture must parse");
@@ -1837,7 +1852,7 @@ mod tests {
         // joins section included — survives a deserialize/serialize
         // round-trip without drift.
         let fixture = include_str!(
-            "../../../tests/fixtures/ir_vectors/query_transaction_traversed_record_v14.json"
+            "../../../tests/fixtures/ir_vectors/query_transaction_traversed_record_v15.json"
         );
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query traversed record fixture must parse");
@@ -1870,6 +1885,59 @@ mod tests {
     }
 
     #[test]
+    fn query_nested_present_fixture_roundtrip() {
+        // A nested reader's presence flag (v15, #1099): `present` survives a
+        // round-trip on the joined key's field and stays off the wire on the
+        // others.
+        let fixture = include_str!(
+            "../../../tests/fixtures/ir_vectors/query_article_nested_present_v15.json"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(fixture).expect("query nested present fixture must parse");
+        let ir = parsed
+            .get("ir")
+            .cloned()
+            .expect("fixture must contain ir envelope");
+        let envelope: IrEnvelope<QueryIrPayload> =
+            serde_json::from_value(ir.clone()).expect("query nested present IR must deserialize");
+        let Materialization::Record { fields } = &envelope.payload.materialization else {
+            panic!(
+                "expected a record plan, got {:?}",
+                envelope.payload.materialization
+            );
+        };
+        let present: Vec<bool> = fields.iter().map(|field| field.present).collect();
+        assert_eq!(present, vec![false, true, false]);
+        let encoded =
+            serde_json::to_value(&envelope).expect("query nested present IR must serialize");
+        assert_eq!(encoded, ir, "query nested present round-trip must not drift");
+    }
+
+    #[test]
+    fn a_present_field_must_be_a_column_on_a_relation_path() {
+        for (field, why) in [
+            (
+                serde_json::json!({"name": "0", "column": "id", "path": [], "present": true}),
+                "root path",
+            ),
+            (
+                serde_json::json!({
+                    "name": "0",
+                    "path": [],
+                    "expr": {"fn": "count", "column": "id", "path": []},
+                    "present": true,
+                }),
+                "expression",
+            ),
+        ] {
+            let refused = serde_json::from_value::<RecordField>(field)
+                .expect_err(why)
+                .to_string();
+            assert!(refused.contains("is `present` but is not a column on a relation path"));
+        }
+    }
+
+    #[test]
     fn query_aggregate_fixture_roundtrip() {
         // The aggregate-projection golden vector (#292): a grouped query's
         // full payload — a traversed group key sharing its path with the
@@ -1878,7 +1946,7 @@ mod tests {
         // a deserialize/serialize round-trip without drift. GROUP BY does not
         // travel: the renderer derives it from the non-expr fields (ADR-0009).
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_aggregate_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_aggregate_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query aggregate fixture must parse");
         let ir = parsed
@@ -1945,7 +2013,7 @@ mod tests {
         // payload — root predicate, empty `joins`, and a one-path instances
         // plan — survives a deserialize/serialize round-trip without drift.
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_include_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_transaction_include_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query include fixture must parse");
         let ir = parsed
@@ -2049,7 +2117,7 @@ mod tests {
     #[test]
     fn query_card_nulls_fixture_roundtrip() {
         // #392: golden vector with explicit nulls on every order_by term.
-        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_card_nulls_v14.json");
+        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_card_nulls_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query card-nulls fixture must parse");
         let ir = parsed
@@ -2058,7 +2126,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query card-nulls IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         assert_eq!(envelope.payload.order_by.len(), 2);
         assert_eq!(envelope.payload.order_by[0].nulls, "last");
         assert_eq!(
@@ -2071,7 +2139,7 @@ mod tests {
 
     #[test]
     fn query_after_fixture_roundtrip() {
-        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_user_after_v14.json");
+        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_user_after_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query after fixture must parse");
         let ir = parsed
@@ -2080,7 +2148,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query after IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         let after = envelope
             .payload
             .after
@@ -2098,7 +2166,7 @@ mod tests {
     #[test]
     fn query_after_null_slot_fixture_roundtrip() {
         let fixture =
-            include_str!("../../../tests/fixtures/ir_vectors/query_card_after_null_slot_v14.json");
+            include_str!("../../../tests/fixtures/ir_vectors/query_card_after_null_slot_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query after-null-slot fixture must parse");
         let ir = parsed
@@ -2107,7 +2175,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query after-null-slot IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         let after = envelope
             .payload
             .after
@@ -2130,7 +2198,7 @@ mod tests {
 
     #[test]
     fn query_before_fixture_roundtrip() {
-        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_user_before_v14.json");
+        let fixture = include_str!("../../../tests/fixtures/ir_vectors/query_user_before_v15.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query before fixture must parse");
         let ir = parsed
@@ -2139,7 +2207,7 @@ mod tests {
             .expect("fixture must contain ir envelope");
         let envelope: IrEnvelope<QueryIrPayload> =
             serde_json::from_value(ir.clone()).expect("query before IR must deserialize");
-        assert_eq!(envelope.ir_version, 14);
+        assert_eq!(envelope.ir_version, 15);
         let before = envelope
             .payload
             .before

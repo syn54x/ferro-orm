@@ -373,6 +373,8 @@ class _ProjectedField(NamedTuple):
     ``expr`` — its traversal rides ``expr.path`` as hop facts, never the
     field-level ``path``. ``nested`` marks a nested reader's column, whose
     numbered ``name`` is an internal alias and never an output field name.
+    ``present`` makes the field hold only whether the row ``path`` reaches
+    exists, ``column IS NOT NULL``, so the column's value is never selected.
     """
 
     name: str
@@ -380,6 +382,7 @@ class _ProjectedField(NamedTuple):
     path: tuple[str, ...]
     agg: str | None = None
     nested: bool = False
+    present: bool = False
 
     def dotted(self, row: str) -> str:
         """The selector expression this field came from, read from `row` (errors)."""
@@ -1766,8 +1769,9 @@ class ProjectedQuery(Query[T]):
     ) -> Self:
         """Clone the query to load a nested reader's row through a `LEFT JOIN`.
 
-        The related row's key is projected as `index`, which tells the core
-        whether the joined row exists, and each of the nested reader's
+        Whether the joined row exists is projected as `index`, read as its
+        key `IS NOT NULL` so the key's value is never selected unless the
+        nested reader lists it, and each of the nested reader's
         columns as `index.position`, its position in `columns`. These names
         are the SQL aliases, so none outgrows a Postgres identifier however
         long the relation and column names are, and none is a model field
@@ -1787,7 +1791,9 @@ class ProjectedQuery(Query[T]):
         path = (relation,)
         new._projection = (
             *self._projection,
-            _ProjectedField(name=str(index), column=key, path=path, nested=True),
+            _ProjectedField(
+                name=str(index), column=key, path=path, nested=True, present=True
+            ),
             *(
                 _ProjectedField(
                     name=f"{index}.{position}", column=column, path=path, nested=True

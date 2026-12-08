@@ -1,20 +1,20 @@
 {
-  "vector_name": "query_user_before_v14",
+  "vector_name": "query_card_nulls_v15",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 14,
+    "ir_version": 15,
     "payload": {
-      "model_name": "User",
+      "model_name": "Card",
       "where": [
         {
           "node_kind": "leaf",
-          "column": "active",
-          "operator": "==",
+          "column": "id",
+          "operator": "!=",
           "value": {
-            "kind": "bool",
-            "value": true
+            "kind": "null",
+            "value": null
           },
           "path": []
         }
@@ -22,30 +22,20 @@
       "set": [],
       "order_by": [
         {
-          "column": "score",
-          "direction": "asc",
+          "column": "pinned_at",
+          "direction": "desc",
           "path": [],
           "nulls": "last"
         },
         {
-          "column": "id",
-          "direction": "asc",
+          "column": "updated_at",
+          "direction": "desc",
           "path": [],
           "nulls": "last"
         }
       ],
-      "limit": 5,
+      "limit": null,
       "offset": null,
-      "before": [
-        {
-          "kind": "int",
-          "value": 10
-        },
-        {
-          "kind": "int",
-          "value": 3
-        }
-      ],
       "m2m": null,
       "joins": [],
       "materialization": {

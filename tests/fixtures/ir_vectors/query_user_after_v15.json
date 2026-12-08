@@ -1,20 +1,20 @@
 {
-  "vector_name": "query_card_after_null_slot_v14",
+  "vector_name": "query_user_after_v15",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 14,
+    "ir_version": 15,
     "payload": {
-      "model_name": "Card",
+      "model_name": "User",
       "where": [
         {
           "node_kind": "leaf",
-          "column": "id",
-          "operator": "!=",
+          "column": "active",
+          "operator": "==",
           "value": {
-            "kind": "null",
-            "value": null
+            "kind": "bool",
+            "value": true
           },
           "path": []
         }
@@ -22,8 +22,8 @@
       "set": [],
       "order_by": [
         {
-          "column": "pinned_at",
-          "direction": "desc",
+          "column": "score",
+          "direction": "asc",
           "path": [],
           "nulls": "last"
         },
@@ -34,16 +34,16 @@
           "nulls": "last"
         }
       ],
-      "limit": null,
+      "limit": 5,
       "offset": null,
       "after": [
         {
-          "kind": "null",
-          "value": null
+          "kind": "int",
+          "value": 10
         },
         {
           "kind": "int",
-          "value": 4
+          "value": 3
         }
       ],
       "m2m": null,

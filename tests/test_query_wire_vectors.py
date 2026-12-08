@@ -33,6 +33,7 @@ from ferro import (
     Forward,
     ManyToMany,
     Model,
+    Read,
     Relation,
     Reverse,
     now,
@@ -112,8 +113,30 @@ def _build_models() -> dict[str, type]:
         label: str = ""
         value: Any = None
 
+    # Dedicated models for the nested reader's presence flag (#1099).
+    class Author(Model):
+        __ferro_dtos__ = {"AuthorName": Read(lambda author: (author.name,))}
+
+        id: Annotated[int | None, FerroField(primary_key=True)] = None
+        name: str = ""
+
+    class Article(Model):
+        __ferro_dtos__ = {
+            "ArticleRead": Read(
+                lambda article: (article.title,), nested={"author": "AuthorName"}
+            )
+        }
+
+        id: Annotated[int | None, FerroField(primary_key=True)] = None
+        title: str = ""
+        author_id: Annotated[int | None, FerroField(foreign_key=Author)] = None
+
+        author: Relation[Author | None] = Forward("author_id")
+
     resolve_relationships()
     return {
+        "Author": Author,
+        "Article": Article,
         "Owner": Owner,
         "Account": Account,
         "Transaction": Transaction,
@@ -208,6 +231,15 @@ def _q_traversed_record(m: dict[str, type]) -> Any:
             }
         )
         .order_by("id")
+    )
+
+
+def _q_nested_present(m: dict[str, type]) -> Any:
+    return (
+        m["Article"]
+        .dtos()["ArticleRead"]
+        .where(lambda article: article.title != "")
+        .order_by(lambda article: article.id)
     )
 
 
@@ -346,25 +378,26 @@ def _q_card_after_null_slot(m: dict[str, type]) -> Any:
 
 
 CASES: list[tuple[str, Callable[[dict[str, type]], Any], str]] = [
-    ("query_user_compound_v14", _q_user_compound, "User"),
-    ("query_user_not_leaf_v14", _q_not_leaf, "User"),
-    ("query_user_not_compound_v14", _q_not_compound, "User"),
-    ("query_account_exists_v14", _q_exists_bare, "Account"),
-    ("query_owner_not_exists_v14", _q_not_exists, "Owner"),
-    ("query_account_scoped_exists_v14", _q_scoped_exists, "Account"),
-    ("query_owner_nested_exists_v14", _q_nested_exists, "Owner"),
-    ("query_user_m2m_exists_v14", _q_m2m_exists, "User"),
-    ("query_transaction_traversal_v14", _q_traversal, "Transaction"),
-    ("query_transaction_left_join_v14", _q_left_join, "Transaction"),
-    ("query_transaction_include_v14", _q_include, "Transaction"),
-    ("query_transaction_record_v14", _q_record, "Transaction"),
-    ("query_transaction_traversed_record_v14", _q_traversed_record, "Transaction"),
-    ("query_transaction_aggregate_v14", _q_aggregate, "Transaction"),
-    ("query_transaction_global_aggregate_v14", _q_global_aggregate, "Transaction"),
-    ("query_card_nulls_v14", _q_card_nulls, "Card"),
-    ("query_user_after_v14", _q_user_after, "User"),
-    ("query_user_before_v14", _q_user_before, "User"),
-    ("query_card_after_null_slot_v14", _q_card_after_null_slot, "Card"),
+    ("query_user_compound_v15", _q_user_compound, "User"),
+    ("query_user_not_leaf_v15", _q_not_leaf, "User"),
+    ("query_user_not_compound_v15", _q_not_compound, "User"),
+    ("query_account_exists_v15", _q_exists_bare, "Account"),
+    ("query_owner_not_exists_v15", _q_not_exists, "Owner"),
+    ("query_account_scoped_exists_v15", _q_scoped_exists, "Account"),
+    ("query_owner_nested_exists_v15", _q_nested_exists, "Owner"),
+    ("query_user_m2m_exists_v15", _q_m2m_exists, "User"),
+    ("query_transaction_traversal_v15", _q_traversal, "Transaction"),
+    ("query_transaction_left_join_v15", _q_left_join, "Transaction"),
+    ("query_transaction_include_v15", _q_include, "Transaction"),
+    ("query_transaction_record_v15", _q_record, "Transaction"),
+    ("query_transaction_traversed_record_v15", _q_traversed_record, "Transaction"),
+    ("query_transaction_aggregate_v15", _q_aggregate, "Transaction"),
+    ("query_transaction_global_aggregate_v15", _q_global_aggregate, "Transaction"),
+    ("query_card_nulls_v15", _q_card_nulls, "Card"),
+    ("query_user_after_v15", _q_user_after, "User"),
+    ("query_user_before_v15", _q_user_before, "User"),
+    ("query_card_after_null_slot_v15", _q_card_after_null_slot, "Card"),
+    ("query_article_nested_present_v15", _q_nested_present, "Article"),
 ]
 
 
@@ -464,7 +497,7 @@ def test_mutate_payload_omits_pagination_keys(models: dict[str, type]) -> None:
 def test_literal_set_emission_matches_hand_authored_vector(
     models: dict[str, type],
 ) -> None:
-    vector = _vector("query_user_literal_set_v14")
+    vector = _vector("query_user_literal_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 
@@ -485,7 +518,7 @@ def test_literal_set_emission_matches_hand_authored_vector(
 def test_mixed_set_emission_matches_hand_authored_vector(
     models: dict[str, type],
 ) -> None:
-    vector = _vector("query_user_mixed_set_v14")
+    vector = _vector("query_user_mixed_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 
@@ -563,7 +596,7 @@ def test_literal_set_emits_every_json_value_kind(
 def test_binary_add_column_literal_matches_hand_authored_vector(
     models: dict[str, type],
 ) -> None:
-    vector = _vector("query_user_add_literal_set_v14")
+    vector = _vector("query_user_add_literal_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 
@@ -583,7 +616,7 @@ def test_binary_add_column_literal_matches_hand_authored_vector(
 def test_binary_add_column_column_matches_hand_authored_vector(
     models: dict[str, type],
 ) -> None:
-    vector = _vector("query_user_add_columns_set_v14")
+    vector = _vector("query_user_add_columns_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 
@@ -602,7 +635,7 @@ def test_binary_add_column_column_matches_hand_authored_vector(
 
 
 def test_now_set_matches_hand_authored_vector(models: dict[str, type]) -> None:
-    vector = _vector("query_user_now_set_v14")
+    vector = _vector("query_user_now_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 
@@ -620,7 +653,7 @@ def test_now_set_matches_hand_authored_vector(models: dict[str, type]) -> None:
 
 
 def test_merge_set_matches_hand_authored_vector(models: dict[str, type]) -> None:
-    vector = _vector("query_user_merge_set_v14")
+    vector = _vector("query_user_merge_set_v15")
     expected = vector["ir"]
     assert expected["payload"]["model_name"] == "User"
 

@@ -212,13 +212,13 @@ The query sends one statement with one `LEFT JOIN`; on PostgreSQL only the place
 
 ```sql
 -- dtos.py:nested (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ?;
 ```
 
-The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0"` is the author's key, which is null when there is no author, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
+The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0"` says whether the article has an author row, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. Ferro asks whether the key `IS NOT NULL` rather than selecting it, so a nested reader that does not list the key never fetches it. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
 
 ### Paging
 
@@ -268,14 +268,14 @@ The two pages send these statements; on PostgreSQL only the placeholders differ:
 
 ```sql
 -- dtos.py:nested-paging (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ?
 ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST
 LIMIT ?;
 
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ? AND ("j1_author"."name" > ? OR "j1_author"."name" IS NULL OR ("j1_author"."name" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)))

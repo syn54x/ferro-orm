@@ -369,8 +369,9 @@ pub fn hydrate_record_instance<'py>(
         }
         // A nested reader's row arrives in the same row, under names that
         // hold positions and never its relation's or columns' names, since
-        // Postgres cuts an alias at 63 bytes: the related key as `<i>`, NULL
-        // when the joined row is missing, and its `j`th column as `<i>.<j>`.
+        // Postgres cuts an alias at 63 bytes: whether the joined row exists as
+        // `<i>` (its key `IS NOT NULL`, never the key's value), and its `j`th
+        // column as `<i>.<j>`.
         // No field name is a number, so the reader's own columns never match.
         let mut own = Vec::with_capacity(fields.len());
         let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::default()).collect();
@@ -390,7 +391,7 @@ pub fn hydrate_record_instance<'py>(
                 .zip(rows.get_mut(index))
                 .ok_or_else(unknown)?;
             let Some(position) = position else {
-                row.present = !value.into_py_any(py)?.is_none();
+                row.present = matches!(value, RustValue::Bool(true));
                 continue;
             };
             let column = columns.get(position).ok_or_else(unknown)?;

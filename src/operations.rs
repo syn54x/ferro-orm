@@ -264,7 +264,7 @@ fn tx_remove(session_id: Option<&str>, tx_id: &str) -> PyResult<Option<Transacti
 /// Python and Rust ship in one wheel, so there is exactly one supported version at any
 /// time — no negotiation, no fallback. A mismatch can only mean a mixed build (a stale
 /// `.so` next to a rebuilt Python package, or vice versa).
-const SUPPORTED_QUERY_IR_VERSION: u32 = 14;
+const SUPPORTED_QUERY_IR_VERSION: u32 = 15;
 
 /// Envelope shell used only to read `ir_kind`/`ir_version` before committing to a strict
 /// [`QueryIrPayload`] parse. `payload` is deliberately raw JSON: a real earlier-version
@@ -502,6 +502,9 @@ enum ProjectedSource {
         column: String,
         path: Vec<String>,
     },
+    /// Whether the row `path` reaches exists: `column IS NOT NULL`, so the
+    /// key's value is never selected (a nested reader's joined row, #1099).
+    Present { column: String, path: Vec<String> },
 }
 
 /// One projected record field resolved for rendering and decode: the output
@@ -575,9 +578,16 @@ fn projected_record_fields(plan: &QueryPlan) -> PyResult<Option<Vec<ProjectedFie
                     field.name
                 )));
             };
-            ProjectedSource::Column {
-                column: column.to_string(),
-                path: field.path.clone(),
+            if field.present {
+                ProjectedSource::Present {
+                    column: column.to_string(),
+                    path: field.path.clone(),
+                }
+            } else {
+                ProjectedSource::Column {
+                    column: column.to_string(),
+                    path: field.path.clone(),
+                }
             }
         };
         resolved.push(ProjectedField {
@@ -684,6 +694,14 @@ fn apply_select_list(
                 }
                 select.expr_as(source, Alias::new(field.name.as_str()));
             }
+            ProjectedSource::Present { column, path } => {
+                let qualifier = record_field_qualifier(table_name, join_plan, &field.name, path)?;
+                let source = Expr::col((Alias::new(qualifier), Alias::new(column.as_str())));
+                if derive_group_by {
+                    select.add_group_by([source.clone().into()]);
+                }
+                select.expr_as(source.is_not_null(), Alias::new(field.name.as_str()));
+            }
             ProjectedSource::Aggregate { func, column, path } => {
                 let qualifier = record_field_qualifier(table_name, join_plan, &field.name, path)?;
                 let source = Expr::col((Alias::new(qualifier), Alias::new(column.as_str())));
@@ -779,6 +797,24 @@ struct RecordFieldDecode<'a> {
     plan: &'a crate::codec_plan::ModelCodecPlan,
     column: &'a str,
     agg: Option<ferro_schema_ir::AggregateFn>,
+    /// The field is a presence flag ([`ProjectedSource::Present`]).
+    present: bool,
+}
+
+/// Decode a presence flag: Postgres sends `IS NOT NULL` as a boolean,
+/// SQLite as the integer 0 or 1.
+///
+/// # Errors
+/// `PyValueError` for any other value, which no `IS NOT NULL` produces.
+fn decode_presence(name: &str, value: EngineValue) -> PyResult<crate::state::RustValue> {
+    match value {
+        EngineValue::Bool(present) => Ok(crate::state::RustValue::Bool(present)),
+        EngineValue::I64(present) => Ok(crate::state::RustValue::Bool(present != 0)),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "record field {name:?} reads whether a joined row exists, but the \
+             database sent {other:?} for it."
+        ))),
+    }
 }
 
 /// Coerce an aggregate result to a plain Python int (`count`, and `sum` over
@@ -889,9 +925,12 @@ fn record_rows_to_parsed_data(
     // Output name -> how that result column decodes.
     let mut decode: HashMap<&str, RecordFieldDecode<'_>> = HashMap::new();
     for field in fields {
-        let (column, path, agg) = match &field.source {
-            ProjectedSource::Column { column, path } => (column, path, None),
-            ProjectedSource::Aggregate { func, column, path } => (column, path, Some(*func)),
+        let (column, path, agg, present) = match &field.source {
+            ProjectedSource::Column { column, path } => (column, path, None, false),
+            ProjectedSource::Aggregate { func, column, path } => {
+                (column, path, Some(*func), false)
+            }
+            ProjectedSource::Present { column, path } => (column, path, None, true),
         };
         let codec_plan = if path.is_empty() {
             &root.codec_plan
@@ -918,6 +957,7 @@ fn record_rows_to_parsed_data(
                 plan: codec_plan,
                 column: column.as_str(),
                 agg,
+                present,
             },
         );
     }
@@ -932,6 +972,7 @@ fn record_rows_to_parsed_data(
                 )));
             };
             let value = match field_decode.agg {
+                _ if field_decode.present => decode_presence(&name, value)?,
                 Some(func) => {
                     decode_aggregate_value(func, value, field_decode.plan, field_decode.column)
                 }
@@ -6846,7 +6887,7 @@ mod mutation_pagination_guard_tests {
     fn envelope_without_pagination_keys() -> String {
         serde_json::json!({
             "ir_kind": "query",
-            "ir_version": 14,
+            "ir_version": 15,
             "payload": {
                 "set": [],
                 "model_name": "Widget",
@@ -7034,10 +7075,10 @@ mod mutation_pagination_guard_tests {
 mod query_ir_version_gate_tests {
     use super::query_plan_from_ir_json;
 
-    fn v14_envelope() -> serde_json::Value {
+    fn v15_envelope() -> serde_json::Value {
         serde_json::json!({
             "ir_kind": "query",
-            "ir_version": 14,
+            "ir_version": 15,
             "payload": {
                 "set": [],
                 "model_name": "Widget",
@@ -7053,9 +7094,9 @@ mod query_ir_version_gate_tests {
     }
 
     /// Assert a rejected envelope's message names the received version, this
-    /// build's supported version (8), and the one-wheel fix — the actionable
+    /// build's supported version (15), and the one-wheel fix — the actionable
     /// shape pinned since the v1-at-v2 bump (#269), re-pinned at v3 (#278),
-    /// v4 (#285), v5 (#292), v6 (#310), v7 (#314), v8 (#376), v9 (#377), v10 (#378), v11 (#379), v12 (#392), v13 (#393), and v14 (#395).
+    /// v4 (#285), v5 (#292), v6 (#310), v7 (#314), v8 (#376), v9 (#377), v10 (#378), v11 (#379), v12 (#392), v13 (#393), v14 (#395), and v15 (#1099).
     fn assert_actionable_version_rejection(err: pyo3::PyErr, received: char) {
         pyo3::Python::attach(|py| {
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
@@ -7066,7 +7107,7 @@ mod query_ir_version_gate_tests {
             "message should name the received version: {msg}"
         );
         assert!(
-            msg.contains("14"),
+            msg.contains("15"),
             "message should name the supported version: {msg}"
         );
         assert!(
@@ -7080,21 +7121,21 @@ mod query_ir_version_gate_tests {
     }
 
     #[test]
-    fn accepts_version_14() {
-        query_plan_from_ir_json(&v14_envelope().to_string())
-            .expect("a well-formed v14 envelope must be accepted");
+    fn accepts_version_15() {
+        query_plan_from_ir_json(&v15_envelope().to_string())
+            .expect("a well-formed v15 envelope must be accepted");
     }
 
     #[test]
     fn rejects_v8_payload_without_set_section() {
-        let mut envelope = v14_envelope();
+        let mut envelope = v15_envelope();
         envelope["payload"]
             .as_object_mut()
             .expect("payload object")
             .remove("set");
 
         let err = query_plan_from_ir_json(&envelope.to_string())
-            .expect_err("a v14 payload without its required SET section must be rejected");
+            .expect_err("a v15 payload without its required SET section must be rejected");
         assert!(
             err.to_string().contains("set"),
             "must name the missing section: {err}"
@@ -7103,7 +7144,7 @@ mod query_ir_version_gate_tests {
 
     #[test]
     fn rejects_v7_envelope_with_actionable_message() {
-        let mut envelope = v14_envelope();
+        let mut envelope = v15_envelope();
         envelope["ir_version"] = serde_json::json!(7);
         envelope["payload"]
             .as_object_mut()
@@ -7116,19 +7157,19 @@ mod query_ir_version_gate_tests {
     }
 
     #[test]
-    fn rejects_v13_envelope_with_actionable_message() {
-        let mut envelope = v14_envelope();
-        envelope["ir_version"] = serde_json::json!(13);
+    fn rejects_v15_envelope_with_actionable_message() {
+        let mut envelope = v15_envelope();
+        envelope["ir_version"] = serde_json::json!(14);
 
         let err = query_plan_from_ir_json(&envelope.to_string())
-            .expect_err("a v13 envelope must be rejected before payload parsing");
+            .expect_err("a v14 envelope must be rejected before payload parsing");
         let msg = err.to_string();
         assert!(
-            msg.contains("13"),
+            msg.contains("14"),
             "message should name the received version: {msg}"
         );
         assert!(
-            msg.contains("14"),
+            msg.contains("15"),
             "message should name the supported version: {msg}"
         );
         assert!(
@@ -7139,14 +7180,14 @@ mod query_ir_version_gate_tests {
 
     #[test]
     fn rejects_unsupported_future_version() {
-        let mut envelope = v14_envelope();
-        envelope["ir_version"] = serde_json::json!(15);
+        let mut envelope = v15_envelope();
+        envelope["ir_version"] = serde_json::json!(16);
 
         let err = query_plan_from_ir_json(&envelope.to_string())
             .expect_err("an unsupported future version must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("15"),
+            msg.contains("16"),
             "message should name the received version: {msg}"
         );
     }
@@ -7155,7 +7196,7 @@ mod query_ir_version_gate_tests {
     /// naming the bad kind and the supported ones (#278).
     #[test]
     fn rejects_unknown_materialization_kind() {
-        let mut envelope = v14_envelope();
+        let mut envelope = v15_envelope();
         envelope["payload"]["materialization"] = serde_json::json!({"kind": "row_dicts"});
 
         let err = query_plan_from_ir_json(&envelope.to_string())
@@ -7172,7 +7213,7 @@ mod query_ir_version_gate_tests {
     /// the plan travels with the query as data (ADR-0007), never defaulted.
     #[test]
     fn rejects_v8_payload_missing_materialization() {
-        let mut envelope = v14_envelope();
+        let mut envelope = v15_envelope();
         envelope["payload"]
             .as_object_mut()
             .unwrap()
@@ -7199,7 +7240,7 @@ mod materialization_walker_gate_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Widget",
@@ -7292,7 +7333,7 @@ mod record_select_list_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -7464,6 +7505,62 @@ mod record_select_list_tests {
             sql.contains("INNER JOIN \"account\" AS \"j1_account\""),
             "the path's join must render: {sql}"
         );
+    }
+
+    #[test]
+    fn a_presence_field_renders_is_not_null_and_never_the_key() {
+        // A nested reader's presence flag (#1099) asks whether the joined
+        // key is null; the key's value never reaches the select list.
+        let plan = plan_from_payload_parts(
+            account_joins(),
+            serde_json::json!([]),
+            record_fields(serde_json::json!([
+                {"name": "id", "column": "id", "path": []},
+                {"name": "0", "column": "id", "path": ["account"], "present": true},
+                {"name": "0.0", "column": "name", "path": ["account"]}
+            ])),
+        );
+        let projected = projected_record_fields(&plan)
+            .expect("record plan resolves")
+            .expect("record plan projects fields");
+        let join_plan = query_join_plan(&plan, "transaction", &[]).expect("join plan");
+
+        let mut select = Query::select();
+        apply_select_list(
+            &mut select,
+            "transaction",
+            &[],
+            Some(&projected),
+            &join_plan,
+        )
+        .expect("presence field renders");
+        select.from(Alias::new("transaction"));
+
+        let sql = select.to_string(PostgresQueryBuilder);
+        assert!(
+            sql.contains("\"j1_account\".\"id\" IS NOT NULL AS \"0\""),
+            "presence must render as IS NOT NULL: {sql}"
+        );
+        assert!(
+            !sql.contains("\"j1_account\".\"id\" AS"),
+            "the joined key's value must not be selected: {sql}"
+        );
+    }
+
+    #[test]
+    fn presence_decodes_a_boolean_or_sqlites_integer_and_refuses_anything_else() {
+        use crate::backend::EngineValue;
+        use crate::operations::decode_presence;
+        use crate::state::RustValue;
+        assert!(matches!(
+            decode_presence("0", EngineValue::Bool(false)),
+            Ok(RustValue::Bool(false))
+        ));
+        assert!(matches!(
+            decode_presence("0", EngineValue::I64(1)),
+            Ok(RustValue::Bool(true))
+        ));
+        assert!(decode_presence("0", EngineValue::Null).is_err());
     }
 
     #[test]
@@ -7807,7 +7904,7 @@ mod instances_select_list_tests {
         let mut plan = query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -7993,7 +8090,7 @@ mod mutation_qualification_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Widget",
@@ -8080,7 +8177,7 @@ mod select_join_render_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -8187,7 +8284,7 @@ mod select_join_render_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": model_name,
@@ -8210,7 +8307,7 @@ mod select_join_render_tests {
         let plan = query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 14,
+                "ir_version": 15,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",

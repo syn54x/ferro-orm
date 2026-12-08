@@ -1,10 +1,10 @@
 {
-  "vector_name": "query_user_after_v14",
+  "vector_name": "query_user_before_v15",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 14,
+    "ir_version": 15,
     "payload": {
       "model_name": "User",
       "where": [
@@ -36,7 +36,7 @@
       ],
       "limit": 5,
       "offset": null,
-      "after": [
+      "before": [
         {
           "kind": "int",
           "value": 10
