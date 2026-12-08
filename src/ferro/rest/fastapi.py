@@ -186,7 +186,7 @@ def _document_input_bodies(app: FastAPI, document: dict[str, Any]) -> None:
         # FastAPI names a body after its class, and on a name another schema
         # shares, names both after their modules instead.
         if body.dto_name not in schemas:
-            other = _app_class_named(app, body.__name__)
+            other = _app_class_named(app, body.dto_name)
             raise TypeError(
                 clash_message(
                     body.dto_name,
