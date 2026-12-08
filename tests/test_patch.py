@@ -1019,6 +1019,26 @@ def test_a_column_a_model_validator_sets_to_its_stored_value_is_not_changed(mode
     assert page.model_fields_set == {"id", "title", "slug", "views"}
 
 
+def test_a_column_a_model_validator_changes_in_place_is_returned_and_the_stored_value_kept():
+    class Note(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        title: str = ""
+        tags: list[str] = Field(default_factory=list)
+
+        @model_validator(mode="after")
+        def tag_edit(self):
+            if self.title != "draft" and "edited" not in self.tags:
+                self.tags.append("edited")
+            return self
+
+    stored_tags: list[str] = []
+    note = Note.model_construct(id=1, title="draft", tags=stored_tags)
+
+    assert note.patch({"title": "final"}) == {"title", "tags"}
+    assert note.tags == ["edited"]
+    assert stored_tags == []
+
+
 def test_a_new_value_a_before_model_validator_gives_an_unsent_column_is_validated():
     Page = _page("before")
     page = Page.model_construct(id=1, title="Old Title", slug="old-title", views=0)

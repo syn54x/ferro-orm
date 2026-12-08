@@ -5,6 +5,7 @@ tags: [python, pydantic, validation, gotcha, invariant]
 related_files:
   - src/ferro/_patch.py
   - src/ferro/models.py
+  - src/ferro/model_input.py
   - tests/test_patch_grid.py
   - tests/test_patch.py
 related_issues: [1097, 1072, 1074, 1037, 1034]
@@ -52,6 +53,59 @@ class had processed that was no longer valid input for the model (JSON
 text held as a list, base64 text held as bytes, a masking serializer). With
 a mapping, the model is the only validator.
 
+## patch refuses a model input body
+
+A `ModelInput` or `ModelUpdate` body is a `Mapping`, but of the keys the
+client sent, an alias included, so `row.patch(body)` would refuse an
+aliased key as "no such column", and a refusal it raised would carry no
+model-input marker, so a route would answer it as a 500. `patch` refuses a
+body with `TypeError`, naming `body.update_instance(row)` (or
+`body.create_instance()` for a write body), which applies it inside the
+body's own refusal marking.
+
+## A column a model validator changes is part of the patch
+
+```python
+class Page(Model):
+    title: str
+    slug: str = ""
+
+    @model_validator(mode="after")
+    def derive_slug(self):
+        self.slug = slugify(self.title)
+        return self
+
+page.patch({"title": "New Title"})   # frozenset({"title", "slug"})
+```
+
+The validators run over a deep copy of the stored row, so one that
+changes a value in place (appends to a list column) changes the copy and
+never the instance. After they run, `validate_patch` compares each unsent
+column of the validated row with the stored one (identity, then `==`; a
+comparison that raises counts as a change). Each one that differs is set on
+the instance and returned with the sent names, so `save(only=...)` writes
+the new slug beside the new title. Copying back only the sent names would
+save the new title next to the stale slug, with no error (I-6).
+
+A `before` or `wrap` validator gives an unsent column a new value in the
+input dict, not on the row, so the swapped node validates that value as an
+assignment, as it does a sent one; a value that validates back to the
+stored one is not a change. A column patch may never write (the primary
+key, a generated column, a frozen field) is refused with `TypeError` before
+it is validated or kept, naming the model validators of the mode that could
+have changed it and asking for that validator to leave the column alone.
+
+## One walker reads the core schema
+
+`fields_schema` walks `__pydantic_core_schema__` to the `model-fields`
+node, following the `definition-ref` of a model that refers to itself, and
+returns the node, its definitions and the wrappers around it. `_build` and
+a model input's JSON schema (`_model_fields` in `ferro.model_input`) both
+call it, so the grid's layout cases cover both. A second walker had drifted
+already: without the `definition-ref` case, a model input over a
+self-referencing model had no JSON schema and a FastAPI app using it failed
+at startup with `KeyError: 'schema'`.
+
 ## A refusal reports only what was sent
 
 ```python
@@ -78,8 +132,7 @@ the rendered message, so it reads as it did.
   model in a `chain`, say) raises `TypeError` naming the node. The grid runs
   on the Pydantic floor and the locked version in CI.
 - A `mode="wrap"` model validator gets a dict, where Pydantic's own
-  assignment passes the old instance; a `mode="before"` one's edits to an
-  unsent column are dropped.
+  assignment passes the old instance.
 - A `@field_validator` on an unsent column does not run, the same gap as
   Pydantic's validated assignment: a rule over two columns is a
   `@model_validator`.

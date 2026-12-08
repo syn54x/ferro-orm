@@ -34,6 +34,7 @@ locked version.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -104,13 +105,16 @@ def validate_patch(
             `refuse_carried` refused a column.
     """
     validated = model_cls.__new__(model_cls)
+    # A copy, so a validator that changes a stored value in place changes the
+    # copy, which the comparison below then sees, and never the instance.
+    held = copy.deepcopy(dict(stored))
     try:
         _validator(model_cls).validate_python(
-            {**stored, **sent},
+            {**held, **sent},
             self_instance=validated,
             context={
                 _PATCH: (
-                    dict(stored),
+                    held,
                     frozenset(sent),
                     None if extra is None else dict(extra),
                     refuse_carried,
