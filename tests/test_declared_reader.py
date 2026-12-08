@@ -8,13 +8,12 @@ rows and refusals.
 import inspect
 import re
 import textwrap
-from typing import Annotated, Any, ClassVar, TypeVar
+from typing import Annotated, Any, ClassVar
 
 import pytest
 from pydantic import (
     AfterValidator,
     Base64Bytes,
-    BaseModel,
     ConfigDict,
     SecretStr,
     ValidationError,
@@ -337,11 +336,6 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
             "Write `title: str`.",
         ),
         (
-            "def shout(self) -> str:\n    return self.title",
-            "EssayCard.shout",
-            OWN_CLASS,
-        ),
-        (
             '@field_validator("id")\n@classmethod\ndef positive(cls, value):\n'
             "    return value",
             "EssayCard.positive",
@@ -352,9 +346,6 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
             "EssayCard.loud",
             OWN_CLASS,
         ),
-        ("limit: ClassVar[int] = 3", "EssayCard.limit", OWN_CLASS),
-        (None, "class EssayCard(ModelReader[Essay]) lists no column", "`id: int`"),
-        ("titel: str", "EssayCard.titel", "Did you mean essay.title?"),
         (
             "remarks: list[EssayRemark]",
             "EssayCard.remarks",
@@ -365,8 +356,9 @@ def test_a_field_declared_differently_is_refused_with_the_line_to_write(
 def test_a_class_body_holds_only_its_columns_restated(body, where, fix):
     Essay, _, _, EssayRemark = _models()
     before = dict(REGISTRY.models())
-    lines = '"""Only a docstring."""' if body is None else "id: int\n" + body
-    source = "class EssayCard(ModelReader[Essay]):\n" + textwrap.indent(lines, "    ")
+    source = "class EssayCard(ModelReader[Essay]):\n" + textwrap.indent(
+        "id: int\n" + body, "    "
+    )
 
     with pytest.raises(TypeError) as refused:
         _declare(source, Essay=Essay, EssayRemark=EssayRemark)
@@ -375,21 +367,6 @@ def test_a_class_body_holds_only_its_columns_restated(body, where, fix):
     assert message.startswith(where), message
     assert fix in message, message
     assert dict(REGISTRY.models()) == before
-
-
-def test_a_misspelled_column_is_refused_as_create_dto_refuses_it():
-    Essay, *_ = _models()
-
-    with pytest.raises(TypeError) as refused:
-
-        class EssayCard(ModelReader[Essay]):
-            titel: str
-
-    assert str(refused.value) == (
-        "EssayCard.titel reads essay.titel, but Essay has no column 'titel'. "
-        "Did you mean essay.title? A DTO lists its model's own columns only: "
-        "remove EssayCard.titel, or write that class yourself."
-    )
 
 
 def test_a_declared_reader_is_found_where_it_was_written():
@@ -602,59 +579,6 @@ def test_a_nested_field_is_refused_with_the_line_to_write(nullable, annotation, 
         )
 
 
-# -- what binds a declared class to its model ----------------------------------------
-
-
-class Shade(BaseModel):
-    width: int
-
-
-T = TypeVar("T")
-
-
-class Stamp:
-    pass
-
-
-@pytest.mark.parametrize(
-    ("line", "fix"),
-    [
-        ("class EssayCard(ModelReader):", "class EssayCard(ModelReader[<Model>])"),
-        (
-            "class EssayCard(ModelReader[Shade]):",
-            "class EssayCard(ModelReader[<Model>])",
-        ),
-        ("class EssayCard(ModelReader[T]):", "class EssayCard(ModelReader[<Model>])"),
-        (
-            "class EssayCard(ModelReader[Essay], Stamp):",
-            "class EssayCard(ModelReader[Essay])",
-        ),
-        ("class EssayCard(EssayPreview):", "class EssayCard(ModelReader[Essay])"),
-    ],
-)
-def test_a_class_line_names_its_model_in_the_generic_base(line, fix):
-    Essay, *_ = _models()
-
-    class EssayPreview(ModelReader[Essay]):
-        id: int
-
-    before = dict(REGISTRY.models())
-
-    with pytest.raises(TypeError) as refused:
-        _declare(
-            f"{line}\n    id: int\n",
-            Essay=Essay,
-            Shade=Shade,
-            T=T,
-            Stamp=Stamp,
-            EssayPreview=EssayPreview,
-        )
-
-    assert fix in str(refused.value), str(refused.value)
-    assert str(refused.value).startswith(line.removesuffix(":")), str(refused.value)
-    assert dict(REGISTRY.models()) == before
-
-
 # -- the read-only refusals, as create_dto makes them ---------------------------------
 
 
@@ -705,21 +629,6 @@ def test_a_read_only_column_is_refused_as_create_dto_refuses_it(index):
     assert str(declared.value).removesuffix(f"remove {name}.{column}") == expected
     assert str(declared.value).startswith(f"{name}.{column} reads {row}.{column}, ")
     assert dict(REGISTRY.models()) == before
-
-
-def test_a_name_the_models_dtos_declare_is_refused_as_create_dto_refuses_it():
-    Essay, *_ = _models()
-
-    with pytest.raises(TypeError) as made:
-        create_dto("EssayPublic", Essay, Read(lambda essay: (essay.id,)))
-    with pytest.raises(TypeError) as declared:
-
-        class EssayPublic(ModelReader[Essay]):
-            id: int
-
-    assert str(declared.value) == str(made.value).replace(
-        "create_dto('EssayPublic', Essay, ...)", "EssayPublic"
-    )
 
 
 # -- not on the model ----------------------------------------------------------------

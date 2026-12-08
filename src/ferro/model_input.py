@@ -17,8 +17,8 @@ write form and `ModelUpdate` the update form.
 from __future__ import annotations
 
 import abc
-import inspect
 import logging
+import sys
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import (
@@ -35,10 +35,15 @@ from typing import (
 )
 
 from pydantic import AliasChoices, AliasPath, ValidationError
-from pydantic.fields import FieldInfo
 from pydantic_core import ErrorDetails, SchemaValidator, core_schema
 
-from .dto import Dto, Update, Write, declared_field_refusal, _field_line, _resolve_dto
+from .dto import (
+    Dto,
+    DtoClassMeta,
+    declared_class_dto,
+    dto_record,
+    refuse_declared_fields,
+)
 
 if TYPE_CHECKING:
     from pydantic import GetCoreSchemaHandler, GetJsonSchemaHandler
@@ -49,24 +54,6 @@ M = TypeVar("M", bound="Model")
 
 _MARKER = "_ferro_model_input"
 """The attribute a model refusal raised through a body carries: the refused body."""
-
-_CLASS_BODY = frozenset(
-    {
-        "__module__",
-        "__qualname__",
-        "__doc__",
-        "__annotations__",
-        "__annotate__",
-        "__annotate_func__",
-        "__firstlineno__",
-        "__static_attributes__",
-        "__orig_bases__",
-        "__classcell__",
-        "__classdictcell__",
-        "__type_params__",
-    }
-)
-"""The names Python itself puts in a class body."""
 
 _FORMS: dict[type, Literal["write", "update"]] = {}
 """Each base a model input is declared on, and the kind of DTO it makes."""
@@ -100,7 +87,7 @@ def _keys(paths: list[list[str | int]]) -> tuple[str, ...]:
     return tuple(p[0] for p in paths if len(p) == 1 and isinstance(p[0], str))
 
 
-class _ModelBodyMeta(abc.ABCMeta):
+class _ModelBodyMeta(abc.ABCMeta, DtoClassMeta):
     """The metaclass of a model input: it checks a declared class and answers what it is."""
 
     def __new__(
@@ -112,19 +99,45 @@ class _ModelBodyMeta(abc.ABCMeta):
         dto: Dto | None = None,
         **kwargs: Any,
     ) -> _ModelBodyMeta:
-        declared_parent = next(
-            (b for b in bases if "__ferro_dto__" in b.__dict__), None
+        # The form, or a declared class's: what the class line declares on.
+        kind = next(
+            (_FORMS[b] for base in bases for b in base.__mro__ if b in _FORMS), None
         )
-        form = next((b for b in bases if b in _FORMS), None)
-        if dto is None and form is None and declared_parent is None:
+        if dto is None and kind is None:
             # a base of the forms, or a form itself
             return super().__new__(mcs, name, bases, namespace, **kwargs)
+        if dto is None:
+            assert kind is not None
+            form = next((b for b in bases if b in _FORMS), None)
+            alias = next(
+                (
+                    b
+                    for b in namespace.get("__orig_bases__", ())
+                    if get_origin(b) is form
+                ),
+                None,
+            )
+            # The class statement's own frame, for an annotation written as a string.
+            dto, annotations = declared_class_dto(
+                name,
+                kind,
+                bases,
+                namespace,
+                sys._getframe(1).f_locals,
+                form=form,
+                bound=None if alias is None else get_args(alias)[0],
+            )
+            refuse_declared_fields(
+                name,
+                annotations,
+                namespace,
+                dto.model.model_fields,
+                source=dto.model.__name__,
+            )
         # No instance attribute: a body's values are its mapping, never set apart.
         cls = super().__new__(
             mcs, name, bases, {"__slots__": (), **namespace}, **kwargs
         )
-        if dto is None:
-            dto = _declared_dto(cls, bases, namespace, form, declared_parent)
         paths = {field: _paths(dto.model, field) for field in dto.model.model_fields}
         _refuse_unkeyable(dto, paths)
         accepted = {column: _keys(paths[column]) for column in dto.columns}
@@ -137,38 +150,6 @@ class _ModelBodyMeta(abc.ABCMeta):
         )
         return cls
 
-    @property
-    def dto_name(cls) -> str:
-        """The DTO's name: the class's own name."""
-        return _record(cls).name
-
-    @property
-    def dto_kind(cls) -> Literal["write", "update"]:
-        """`"write"` for a body that makes a row, `"update"` for one that changes it."""
-        _record(cls)
-        return _FORMS[next(b for b in cls.__mro__ if b in _FORMS)]
-
-    @property
-    def dto_model(cls) -> type[Model]:
-        """The model whose columns the DTO lists."""
-        return _record(cls).model
-
-    @property
-    def dto_columns(cls) -> tuple[str, ...]:
-        """The field names a client may send, in the order the model declares them."""
-        return _record(cls).columns
-
-
-def _record(cls: type) -> Dto:
-    """The checked DTO record a model input class keeps, refused on a base."""
-    dto = cls.__dict__.get("__ferro_dto__")
-    if dto is None:
-        raise AttributeError(
-            f"{cls.__name__} names no DTO: declare one on it, as "
-            f"class ArticleDraft({cls.__name__}[Article])"
-        )
-    return dto
-
 
 def _keys_schema(accepted: Mapping[str, tuple[str, ...]]) -> core_schema.CoreSchema:
     """The one key check: each key the listed fields accept, and no other."""
@@ -179,108 +160,6 @@ def _keys_schema(accepted: Mapping[str, tuple[str, ...]]) -> core_schema.CoreSch
             for key in keys
         },
         extra_behavior="forbid",
-    )
-
-
-def _declared_dto(
-    cls: type,
-    bases: tuple[type, ...],
-    namespace: dict[str, Any],
-    form: type | None,
-    declared_parent: type | None,
-) -> Dto:
-    """Check a class declared on a model input's base and return its DTO record."""
-    from .models import Model
-
-    name = cls.__name__
-    if declared_parent is not None:
-        form = next(b for b in declared_parent.__mro__ if b in _FORMS)
-        raise TypeError(
-            f"{name} subclasses {declared_parent.__name__}, a declared model input: "
-            f"declare it as class {name}({form.__name__}"
-            f"[{_record(declared_parent).model.__name__}]) and list each "
-            "column it takes."
-        )
-    assert form is not None
-    line = (
-        f"declare it as class {name}({form.__name__}[<Model>]), with the Model "
-        "whose columns it lists in place of <Model>."
-    )
-    alias = next(
-        (b for b in namespace.get("__orig_bases__", ()) if get_origin(b) is form), None
-    )
-    if alias is None:
-        raise TypeError(f"{name} subclasses {form.__name__} without a model: {line}")
-    [model] = get_args(alias)
-    if not (isinstance(model, type) and issubclass(model, Model)):
-        shown = getattr(model, "__name__", repr(model))
-        raise TypeError(
-            f"{name} subclasses {form.__name__}[{shown}], and {shown} is not a "
-            f"Model: {line}"
-        )
-    if len(bases) > 1:
-        other = next(b for b in bases if b is not form)
-        raise TypeError(
-            f"{name} has a second base, {other.__name__}: declare it as class "
-            f"{name}({form.__name__}[{model.__name__}]), and write a class of your "
-            "own for what is not a column."
-        )
-    annotations = inspect.get_annotations(cls, eval_str=True)
-    for key, value in namespace.items():
-        if key in _CLASS_BODY or key in annotations:
-            continue
-        _refuse_not_a_column(
-            name,
-            key,
-            model,
-            "a method"
-            if callable(value)
-            or isinstance(value, (classmethod, staticmethod, property))
-            else "an attribute",
-        )
-    for key, annotation in annotations.items():
-        if annotation is ClassVar or get_origin(annotation) is ClassVar:
-            _refuse_not_a_column(name, key, model, "a ClassVar")
-    if not annotations:
-        key = model.__ferro_pk__
-        first = next((f for f in model.model_fields if f != key), key)
-        raise TypeError(
-            f"{name} lists no column: declare each column it takes by annotation, "
-            f"written as {model.__name__} declares it, such as "
-            f"`{_field_line(first, model.model_fields[first])}`."
-        )
-    columns = tuple(annotations)
-    declaration = Update if _FORMS[form] == "update" else Write
-    dto = _resolve_dto(
-        name,
-        model,
-        declaration(lambda *row: tuple(getattr(row[0], column) for column in columns)),
-        where=name,
-    )
-    for field, annotation in annotations.items():
-        declared = (
-            FieldInfo.from_annotated_attribute(annotation, namespace[field])
-            if field in namespace
-            else FieldInfo.from_annotation(annotation)
-        )
-        refusal = declared_field_refusal(
-            f"{name}.{field}",
-            field,
-            declared,
-            model.model_fields[field],
-            source=model.__name__,
-        )
-        if refusal is not None:
-            raise TypeError(refusal)
-    return dto
-
-
-def _refuse_not_a_column(name: str, key: str, model: type[Model], what: str) -> None:
-    raise TypeError(
-        f"{name}.{key} is {what}, which is not a column of {model.__name__}: a "
-        "model input lists its model's columns by annotation and nothing else. "
-        "To accept a value that is not a column, write a class of your own and "
-        f"hand its column values to the input, as TypeAdapter({name}).validate_python(values)."
     )
 
 
@@ -381,7 +260,7 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
             body._sent = raw._sent if isinstance(raw, _ModelBody) else frozenset(raw)
             return body
 
-        _record(cls)
+        dto_record(cls)
         return core_schema.no_info_wrap_validator_function(
             accept,
             _keys_schema(cls.__ferro_accepted__),

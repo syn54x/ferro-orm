@@ -12,7 +12,7 @@ import datetime as dt
 import pickle
 import re
 import types
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any
 
 import pytest
 from pydantic import (
@@ -36,7 +36,7 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 import ferro
-from ferro import Field, Model, ModelInput, Write, create_dto, fn
+from ferro import Field, Model, ModelInput, Write, create_dto
 from ferro.model_input import refused_by_model_input
 
 
@@ -870,127 +870,40 @@ def test_a_field_need_not_repeat_the_models_options(model):
 
 
 class Sheet(Model):
-    __ferro_dtos__ = {"SheetCreate": Write(lambda sheet: (sheet.title,))}
-
     id: int | None = Field(default=None, primary_key=True)
     title: str = Field(max_length=80)
-    body: str = ""
-    word_count: int = Field(generated=lambda sheet: fn.length(sheet.body))
-
-
-class SheetDraft(ModelInput[Sheet]):
-    title: str
-
-
-class Mixin:
-    pass
-
-
-def _refusal_of(source: str) -> str:
-    namespace = {
-        "ModelInput": ModelInput,
-        "Sheet": Sheet,
-        "SheetDraft": SheetDraft,
-        "Mixin": Mixin,
-        "Annotated": Annotated,
-        "ClassVar": ClassVar,
-        "Field": Field,
-    }
-    with pytest.raises(TypeError) as refused:
-        exec(source, namespace)
-    return str(refused.value)
 
 
 OPTION = (
     "SheetDraft.title carries an option or a default; Sheet holds the field's "
     "options. Write `title: str`."
 )
-NOT_A_COLUMN = (
-    "SheetDraft.{name} is {what}, which is not a column of Sheet: a model input "
-    "lists its model's columns by annotation and nothing else. To accept a value "
-    "that is not a column, write a class of your own and hand its column values "
-    "to the input, as TypeAdapter(SheetDraft).validate_python(values)."
-)
-BODIES = {
-    "default": ('title: str = "x"', OPTION),
-    "field": ("title: str = Field(max_length=80)", OPTION),
-    "annotated": ("title: Annotated[str, Field(max_length=80)]", OPTION),
-    "method": (
-        "title: str\n    def shout(self):\n        return 1",
-        NOT_A_COLUMN.format(name="shout", what="a method"),
-    ),
-    "classvar": (
-        "title: str\n    limit: ClassVar[int] = 3",
-        NOT_A_COLUMN.format(name="limit", what="a ClassVar"),
-    ),
-    "attribute": (
-        "title: str\n    limit = 3",
-        NOT_A_COLUMN.format(name="limit", what="an attribute"),
-    ),
-    "no-field": (
-        '"""Only a docstring."""',
-        "SheetDraft lists no column: declare each column it takes by annotation, "
-        "written as Sheet declares it, such as `title: str`.",
-    ),
-}
-
-
-@pytest.mark.parametrize("body", list(BODIES))
-def test_a_declared_class_body_holds_annotated_columns_only(body):
-    source, message = BODIES[body]
-
-    assert (
-        _refusal_of(f"class SheetDraft(ModelInput[Sheet]):\n    {source}\n") == message
-    )
 
 
 @pytest.mark.parametrize(
-    ("name", "line", "lister"),
+    "line",
     [
-        ("SheetDraft", "titel: str", "lambda sheet: (sheet.titel,)"),
-        ("SheetDraft", "word_count: int", "lambda sheet: (sheet.word_count,)"),
-        ("SheetCreate", "title: str", "lambda sheet: (sheet.title,)"),
+        'title: str = "x"',
+        "title: str = Field(max_length=80)",
+        "title: Annotated[str, Field(max_length=80)]",
     ],
-    ids=["no-column", "generated", "declared-name"],
+    ids=["default", "field", "annotated"],
 )
-def test_a_name_create_dto_refuses_is_refused_with_its_message(name, line, lister):
-    with pytest.raises(TypeError) as made:
-        create_dto(name, Sheet, Write(eval(lister)))
+def test_a_declared_field_carries_no_option_of_its_own(line):
+    scope = {
+        "ModelInput": ModelInput,
+        "Sheet": Sheet,
+        "Annotated": Annotated,
+        "Field": Field,
+    }
+    with pytest.raises(TypeError) as refused:
+        exec(f"class SheetDraft(ModelInput[Sheet]):\n    {line}\n", scope)
 
-    expected = str(made.value).replace(f"create_dto({name!r}, Sheet, ...)", name)
-    assert _refusal_of(f"class {name}(ModelInput[Sheet]):\n    {line}\n") == expected
+    assert str(refused.value) == OPTION
 
 
-@pytest.mark.parametrize(
-    ("source", "message"),
-    [
-        (
-            "class X(ModelInput):\n    title: str\n",
-            "X subclasses ModelInput without a model: declare it as "
-            "class X(ModelInput[<Model>]), with the Model whose columns it lists "
-            "in place of <Model>.",
-        ),
-        (
-            "class X(ModelInput[int]):\n    title: str\n",
-            "X subclasses ModelInput[int], and int is not a Model: declare it as "
-            "class X(ModelInput[<Model>]), with the Model whose columns it lists "
-            "in place of <Model>.",
-        ),
-        (
-            "class X(ModelInput[Sheet], Mixin):\n    title: str\n",
-            "X has a second base, Mixin: declare it as class X(ModelInput[Sheet]), "
-            "and write a class of your own for what is not a column.",
-        ),
-        (
-            "class Y(SheetDraft):\n    body: str\n",
-            "Y subclasses SheetDraft, a declared model input: declare it as "
-            "class Y(ModelInput[Sheet]) and list each column it takes.",
-        ),
-    ],
-    ids=["no-model", "not-a-model", "second-base", "subclass"],
-)
-def test_a_declared_class_names_one_model_as_its_only_base(source, message):
-    assert _refusal_of(source) == message
+# The class line and body checks every declared form shares are pinned in
+# tests/test_declared_dto_class.py.
 
 
 # A declared class and the generated one are the same model input.

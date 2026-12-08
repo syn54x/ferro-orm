@@ -2080,6 +2080,8 @@ class ProjectedQuery(Query[T]):
             ValueError: The row does not reach the key: a column the reader,
                 or the nested reader, does not list, or a path it does not nest.
         """
+        from ..dto import add_column_fix
+
         reader: Any = self._record_cls
         row_name = _snake(self.model_cls.__name__)
         dotted = ".".join((row_name, *entry.path, entry.column))
@@ -2089,8 +2091,8 @@ class ProjectedQuery(Query[T]):
             if entry.column in reader.dto_columns:
                 return getattr(row, entry.column)
             raise ValueError(
-                f"{refused}{reader.__name__} does not list {dotted}. Fix it: list "
-                f"{dotted} in {reader.__name__}'s Read lambda, {tuple_fix}"
+                f"{refused}{reader.__name__} does not list {dotted}. Fix it: "
+                f"{add_column_fix(reader, entry.column)}, {tuple_fix}"
             )
         relation = entry.path[0]
         nested = reader.__ferro_nested__.get(relation)
@@ -2104,8 +2106,7 @@ class ProjectedQuery(Query[T]):
             raise ValueError(
                 f"{refused}{reader.__name__} nests {row_name}.{relation} as "
                 f"{nested.__name__}, which does not list {entry.column}. Fix it: "
-                f"list {_snake(nested.dto_model.__name__)}.{entry.column} in "
-                f"{nested.__name__}'s Read lambda, {tuple_fix}"
+                f"{add_column_fix(nested, entry.column)}, {tuple_fix}"
             )
         related = getattr(row, relation)
         return None if related is None else getattr(related, entry.column)
