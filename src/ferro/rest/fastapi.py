@@ -6,6 +6,7 @@ Install it with `pip install "ferro-orm[fastapi]"`, then call
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+import threading
 from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError
@@ -16,7 +17,7 @@ try:
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
     from fastapi.routing import APIRoute
-    from starlette.routing import BaseRoute, Match
+    from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Receive, Scope, Send
 except ImportError as missing:
     raise ImportError(
@@ -80,24 +81,19 @@ def _where_sent(
     return ("body", key), sent.get(key)
 
 
-class _StartupCheckGuard:
-    """Refuse a request to a model input route until Ferro's startup check has run."""
+class _FirstRequestCheck:
+    """Run Ferro's startup check on the first request, when no lifespan ran it.
 
-    def __init__(self, app: ASGIApp, owner: FastAPI, checked: list[bool]) -> None:
-        self.app, self.owner, self.checked = app, owner, checked
+    Starlette never runs a mounted app's lifespan, a lifespan set after
+    `install` replaces Ferro's, and a test client outside `with` runs none.
+    """
+
+    def __init__(self, app: ASGIApp, check: Callable[[], None]) -> None:
+        self.app, self.check = app, check
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not self.checked:
-            for route in self.owner.router.routes:
-                if route.matches(scope)[0] is Match.FULL and _bodies(route):
-                    raise RuntimeError(
-                        f"{scope['path']} takes a model input body, and the app is "
-                        "serving it without Ferro's startup check. Either the app's "
-                        "lifespan was set after ferro.rest.fastapi.install(app): call "
-                        "install(app) last, after the lifespan and every exception "
-                        "handler. Or the app is served without running its lifespan: "
-                        "with TestClient, write `with TestClient(app) as client:`."
-                    )
+        if scope["type"] in ("http", "websocket"):
+            self.check()
         await self.app(scope, receive, send)
 
 
@@ -247,11 +243,12 @@ def install(app: FastAPI) -> None:
     Once installed, a model's refusal of that body, raised out of
     `create_instance` or `update_instance` and not caught by the route, is
     answered as FastAPI's own 422, each error at `("body", <field>)`, with the
-    body the client sent as its input and never a server value. Every other
-    `ValidationError` goes to the handler the app registered before `install`,
-    or stays a 500. The OpenAPI document gives each body under its DTO's name
-    and each definition nested in it as `<Name>-In`, and the app refuses to
-    start when two different schemas claim one name.
+    client's own value as its input. A refused value the client did not send
+    came from the server, so it is a server error, never shown in a 422. Every
+    other `ValidationError` goes to the handler the app registered before
+    `install`, or stays a 500. The OpenAPI document gives each body under its
+    DTO's name and each definition nested in it as `<Name>-In`, and the app
+    refuses to start when two different schemas claim one name.
 
     Call it once per app, last: after the app's lifespan and every exception
     handler. Without it, a model's refusal is a 500 whose error names this
@@ -263,10 +260,10 @@ def install(app: FastAPI) -> None:
     Raises:
         TypeError: When the app starts, if a `ValidationError` handler was
             added after `install`, or two different schemas claim one
-            OpenAPI name. The same clash is raised from `app.openapi()`.
-        RuntimeError: On a request to a route taking a model input body, if
-            the app runs without its lifespan or its lifespan was set after
-            `install`.
+            OpenAPI name. An app whose lifespan does not run Ferro's (a
+            mounted app, or one whose lifespan was set after `install`)
+            raises it on its first request instead. The same clash is
+            raised from `app.openapi()`.
 
     Examples:
         ```python {test=compile reason="needs a FastAPI app and a connected model"}
@@ -336,20 +333,30 @@ def install(app: FastAPI) -> None:
     app.add_exception_handler(ValidationError, answer)
     inner = app.router.lifespan_context
     checked: list[bool] = []
+    lock = threading.Lock()
+
+    def check() -> None:
+        """Refuse a late handler or a schema-name clash, once, before anything is served."""
+        if checked:
+            return
+        with lock:
+            if checked:
+                return
+            if app.exception_handlers.get(ValidationError) is not answer:
+                raise TypeError(
+                    "A pydantic ValidationError handler was added to the app after "
+                    "ferro.rest.fastapi.install(app), replacing Ferro's. Add it "
+                    "before ferro.rest.fastapi.install(app): Ferro passes it every "
+                    "ValidationError that is not a model input's refusal."
+                )
+            openapi()
+            checked.append(True)
 
     @asynccontextmanager
     async def lifespan(running: Any) -> AsyncIterator[Any]:
-        if app.exception_handlers.get(ValidationError) is not answer:
-            raise TypeError(
-                "A pydantic ValidationError handler was added to the app after "
-                "ferro.rest.fastapi.install(app), replacing Ferro's. Add it before "
-                "ferro.rest.fastapi.install(app): Ferro passes it every "
-                "ValidationError that is not a model input's refusal."
-            )
-        openapi()  # a schema-name clash stops the app before it serves anything
-        checked.append(True)
+        check()
         async with inner(running) as state:
             yield state
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(_StartupCheckGuard, owner=app, checked=checked)
+    app.add_middleware(_FirstRequestCheck, check=check)

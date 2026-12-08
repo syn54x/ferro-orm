@@ -20,6 +20,8 @@ import asyncio
 import json
 import re
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -205,25 +207,85 @@ def test_a_handler_added_after_install_stops_startup_naming_the_fix():
             pass
 
 
-@pytest.mark.parametrize("late_lifespan", [True, False], ids=["late", "unrun"])
-def test_an_app_served_without_ferros_startup_check_refuses_a_body_request(
-    late_lifespan,
-):
-    app = _app()
+def _served(app: FastAPI, how: str, stack: ExitStack) -> tuple[TestClient, str]:
+    """A client for `app` served so its own lifespan never runs Ferro's, and its path prefix."""
+    if how == "mounted":
+        # Starlette never runs a mounted app's lifespan.
+        parent = FastAPI()
+        parent.mount("/api", app)
+        return stack.enter_context(TestClient(parent)), "/api"
+    if how == "late-lifespan":
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            yield
+
+        app.router.lifespan_context = lifespan
+        return stack.enter_context(TestClient(app)), ""
+    return TestClient(app), ""  # unrun: no `with`, so no lifespan
+
+
+SERVED = ["mounted", "late-lifespan", "unrun"]
+
+
+@pytest.mark.parametrize("how", SERVED)
+def test_an_app_whose_lifespan_skips_ferro_runs_the_check_on_its_first_request(how):
     with ExitStack() as stack:
-        client = TestClient(app)
-        if late_lifespan:
+        client, prefix = _served(_app(), how, stack)
+        made = client.post(f"{prefix}/articles", json={"title": "t"})
+        refused = client.post(f"{prefix}/articles", json={"title": 5})
+    assert made.status_code == 200, made.text
+    assert refused.status_code == 422
+    assert refused.json()["detail"][0]["loc"] == ["body", "title"]
 
-            @asynccontextmanager
-            async def lifespan(_app):
-                yield
 
-            app.router.lifespan_context = lifespan
-            stack.enter_context(client)
-        assert client.get("/card").status_code == 200
-        with pytest.raises(RuntimeError, match=r"install\(app\) last") as refused:
-            client.post("/articles", json={"title": "t"})
-    assert "with TestClient(app) as client:" in str(refused.value)
+@pytest.mark.parametrize("how", SERVED)
+def test_an_app_whose_lifespan_skips_ferro_refuses_a_clash_on_every_request(how):
+    with ExitStack() as stack:
+        client, prefix = _served(_app(extra=_second_card), how, stack)
+        for path in ("/articles", "/card"):
+            with pytest.raises(TypeError) as refused:
+                client.post(f"{prefix}{path}", json={"title": "t"})
+            assert str(refused.value) == CLASH_OF_TWO_CARDS
+
+
+def test_a_mounted_app_refuses_a_late_handler_on_its_first_request():
+    app = _app()
+    _teapot(app)
+    with ExitStack() as stack:
+        client, prefix = _served(app, "mounted", stack)
+        with pytest.raises(TypeError, match=r"before ferro\.rest\.fastapi\.install"):
+            client.post(f"{prefix}/articles", json={"title": "t"})
+
+
+def test_first_requests_arriving_together_run_the_check_once():
+    built: list[int] = []
+
+    def counted(app: FastAPI) -> None:
+        build = app.openapi
+
+        def openapi() -> dict:
+            built.append(1)
+            time.sleep(0.05)  # hold the check open while the other requests arrive
+            return build()
+
+        app.openapi = openapi  # ty: ignore[invalid-assignment]
+
+    with ExitStack() as stack:
+        client, prefix = _served(_app(extra=counted), "unrun", stack)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(
+                pool.map(
+                    lambda _: (
+                        client.post(
+                            f"{prefix}/articles", json={"title": "t"}
+                        ).status_code
+                    ),
+                    range(8),
+                )
+            )
+    assert statuses == [200] * 8
+    assert built == [1]
 
 
 def test_without_install_a_model_refusal_is_a_500_whose_note_names_install():
