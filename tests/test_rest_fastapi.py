@@ -19,6 +19,7 @@ FastAPI parses itself, is the oracle for every 422.
 import asyncio
 import json
 import re
+import subprocess
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -518,3 +519,15 @@ async def test_reader_rows_are_sent_as_stored_with_no_validator_run(db_url):
     assert one.json() == {"id": 2, "title": long_title}
     assert every.json() == [row.model_dump(mode="json") for row in stored]
     assert VALIDATED == []
+
+
+def test_a_route_body_builds_a_model_the_type_checker_reads_as_the_model():
+    root = Path(__file__).parent.parent
+    fixture = root / "tests" / "static_fixtures" / "good_fastapi_body.py"
+    result = subprocess.run(
+        ["uv", "run", "ty", "check", "--output-format", "concise", str(fixture)],
+        capture_output=True,
+        text=True,
+        cwd=root,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
