@@ -224,7 +224,7 @@ async def test_a_declared_reader_behaves_as_create_dtos_reader(db_url):
     frozen = []
     for each in (row, twin):
         with pytest.raises(ValidationError) as refused:
-            each.title = "x"  # ty: ignore[invalid-assignment]
+            setattr(each, "title", "x")  # noqa: B010
         frozen.append(refused.value.errors(include_url=False))
     assert frozen[0] == frozen[1]
     saved = []
