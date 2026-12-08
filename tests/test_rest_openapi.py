@@ -1,9 +1,13 @@
-"""A model input's body as OpenAPI components, read by every framework piece.
+"""A DTO class as OpenAPI components, each with its owner, read by every framework piece.
 
 ```python
-input_components(ArticleCreate)
-# {"ArticleCreate": {...}, "Card-In": {...}, "Cat-In": {...}, "Dog-In": {...}}
+[(c.name, c.owner) for c in dto_components(ArticleCreate)]
+# [("ArticleCreate", "the body of the DTO ArticleCreate on OpenApiArticle"),
+#  ("Card-In", "the class Card nested in the body of the DTO ArticleCreate on ..."), ...]
 ```
+
+A model input's body nests its definitions as `<Name>-In`, a reader's
+response as `<Name>-Out`.
 """
 
 import subprocess
@@ -14,12 +18,13 @@ import pytest
 from pydantic import BaseModel
 from pydantic import Field as PydanticField
 
-from ferro import Field, Model, ModelInput
+from ferro import Field, Model, ModelInput, ModelReader, Read
 from ferro.rest._openapi import (
+    REF_PREFIX,
     SchemaNameClash,
     clash_message,
     collect_input_components,
-    input_components,
+    dto_components,
     owner_of_body,
     owner_of_class,
 )
@@ -41,6 +46,15 @@ class Dog(BaseModel):
 
 class OpenApiArticle(Model):
     __ferro_table__ = "rest_openapi_article"
+    __ferro_dtos__ = {
+        "OpenApiArticleRead": Read(
+            lambda open_api_article: (
+                open_api_article.id,
+                open_api_article.card,
+                open_api_article.pet,
+            )
+        )
+    }
 
     id: int | None = Field(default=None, primary_key=True)
     title: str
@@ -64,22 +78,54 @@ def _every(node: Any, key: str) -> list[Any]:
     return []
 
 
-def test_a_bodys_nested_definitions_are_in_components_on_their_own_names():
-    components = input_components(ArticleCreate)
-    assert list(components) == ["ArticleCreate", "Card-In", "Cat-In", "Dog-In"]
-    for name in ("Card-In", "Cat-In", "Dog-In"):
-        assert components[name]["title"] == name
-    assert sorted(set(_every(components, "$ref"))) == [
-        "#/components/schemas/Card-In",
-        "#/components/schemas/Cat-In",
-        "#/components/schemas/Dog-In",
+BODY = "the body of the DTO ArticleCreate on OpenApiArticle"
+RESPONSE = "the response of the reader OpenApiArticleRead"
+
+
+def _reader() -> type[ModelReader[Any]]:
+    made = OpenApiArticle.dtos()["OpenApiArticleRead"]
+    assert issubclass(made, ModelReader)
+    return made
+
+
+@pytest.mark.parametrize(
+    ("dto", "top", "owner", "side"),
+    [
+        (lambda: ArticleCreate, "ArticleCreate", BODY, "In"),
+        (_reader, "OpenApiArticleRead", RESPONSE, "Out"),
+    ],
+    ids=["body", "response"],
+)
+def test_each_component_carries_its_name_and_owner(dto, top, owner, side):
+    assert [(c.name, c.owner) for c in dto_components(dto())] == [
+        (top, owner),
+        (f"Card-{side}", f"the class Card nested in {owner}"),
+        (f"Cat-{side}", f"the class Cat nested in {owner}"),
+        (f"Dog-{side}", f"the class Dog nested in {owner}"),
     ]
-    assert components["ArticleCreate"]["properties"]["pet"]["discriminator"] == {
-        "mapping": {
-            "cat": "#/components/schemas/Cat-In",
-            "dog": "#/components/schemas/Dog-In",
-        },
-        "propertyName": "kind",
+
+
+@pytest.mark.parametrize(
+    ("dto", "top", "side"),
+    [
+        (lambda: ArticleCreate, "ArticleCreate", "In"),
+        (_reader, "OpenApiArticleRead", "Out"),
+    ],
+    ids=["body", "response"],
+)
+def test_nested_definitions_are_components_on_their_own_names(dto, top, side):
+    components = {c.name: c.schema for c in dto_components(dto())}
+    for name in ("Card", "Cat", "Dog"):
+        assert components[f"{name}-{side}"]["title"] == f"{name}-{side}"
+    assert sorted(set(_every(components, "$ref"))) == [
+        f"{REF_PREFIX}Card-{side}",
+        f"{REF_PREFIX}Cat-{side}",
+        f"{REF_PREFIX}Dog-{side}",
+    ]
+    [mapping] = _every(components[top], "mapping")
+    assert mapping == {
+        "cat": f"{REF_PREFIX}Cat-{side}",
+        "dog": f"{REF_PREFIX}Dog-{side}",
     }
     assert _every(components, "$defs") == []
 
@@ -101,9 +147,9 @@ class ShopCreate(ModelInput[OpenApiShop]):
 
 
 def test_one_dto_given_twice_is_one_set_of_components():
-    assert collect_input_components([ArticleCreate, ArticleCreate]) == (
-        input_components(ArticleCreate)
-    )
+    assert collect_input_components([ArticleCreate, ArticleCreate]) == {
+        c.name: c.schema for c in dto_components(ArticleCreate)
+    }
 
 
 def test_two_different_schemas_under_one_name_are_refused_naming_both_owners():

@@ -48,7 +48,6 @@ from pydantic import Field as PydanticField
 import ferro
 import ferro.rest.litestar as litestar_piece
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
-from ferro.model_input import as_sent, refused_by_model_input
 from ferro.rest.litestar import FerroPlugin
 
 # Litestar 2.25 asks a bare `data:` for a body marker, and the bare form is
@@ -453,15 +452,6 @@ def test_a_body_built_by_keyword_in_code_is_the_servers_500():
     ]
 
 
-def test_a_body_built_in_code_stays_the_servers_when_validated_again():
-    built = LsArticleSummarised(title="t", summary="far too long")
-    again = TypeAdapter(LsArticleSummarised).validate_python(built)
-    with pytest.raises(ValidationError) as refused:
-        again.create_instance()
-    assert refused_by_model_input(refused.value) is again
-    assert [as_sent(e, again) for e in refused.value.errors()] == [None]
-
-
 def test_a_body_validated_in_the_handler_is_the_clients_400():
     with TestClient(_app()) as client:
         response = client.post("/articles/by-hand/validated")
@@ -574,6 +564,21 @@ async def test_an_update_changes_only_the_sent_columns(db_url):
     async with ferro.engines.session():
         stored = await LsArticle.get(saved.id)
         assert (stored.title, stored.body) == ("new", "kept")
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_an_empty_update_body_answers_200_and_leaves_the_row(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        saved = LsArticle(title="old", body="kept")
+        await saved.save()
+    with TestClient(_app()) as client:
+        response = client.patch(f"/articles/{saved.id}", json={})
+    assert response.status_code == 200, response.text
+    async with ferro.engines.session():
+        stored = await LsArticle.get(saved.id)
+        assert (stored.title, stored.body) == ("old", "kept")
 
 
 @pytest.mark.asyncio

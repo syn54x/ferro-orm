@@ -4,6 +4,10 @@ A Python ORM with a Rust core. Models are Pydantic subclasses; schema compiles t
 
 ## Language
 
+**Ferro developer**:
+The user every public interface is designed for: builds an async Python web service on Pydantic, FastAPI or Litestar, and Postgres, trusts the type checker, and expects Ferro to behave as Pydantic does. Described in `docs/solutions/patterns/ferro-developer.md`.
+_Avoid_: Persona, end user, customer
+
 **Materialized View**:
 A PostgreSQL database object that stores the result of a query and is refreshed on demand. In Ferro it is a read-only `MaterializedView` subclass — queryable through the normal ORM, not writable.
 _Avoid_: Snapshot table, cache table, denormalized table

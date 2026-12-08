@@ -24,7 +24,7 @@ A read DTO is a model reader: a class bound to one model that fetches only the c
 
 Decided 2026-12-04 (Taylor), for Epic #1074. A prototype of 2026-12-04 on a real Ferro build showed the borrowed-table design works without a second registered class: a reader row's dump equalled the full row's on 16 column kinds on SQLite and Postgres, and a declared reader typed under two type checkers.
 
-Amended 2026-12-07 (Taylor, "2A"), for Epic #1074: a declared reader is bound to its model through the generic, `class ArticleCard(ModelReader[Article])`, matching a declared model input (ADR-0068), and its fields follow the model's declaration order (Taylor, "3A").
+Amended 2026-12-07 (Taylor, "2A"), for Epic #1074: a declared reader is bound to its model through the generic, `class ArticleCard(ModelReader[Article])`, matching a declared model input (ADR-0069), and its fields follow the model's declaration order (Taylor, "3A").
 
 Rejected alternatives:
 

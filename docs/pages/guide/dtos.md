@@ -212,13 +212,13 @@ The query sends one statement with one `LEFT JOIN`; on PostgreSQL only the place
 
 ```sql
 -- dtos.py:nested (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "author", "j1_author"."id" AS "author.id", "j1_author"."name" AS "author.name"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ?;
 ```
 
-The unsigned letter has no author, so its row reads `author=None`. A reader nests forward relations only, one level deep.
+The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0"` is the author's key, which is null when there is no author, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
 
 ### Paging
 
@@ -268,14 +268,14 @@ The two pages send these statements; on PostgreSQL only the placeholders differ:
 
 ```sql
 -- dtos.py:nested-paging (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "author", "j1_author"."id" AS "author.id", "j1_author"."name" AS "author.name"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ?
 ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST
 LIMIT ?;
 
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "author", "j1_author"."id" AS "author.id", "j1_author"."name" AS "author.name"
+SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
 FROM "article"
 LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
 WHERE "article"."is_draft" = ? AND ("j1_author"."name" > ? OR "j1_author"."name" IS NULL OR ("j1_author"."name" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)))
@@ -421,7 +421,7 @@ SET "summary" = ?, "is_draft" = ?
 WHERE "id" = ?;
 ```
 
-The `UPDATE` sets `summary` and `is_draft` and leaves `title` alone. `update_instance(row)` applies the body through the row's [`patch()`](mutations.md#partial-updates-from-a-mapping-with-patch), so only the sent columns are validated and written. A `null` for `summary` clears it, since the column stores `NULL`. A `null` for `title` is refused, since the column does not:
+The `UPDATE` sets `summary` and `is_draft` and leaves `title` alone. `update_instance(row)` applies the body through the row's [`patch()`](mutations.md#partial-updates-from-a-mapping-with-patch), so only the sent columns are validated and written. An empty body sends no columns, so `update_instance(row)` returns an empty set and the save sends no statement. A `null` for `summary` clears it, since the column stores `NULL`. A `null` for `title` is refused, since the column does not:
 
 ```python
 --8<-- "docs/examples/dtos.py:null-title"

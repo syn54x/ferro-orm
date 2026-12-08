@@ -26,12 +26,12 @@ Amended 2026-12-07 (Taylor), for Epic #1074: a DTO's name, kind, model and colum
 Rejected alternatives:
 
 - **A generated source file, in any form, and a command to make one** (Epic #1034, PR #1055): turned down by Taylor on 2026-12-04, for the commands, the staleness check and the import hook above.
-- **A second Pydantic class per DTO built at run time**: a write or update DTO is a model input, a `Mapping` and not a Pydantic model, so a body passes through no Pydantic class before the model (ADR-0068), and a read DTO is a model reader (ADR-0069).
+- **A second Pydantic class per DTO built at run time**: a write or update DTO is a model input, a `Mapping` and not a Pydantic model, so a body passes through no Pydantic class before the model (ADR-0069), and a read DTO is a model reader (ADR-0070).
 - **A DTO's facts as a computed field of its class**: a computed field enters every dump, so a row or a body would carry them.
 
 Consequences:
 
-- Where a developer wants a name a type checker understands, they declare a reader or a model input as a class of their own, `class ArticleCard(ModelReader[Article])` or `class ArticleCreate(ModelInput[Article])` (ADR-0069, ADR-0068). An instance built from a write DTO's body is the model's own type.
+- Where a developer wants a name a type checker understands, they declare a reader or a model input as a class of their own, `class ArticleCard(ModelReader[Article])` or `class ArticleCreate(ModelInput[Article])` (ADR-0070, ADR-0069). An instance built from a write DTO's body is the model's own type.
 - A reader class and a model input class each give `dto_name`, `dto_kind`, `dto_model` and `dto_columns` as properties of their metaclass, so the class answers and a row or a body never does, and a column may share any of those names. `dto_columns` follows the model's declaration order, as writes and dumps do, not the order the lambda names the columns.
 - A model may declare several DTOs of one kind, such as a public read and an admin read. A subclass inherits none of its parent's DTOs, so two models never claim one DTO name, and `create_dto` refuses a name the model's declaration already uses.
 - A declaration that lists something that is not a column of the model is refused when the DTO is made, at import, with a message naming the hand-written path. Every refused declaration names the DTO, the column and the fix.

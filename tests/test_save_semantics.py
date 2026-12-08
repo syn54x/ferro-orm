@@ -4,6 +4,7 @@ Exit-gate rule: exception *types* (and structured attributes) are asserted —
 never driver message text.
 """
 
+import logging
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -476,7 +477,15 @@ async def test_save_only_pk_in_set_is_ignored(db_url):
         assert fetched.name == "b"
 
 
-async def test_save_only_empty_write_set_errors(db_url):
+@pytest.mark.parametrize("only", [frozenset(), {"id"}], ids=["empty", "primary-key"])
+async def test_save_only_with_no_column_to_write_sends_no_statement(
+    db_url, only, caplog
+):
+    """An empty ``patch()`` returns ``frozenset()``; saving it is a no-op.
+
+    The primary key is never SET, so ``only={"id"}`` is the same empty write-set.
+    """
+
     class SaveOnlyEmpty(Model):
         id: Annotated[int | None, FerroField(primary_key=True)] = None
         name: str
@@ -484,10 +493,11 @@ async def test_save_only_empty_write_set_errors(db_url):
     await connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         row = await SaveOnlyEmpty.create(id=1, name="a")
-        with pytest.raises(ValueError):
-            await row.save(only=set())
-        with pytest.raises(ValueError):
-            await row.save(only={"id"})
+        row.name = "b"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            await row.save(only=only)
+        assert [r for r in caplog.records if r.name == "ferro.sql"] == []
 
     ferro.reset_engine()
     await connect(db_url, auto_migrate=True)
