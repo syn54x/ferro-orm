@@ -48,6 +48,7 @@ from pydantic import Field as PydanticField
 import ferro
 import ferro.rest.litestar as litestar_piece
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
+from ferro.model_input import as_sent, refused_by_model_input
 from ferro.rest.litestar import FerroPlugin
 
 # Litestar 2.25 asks a bare `data:` for a body marker, and the bare form is
@@ -195,6 +196,17 @@ async def summarised(data: JSONBody[LsArticleSummarised]) -> None:
     SEEN.append(data.create_instance(summary="far too long"))
 
 
+@post("/articles/by-hand")
+async def built_by_hand() -> None:
+    LsArticleSummarised(title="t", summary="far too long").create_instance()
+
+
+@post("/articles/by-hand/validated")
+async def validated_by_hand() -> None:
+    sent = {"title": "t", "summary": "far too long"}
+    TypeAdapter(LsArticleSummarised).validate_python(sent).create_instance()
+
+
 @patch("/articles/{pk:int}")
 async def update_article(pk: int, data: JSONBody[LsArticleEdit]) -> None:
     async with ferro.engines.session():
@@ -246,6 +258,8 @@ ROUTES = [
     threaded,
     server_value,
     summarised,
+    built_by_hand,
+    validated_by_hand,
     update_article,
     create_msgpack,
     update_msgpack,
@@ -427,6 +441,44 @@ def test_a_messagepack_body_is_refused_as_the_json_one_is(sent):
     assert ours.status_code == as_json.status_code == 400, ours.text
     detail = as_json.json()["detail"].replace("/articles", "/articles/msgpack")
     assert ours.json() == {**as_json.json(), "detail": detail}
+
+
+def test_a_body_built_by_keyword_in_code_is_the_servers_500():
+    with _logged() as records, TestClient(_app()) as client:
+        response = client.post("/articles/by-hand")
+    assert response.status_code == 500, response.text
+    assert "far too long" not in response.text and "extra" not in response.json()
+    assert [r.getMessage().split(",")[0] for r in records] == [
+        "LsArticle refused values the client did not send"
+    ]
+
+
+def test_a_body_built_in_code_stays_the_servers_when_validated_again():
+    built = LsArticleSummarised(title="t", summary="far too long")
+    again = TypeAdapter(LsArticleSummarised).validate_python(built)
+    with pytest.raises(ValidationError) as refused:
+        again.create_instance()
+    assert refused_by_model_input(refused.value) is again
+    assert [as_sent(e, again) for e in refused.value.errors()] == [None]
+
+
+def test_a_body_validated_in_the_handler_is_the_clients_400():
+    with TestClient(_app()) as client:
+        response = client.post("/articles/by-hand/validated")
+    assert response.status_code == 400, response.text
+    assert response.json()["extra"] == [
+        {"message": "String should have at most 3 characters", "key": "summary"}
+    ]
+
+
+def test_a_key_named_like_a_query_parameter_carries_litestars_source():
+    with TestClient(_app()) as client:
+        ours = client.post("/articles?title=q", json={"title": 5})
+        theirs = client.post("/control?title=q", json={"title": 5})
+    assert ours.status_code == theirs.status_code == 400, ours.text
+    assert theirs.json()["extra"][0]["source"] == "query"
+    detail = theirs.json()["detail"].replace("/control", "/articles")
+    assert ours.json() == {**theirs.json(), "detail": detail}
 
 
 def test_a_missing_listed_field_is_a_400_at_its_key():
