@@ -332,7 +332,9 @@ def test_a_field_named_dtos_is_refused():
 
     assert str(refusal.value) == (
         "Article.dtos: dtos is the method that returns the model's DTOs and "
-        "cannot be a field. Rename the field."
+        "cannot be a field. "
+        'Rename the field and declare renamed_from="dtos" on it, so your next '
+        "migration renames the column and keeps its data."
     )
 
 

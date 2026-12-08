@@ -927,6 +927,24 @@ async def test_an_unloaded_instance_refuses_a_patch(db_url):
             article.author.patch({"name": "Grace"})
 
 
+def test_a_relation_named_patch_is_told_to_rename_the_relation():
+    class Team(Model):
+        id: int | None = Field(default=None, primary_key=True)
+
+    with pytest.raises(TypeError) as refusal:
+
+        class Player(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            team_id: int = Field(foreign_key=Team)
+
+            patch: Relation[Team] = Forward("team_id")
+
+    assert str(refusal.value) == (
+        "Player.patch: patch is the method that applies a partial update and "
+        "cannot be a field. Rename the relation."
+    )
+
+
 def test_a_field_named_patch_is_refused_naming_the_rename():
     with pytest.raises(TypeError) as refusal:
 
@@ -936,7 +954,9 @@ def test_a_field_named_patch_is_refused_naming_the_rename():
 
     assert str(refusal.value) == (
         "Release.patch: patch is the method that applies a partial update and "
-        "cannot be a field. Rename the field."
+        "cannot be a field. "
+        'Rename the field and declare renamed_from="patch" on it, so your next '
+        "migration renames the column and keeps its data."
     )
 
 
