@@ -231,6 +231,11 @@ async def main() -> None:
 
         print(await published())
         # --8<-- [end:declared-read]
+        # What a route's return annotation does with the rows: FastAPI checks them
+        # against it, and Pydantic passes each instance through as it is.
+        cards = await ArticleCard.all()
+        checked = TypeAdapter(list[ArticleCard]).validate_python(cards)
+        assert all(kept is card for kept, card in zip(checked, cards, strict=True))
 
         # --8<-- [start:create]
         raw = b'{"title": "On Computable Numbers", "body": "A number is computable if..."}'

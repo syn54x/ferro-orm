@@ -34,21 +34,21 @@ app = FastAPI(lifespan=lifespan, dependencies=[Depends(session)])
 
 
 @app.post("/articles", status_code=201)
-async def create_article(body: ArticleCreate):
+async def create_article(body: ArticleCreate) -> ArticleCard:
     article = body.create_instance()
     await article.save()
     return await ArticleCard.get(article.id)
 
 
 @app.patch("/articles/{pk}")
-async def edit_article(pk: int, body: ArticleEdit):
+async def edit_article(pk: int, body: ArticleEdit) -> ArticleCard:
     row = await Article.get(pk)
     await row.save(only=body.update_instance(row))
     return await ArticleCard.get(pk)
 
 
 @app.get("/articles")
-async def published_articles():
+async def published_articles() -> list[ArticleCard]:
     return await ArticleCard.where(lambda article: article.is_draft == False).all()
 
 
