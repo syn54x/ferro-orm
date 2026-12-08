@@ -17,6 +17,7 @@ FastAPI parses itself, is the oracle for every 422.
 """
 
 import json
+from contextlib import ExitStack, asynccontextmanager
 from typing import Annotated, Literal
 
 import pytest
@@ -168,3 +169,32 @@ def test_the_apps_own_handler_before_install_answers_every_other_validation_erro
         refused = client.post("/articles", json={"title": 5})
     assert refused.status_code == 422
     assert refused.json()["detail"][0]["loc"] == ["body", "title"]
+
+
+def test_a_handler_added_after_install_stops_startup_naming_the_fix():
+    app = _app()
+    _teapot(app)
+    with pytest.raises(TypeError, match=r"before ferro\.rest\.fastapi\.install\(app\)"):
+        with TestClient(app):
+            pass
+
+
+@pytest.mark.parametrize("late_lifespan", [True, False], ids=["late", "unrun"])
+def test_an_app_served_without_ferros_startup_check_refuses_a_body_request(
+    late_lifespan,
+):
+    app = _app()
+    with ExitStack() as stack:
+        client = TestClient(app)
+        if late_lifespan:
+
+            @asynccontextmanager
+            async def lifespan(_app):
+                yield
+
+            app.router.lifespan_context = lifespan
+            stack.enter_context(client)
+        assert client.get("/card").status_code == 200
+        with pytest.raises(RuntimeError, match=r"install\(app\) last") as refused:
+            client.post("/articles", json={"title": "t"})
+    assert "with TestClient(app) as client:" in str(refused.value)
