@@ -42,19 +42,42 @@ def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
     return next(filter(None, map(_model_input, get_args(annotation))), None)
 
 
-def _bodies(route: BaseRoute) -> list[type[_ModelBody[Any]]]:
-    """The model input classes a route takes as its body, or a dependency's."""
+def _body_params(route: BaseRoute) -> list[tuple[str, type[_ModelBody[Any]]]]:
+    """The route's model input body parameters, a dependency's included, by key."""
     if not isinstance(route, APIRoute):
         return []
-    found: list[type[_ModelBody[Any]]] = []
+    found: list[tuple[str, type[_ModelBody[Any]]]] = []
     dependants = [route.dependant]
     while dependants:
         dependant = dependants.pop()
         for param in dependant.body_params:
             if (body := _model_input(param.field_info.annotation)) is not None:
-                found.append(body)
+                found.append((param.alias, body))
         dependants.extend(dependant.dependencies)
     return found
+
+
+def _bodies(route: BaseRoute) -> list[type[_ModelBody[Any]]]:
+    """The model input classes a route takes as its body, or a dependency's."""
+    return [body for _, body in _body_params(route)]
+
+
+def _where_sent(
+    route: Any, model_input: type[_ModelBody[Any]], sent: Any
+) -> tuple[tuple[str, ...], Any]:
+    """Where the refused body sits in the request: its `loc` prefix and its value.
+
+    FastAPI reads a lone body as the whole request body, and embeds several
+    under their parameters' names.
+    """
+    if not isinstance(route, APIRoute) or route.body_field is None:
+        return ("body",), sent
+    if _model_input(route.body_field.field_info.annotation) is not None:
+        return ("body",), sent
+    key = next((k for k, body in _body_params(route) if body is model_input), None)
+    if key is None or not isinstance(sent, Mapping):
+        return ("body",), sent
+    return ("body", key), sent.get(key)
 
 
 class _StartupCheckGuard:
@@ -78,15 +101,15 @@ class _StartupCheckGuard:
         await self.app(scope, receive, send)
 
 
-def _in_body(error: ErrorDetails, sent: Any) -> dict[str, Any]:
-    """One of the model's errors as a 422 entry: at `("body", ...)`, showing what was sent.
+def _in_body(error: ErrorDetails, prefix: tuple[str, ...], sent: Any) -> dict[str, Any]:
+    """One of the model's errors as a 422 entry: under `prefix`, showing what was sent.
 
     The model validated the client's values merged with the server values, so
     a container it reports as the input (the row, for a missing field or a
     model-level rule) may hold a server value. The entry shows the client's
     value at the same place instead, which holds none.
     """
-    entry: dict[str, Any] = {**error, "loc": ("body", *error["loc"])}
+    entry: dict[str, Any] = {**error, "loc": (*prefix, *error["loc"])}
     if not isinstance(error["input"], Mapping):
         return entry
     node = sent
@@ -257,10 +280,8 @@ def install(app: FastAPI) -> None:
     app.openapi = openapi  # ty: ignore[invalid-assignment]
 
     async def answer(request: Request, error: Exception) -> Any:
-        if (
-            not isinstance(error, ValidationError)
-            or refused_by_model_input(error) is None
-        ):
+        model_input = refused_by_model_input(error)
+        if not isinstance(error, ValidationError) or model_input is None:
             # Not Ferro's: the handler that would have taken it without Ferro's.
             if own is not None:
                 return await _answer_with(own, request, error)
@@ -271,9 +292,13 @@ def install(app: FastAPI) -> None:
                 if (handler := app.exception_handlers.get(cls)) is not None:
                     return await _answer_with(handler, request, error)
             raise error
-        sent = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}  # a body built by hand, in a request that sent no JSON
+        prefix, sent = _where_sent(request.scope.get("route"), model_input, body)
         refused = RequestValidationError(
-            [_in_body(e, sent) for e in error.errors(include_url=False)]
+            [_in_body(e, prefix, sent) for e in error.errors(include_url=False)]
         )
         handler = app.exception_handlers.get(
             RequestValidationError, request_validation_exception_handler

@@ -38,7 +38,7 @@ from pydantic import (
 from pydantic import Field as PydanticField
 
 import ferro
-from ferro import Field, Model, ModelInput, ModelUpdate, Read
+from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read
 from ferro.rest import fastapi as fastapi_piece
 from ferro.rest.fastapi import install
 
@@ -501,7 +501,13 @@ class Post(Model):
     body: str = ""
 
 
-post_read = Post.dtos()["PostRead"]
+def _reader(made: type) -> type[ModelReader[Any]]:
+    """An entry of `Model.dtos()`, narrowed to a reader as a caller narrows it."""
+    assert issubclass(made, ModelReader)
+    return made
+
+
+post_read = _reader(Post.dtos()["PostRead"])
 
 
 def _posts(app: FastAPI) -> None:
@@ -551,3 +557,39 @@ def test_a_route_body_builds_a_model_the_type_checker_reads_as_the_model():
         cwd=root,
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+
+
+def _two_bodies(app: FastAPI) -> None:
+    @app.post("/articles/embedded")
+    async def embedded(body: ArticleCreate, extra: ControlBody):
+        body.create_instance(owner_id=9)
+
+    @app.post("/control/embedded")
+    async def control_embedded(body: ControlBody, extra: ControlBody):
+        return body
+
+
+# FastAPI embeds each body under its parameter's name when a route has two.
+@pytest.mark.parametrize("sent", [{"title": 5}, {"body": "b"}])
+def test_an_embedded_body_is_refused_at_its_parameters_name(sent):
+    payload = {"body": sent, "extra": {"title": "x"}}
+    with TestClient(_app(extra=_two_bodies)) as client:
+        refused = client.post("/articles/embedded", json=payload)
+        control = client.post("/control/embedded", json=payload)
+    assert refused.status_code == control.status_code == 422, refused.text
+    assert refused.json() == control.json()
+    assert refused.json()["detail"][0]["loc"] == ["body", "body", "title"]
+
+
+def _built_by_hand(app: FastAPI) -> None:
+    @app.post("/articles/by-hand")
+    async def by_hand():
+        ArticleCreate(body="b").create_instance(owner_id=9)  # ty: ignore[missing-argument]
+
+
+def test_a_body_built_by_hand_without_a_request_body_sends_no_server_value():
+    with TestClient(_app(extra=_built_by_hand)) as client:
+        response = client.post("/articles/by-hand")
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "title"]
+    assert "owner_id" not in response.text
