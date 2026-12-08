@@ -295,6 +295,81 @@ async def test_a_nesting_reader_pages_by_a_nested_column(db_url):
     assert [row.id for row in after_key] == [4, 2, 3]
 
 
+def _long_names() -> Any:
+    """`Invoice` nesting `Contact` under a relation and column 65 bytes long together."""
+
+    class Contact(Model):
+        __ferro_dtos__ = {
+            "ContactRead": Read(
+                lambda contact: (contact.id, contact.preferred_communication_channel_type)
+            )
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        preferred_communication_channel_type: str
+
+    class Invoice(Model):
+        __ferro_dtos__ = {
+            "InvoiceRead": Read(
+                lambda invoice: (invoice.id,),
+                nested={"organization_billing_contact": "ContactRead"},
+            )
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        organization_billing_contact_id: int | None = Field(
+            default=None, foreign_key=Contact
+        )
+
+        organization_billing_contact: Relation[Contact | None] = Forward(
+            "organization_billing_contact_id"
+        )
+
+    return Invoice, Contact
+
+
+@pytest.mark.asyncio
+async def test_a_nested_column_whose_relation_and_name_pass_63_bytes_reads_back(
+    db_url,
+):
+    Invoice, Contact = _long_names()
+    InvoiceRead = Invoice.dtos()["InvoiceRead"]
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        email = await Contact.create(preferred_communication_channel_type="email")
+        phone = await Contact.create(preferred_communication_channel_type="phone")
+        await Invoice.create(organization_billing_contact_id=phone.id)
+        await Invoice.create(organization_billing_contact_id=email.id)
+        await Invoice.create()
+        got = await InvoiceRead.get(1)
+        every = await InvoiceRead.all()
+        by_channel = (
+            InvoiceRead.where(lambda invoice: invoice.id > 0)
+            .order_by(
+                lambda invoice: (
+                    invoice.organization_billing_contact.preferred_communication_channel_type
+                ),
+                nulls="last",
+            )
+            .order_by(lambda invoice: invoice.id)
+        )
+        page = await by_channel.limit(1).all()
+        rest = await by_channel.after(page[-1]).all()
+
+    def channel(row: Any) -> str | None:
+        contact = row.organization_billing_contact
+        return None if contact is None else contact.preferred_communication_channel_type
+
+    assert channel(got) == "phone"
+    assert [(row.id, channel(row)) for row in every] == [
+        (1, "phone"),
+        (2, "email"),
+        (3, None),
+    ]
+    assert [row.id for row in page] == [2]
+    assert [(row.id, channel(row)) for row in rest] == [(1, "phone"), (3, None)]
+
+
 @pytest.mark.parametrize(
     ("order_key", "fix"),
     [

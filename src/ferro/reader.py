@@ -218,9 +218,11 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
         # The model's own select(), so a model a migration data step swapped
         # out refuses its readers as it refuses itself.
         query = cls.dto_model.select(*cls.dto_columns, session=session)
-        for relation, reader in cls.__ferro_nested__.items():
+        for index, (relation, reader) in enumerate(cls.__ferro_nested__.items()):
             key = reader.dto_model.__ferro_pk__
-            query = query._nesting(relation, cast("str", key), reader.dto_columns)
+            query = query._nesting(
+                index, relation, cast("str", key), reader.dto_columns
+            )
         if using is not None:
             query._using = using
         # A projected query, which the type checker reads as returning `Row`.

@@ -367,30 +367,37 @@ pub fn hydrate_record_instance<'py>(
             init_handled_slots(py, record_cls, &instance, &fields_set)?;
             return Ok(instance);
         }
-        // A nested reader's row arrives in the same row: the related key as
-        // `<relation>`, NULL when the joined row is missing, and each of its
-        // columns as `<relation>.<column>`. No field name holds a dot or is a
-        // relation's name, so the reader's own columns never match either.
+        // A nested reader's row arrives in the same row, under names that
+        // hold positions and never its relation's or columns' names, since
+        // Postgres cuts an alias at 63 bytes: the related key as `<i>`, NULL
+        // when the joined row is missing, and its `j`th column as `<i>.<j>`.
+        // No field name is a number, so the reader's own columns never match.
         let mut own = Vec::with_capacity(fields.len());
         let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::default()).collect();
-        'field: for (name, value) in fields {
-            for ((relation, _), row) in nested.iter().zip(rows.iter_mut()) {
-                if name == *relation {
-                    row.present = !value.into_py_any(py)?.is_none();
-                    continue 'field;
-                }
-                if let Some(column) = name
-                    .strip_prefix(relation.as_str())
-                    .and_then(|rest| rest.strip_prefix('.'))
-                {
-                    if let Some(converter) = converters.get(&name) {
-                        row.converters.insert(column.to_string(), converter.clone());
-                    }
-                    row.fields.push((column.to_string(), value));
-                    continue 'field;
-                }
+        for (name, value) in fields {
+            let Some((index, position)) = nested_position(&name) else {
+                own.push((name, value));
+                continue;
+            };
+            let unknown = || {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "reader row received result column {name:?}, which names no \
+                     nested reader column."
+                ))
+            };
+            let ((_, _, columns), row) = nested
+                .get(index)
+                .zip(rows.get_mut(index))
+                .ok_or_else(unknown)?;
+            let Some(position) = position else {
+                row.present = !value.into_py_any(py)?.is_none();
+                continue;
+            };
+            let column = columns.get(position).ok_or_else(unknown)?;
+            if let Some(converter) = converters.get(&name) {
+                row.converters.insert(column.clone(), converter.clone());
             }
-            own.push((name, value));
+            row.fields.push((column.clone(), value));
         }
         apply_decoded_fields(
             py,
@@ -401,7 +408,7 @@ pub fn hydrate_record_instance<'py>(
             py_col_names,
             converters,
         )?;
-        for ((relation, reader), row) in nested.iter().zip(rows) {
+        for ((relation, reader, _), row) in nested.iter().zip(rows) {
             let value = if row.present {
                 hydrate_record_instance(py, reader, row.fields, py_col_names, &row.converters)?
             } else {
@@ -462,16 +469,16 @@ struct NestedRow<'py> {
 }
 
 /// A model reader's nested readers, from its `__ferro_nested__`: each
-/// forward relation with the reader class its row is built as. Empty for a
-/// reader that nests nothing.
+/// forward relation with the reader class its row is built as and that
+/// reader's columns, in order. Empty for a reader that nests nothing.
 ///
 /// # Errors
 /// Any `PyErr` reading the mapping, or an entry that is not a
-/// `str → class` pair.
+/// `str → class` pair whose class lists its `dto_columns`.
 fn nested_readers<'py>(
     py: Python<'py>,
     record_cls: &Bound<'py, PyAny>,
-) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+) -> PyResult<Vec<(String, Bound<'py, PyAny>, Vec<String>)>> {
     let Some(nested) = record_cls.getattr_opt(pyo3::intern!(py, "__ferro_nested__"))? else {
         return Ok(Vec::new());
     };
@@ -481,8 +488,24 @@ fn nested_readers<'py>(
     nested
         .call_method0(pyo3::intern!(py, "items"))?
         .try_iter()?
-        .map(|item| item?.extract::<(String, Bound<'py, PyAny>)>())
+        .map(|item| {
+            let (relation, reader) = item?.extract::<(String, Bound<'py, PyAny>)>()?;
+            let columns = reader
+                .getattr(pyo3::intern!(py, "dto_columns"))?
+                .extract::<Vec<String>>()?;
+            Ok((relation, reader, columns))
+        })
         .collect()
+}
+
+/// Read a nested reader's result column name: `<i>` is the `i`th nested
+/// reader's key and `<i>.<j>` its `j`th column. `None` for any other name,
+/// which is one of the reader's own columns.
+fn nested_position(name: &str) -> Option<(usize, Option<usize>)> {
+    match name.split_once('.') {
+        Some((index, position)) => Some((index.parse().ok()?, Some(position.parse().ok()?))),
+        None => Some((name.parse().ok()?, None)),
+    }
 }
 
 /// Write decoded column values into `dict` and record them in `fields_set`.
@@ -757,4 +780,18 @@ pub(crate) fn verify_pydantic_slot_abi(py: Python<'_>) -> PyResult<()> {
 #[pyfunction]
 pub fn _verify_hydration_abi_for_test(cls: Bound<'_, PyAny>) -> PyResult<()> {
     verify_slots_handled(&cls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nested_position;
+
+    #[test]
+    fn a_nested_name_reads_as_its_positions_and_any_other_as_the_readers_own() {
+        assert_eq!(nested_position("0"), Some((0, None)));
+        assert_eq!(nested_position("1.12"), Some((1, Some(12))));
+        assert_eq!(nested_position("title"), None);
+        assert_eq!(nested_position("0.title"), None);
+        assert_eq!(nested_position("author.0"), None);
+    }
 }

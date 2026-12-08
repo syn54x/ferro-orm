@@ -1759,15 +1759,21 @@ class ProjectedQuery(Query[T]):
         new._record_cls = record_cls
         return new
 
-    def _nesting(self, relation: str, key: str, columns: tuple[str, ...]) -> Self:
+    def _nesting(
+        self, index: int, relation: str, key: str, columns: tuple[str, ...]
+    ) -> Self:
         """Clone the query to load a nested reader's row through a `LEFT JOIN`.
 
-        The related row's key is projected as `relation`, which tells the
-        core whether the joined row exists, and each of the nested reader's
-        columns as `relation.column`. No field name holds a dot and none is
-        a relation's name, so neither collides with the query's own columns.
+        The related row's key is projected as `index`, which tells the core
+        whether the joined row exists, and each of the nested reader's
+        columns as `index.position`, its position in `columns`. These names
+        are the SQL aliases, so none outgrows a Postgres identifier however
+        long the relation and column names are, and none is a model field
+        name, so neither collides with the query's own columns.
 
         Args:
+            index: The nested reader's position among the reader's nested
+                relations, which hydration maps back to `relation`.
             relation: The forward relation to join.
             key: The related model's primary key column.
             columns: The nested reader's columns.
@@ -1779,10 +1785,10 @@ class ProjectedQuery(Query[T]):
         path = (relation,)
         new._projection = (
             *self._projection,
-            _ProjectedField(name=relation, column=key, path=path),
+            _ProjectedField(name=str(index), column=key, path=path),
             *(
-                _ProjectedField(name=f"{relation}.{column}", column=column, path=path)
-                for column in columns
+                _ProjectedField(name=f"{index}.{position}", column=column, path=path)
+                for position, column in enumerate(columns)
             ),
         )
         return new
