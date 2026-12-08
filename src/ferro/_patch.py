@@ -278,7 +278,10 @@ def who_changed(found: list[Changer]) -> tuple[str, str]:
             starts the fix, such as "Change Page._slug".
     """
     if len(found) == 1:
-        return f"the {found[0].kind} {found[0].name}", f"Change {found[0].name}"
+        name = found[0].name
+        # An anonymous validator's name already reads "the validator on Model.field".
+        who = name if name.startswith("the ") else f"the {found[0].kind} {name}"
+        return who, f"Change {name}"
     if not found:
         return "a validator", "Change the validator"
     kinds = {changer.kind for changer in found}
@@ -325,7 +328,11 @@ def _changers(model_cls: type[Model], node: Any, path: list[Any]) -> list[Change
         user = wrapped(function)
         written = user.function if user is not None else raw
         name = getattr(written, "__qualname__", repr(written))
-        return len(own), name if field is None else f"{name} on {model}.{field}"
+        if field is None:
+            return len(own), name
+        if name.endswith("<lambda>"):
+            return len(own), f"the validator on {model}.{field}"
+        return len(own), f"{name} on {model}.{field}"
 
     for wrapper in path:
         if wrapper["type"] != "model":
@@ -353,7 +360,7 @@ def _changers(model_cls: type[Model], node: Any, path: list[Any]) -> list[Change
                         else function.get("type") == "with-info"
                     )
                     reach = None if reads_info else field
-                    index, name = named(function["function"], reach)
+                    index, name = named(function["function"], field)
                     changer = Changer(name, "validator", ("before", "after"), reach)
                     found.append((index, changer))
                 pending.extend(item.values())

@@ -809,17 +809,23 @@ def _server_message(
             if found is None:
                 found = changers(model_cls, reader=_REFUSAL_READER, fix=_REFUSAL_FIX)
             name = _field_named(model_cls, key)
-            field = model_cls.model_fields.get(name)
             could = candidates(found, "before", name)
-            if could or field is None:
+            # Only a create fills an unsent column with its default.
+            default = (
+                _validated_default(model_cls, name) if cls.dto_kind == "write" else None
+            )
+            if default is not None and could:
+                listed = ", ".join(
+                    [f"the {default} of {model}.{name}"]
+                    + [who_changed([changer])[0] for changer in could]
+                )
+                how, change = f"from one of: {listed}", "Change that one"
+            elif default is not None:
+                source = f"{model}.{name}'s {default}"
+                how, change = f"from {source}", f"Change {source}"
+            else:
                 who, change = who_changed(could)
                 how = f"set by {who}"
-            else:
-                factory = field.default_factory is not None
-                source = (
-                    f"{model}.{name}'s {'default_factory' if factory else 'default'}"
-                )
-                how, change = f"from {source}", f"Change {source}"
             derived.setdefault(how, []).append(key)
             fixes[how] = change
     parts = [
@@ -865,6 +871,22 @@ _REFUSAL_FIX = (
     "declare the request body as a Pydantic class of your own and build the row "
     "from its values with the model's constructor"
 )
+
+
+def _validated_default(model_cls: type[Any], name: str) -> str | None:
+    """The default of field `name` the model validates: `"default"`, `"default_factory"` or `None`.
+
+    A default the model does not validate cannot be the value it refused.
+    """
+    field = model_cls.model_fields.get(name)
+    if field is None or field.is_required():
+        return None
+    validates = field.validate_default
+    if validates is None:
+        validates = model_cls.model_config.get("validate_default", False)
+    if not validates:
+        return None
+    return "default_factory" if field.default_factory is not None else "default"
 
 
 def _field_named(model_cls: type[Any], key: str) -> str:

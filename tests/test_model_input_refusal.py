@@ -24,6 +24,7 @@ from typing import Annotated, Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 from pydantic import (
+    AfterValidator,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -319,18 +320,20 @@ def test_a_required_column_nobody_gave_is_a_server_value_to_pass():
     )
 
 
+# The tag's default is validated, so it is a candidate beside the validators.
 @pytest.mark.parametrize(
     ("form", "candidates"),
     [
         (
             RefusalTagPageCreate,
-            "the validator RefusalTagPage._tag_from_title. Change "
+            "the default of RefusalTagPage.tag, the validator "
             "RefusalTagPage._tag_from_title",
         ),
         (
             RefusalBusyTagPageCreate,
-            "one of the validators RefusalBusyTagPage.unrelated, "
-            "RefusalBusyTagPage._tag_from_title. Change that validator",
+            "the default of RefusalBusyTagPage.tag, the model validator "
+            "RefusalBusyTagPage.unrelated, the validator "
+            "RefusalBusyTagPage._tag_from_title",
         ),
     ],
     ids=["field-validator", "with-an-unrelated-model-validator"],
@@ -342,8 +345,8 @@ def test_a_derived_column_names_every_candidate_and_none_as_certain(form, candid
     assert refusal == ServerRefusal(
         body=body,
         message=HEAD.format(model=model, status=422)
-        + f" The value at tag was set by {candidates} so it gives tag a value "
-        f"{model} accepts.",
+        + f" The value at tag came from one of: {candidates}. Change that one so it "
+        f"gives tag a value {model} accepts.",
     )
 
 
@@ -491,6 +494,89 @@ def test_a_refused_default_names_the_default_as_its_source(form, key, source):
         message=HEAD.format(model=model, status=422)
         + f" The value at {key} came from {source}. Change {source} so it gives "
         f"{key} a value {model} accepts.",
+    )
+
+
+class RefusalNormalMemo(Model):
+    """A validated default beside a model validator that never touches it."""
+
+    __ferro_table__ = "model_input_refusal_normal_memo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    code: str = Field(default_factory=_too_long, max_length=10, validate_default=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("title"), str):
+            return {**data, "title": data["title"].strip()}
+        return data
+
+
+class RefusalNormalMemoCreate(ModelInput[RefusalNormalMemo]):
+    title: str
+
+
+LambdaTitle = Annotated[str, AfterValidator(lambda value, info: value.strip())]
+
+
+class RefusalLambdaMemo(Model):
+    """A validated default beside an anonymous validator that reads `info`."""
+
+    __ferro_table__ = "model_input_refusal_lambda_memo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: LambdaTitle
+    rank: int = Field(default=-1, gt=0, validate_default=True)
+
+
+class RefusalLambdaMemoCreate(ModelInput[RefusalLambdaMemo]):
+    title: LambdaTitle
+
+
+# A validated default is a candidate beside every validator that could have set
+# the column; neither is named as certain.
+@pytest.mark.parametrize(
+    ("form", "key", "listed"),
+    [
+        (
+            RefusalNormalMemoCreate,
+            "code",
+            "the default_factory of RefusalNormalMemo.code, the model validator "
+            "RefusalNormalMemo._normalize",
+        ),
+        (
+            RefusalLambdaMemoCreate,
+            "rank",
+            "the default of RefusalLambdaMemo.rank, the validator on "
+            "RefusalLambdaMemo.title",
+        ),
+    ],
+    ids=["default-and-model-validator", "default-and-anonymous-validator"],
+)
+def test_a_validated_default_is_listed_beside_the_validators(form, key, listed):
+    body = _sent(form, {"title": " hi "})
+    refusal = classify_refusal(_refusal(lambda: body.create_instance()), 422)
+    model = form.dto_model.__name__
+    assert refusal == ServerRefusal(
+        body=body,
+        message=HEAD.format(model=model, status=422)
+        + f" The value at {key} came from one of: {listed}. Change that one so it "
+        f"gives {key} a value {model} accepts.",
+    )
+
+
+def test_an_anonymous_validator_is_named_by_the_field_it_sits_on():
+    from ferro._patch import changers, who_changed
+
+    found = changers(RefusalLambdaMemo, reader="r", fix="f")
+    assert [changer.name for changer in found] == [
+        "the validator on RefusalLambdaMemo.title"
+    ]
+    assert who_changed(found) == (
+        "the validator on RefusalLambdaMemo.title",
+        "Change the validator on RefusalLambdaMemo.title",
     )
 
 
