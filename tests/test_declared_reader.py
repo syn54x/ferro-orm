@@ -615,6 +615,7 @@ def test_a_read_only_column_is_refused_as_create_dto_refuses_it(index):
     model, column = _read_only_models()[index]
     row = model.__name__.lower()
     name = f"{model.__name__}Card"
+    before = dict(REGISTRY.models())
 
     with pytest.raises(TypeError) as made:
         create_dto(name, model, Read(eval(f"lambda {row}: ({row}.{column},)")))
@@ -628,6 +629,8 @@ def test_a_read_only_column_is_refused_as_create_dto_refuses_it(index):
         .removesuffix(f"leave {row}.{column} out of the Read lambda")
     )
     assert str(declared.value).removesuffix(f"remove {name}.{column}") == expected
+    assert str(declared.value).startswith(f"{name}.{column} reads {row}.{column}, ")
+    assert dict(REGISTRY.models()) == before
 
 
 def test_a_name_the_models_dtos_declare_is_refused_as_create_dto_refuses_it():
