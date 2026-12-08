@@ -566,9 +566,12 @@ def save_writes_nothing(instance: Any, only: object) -> bool:
 
     On a saved instance the primary key is never written, so an `only` that
     is empty or names only the primary key writes nothing: such a save sends
-    no statement and returns. A mixin that changes a column on save asks this
-    first, so a save that writes nothing leaves the instance as the row holds
-    it.
+    no statement and returns. A mixin that sets a column of its own on every
+    save adds that column to a non-empty `only` first and asks afterwards.
+    Then `save(only={"id"})` writes the mixin's column, and only
+    `save(only=set())` writes nothing and leaves the instance as the row
+    holds it. Asked before the column is added, `{"id"}` answers `True` and
+    the mixin would skip a save that should write its column.
 
     Args:
         instance: The model instance about to be saved.
@@ -588,6 +591,10 @@ def save_writes_nothing(instance: Any, only: object) -> bool:
         assert save_writes_nothing(post, set())
         assert save_writes_nothing(post, {"id"})
         assert not save_writes_nothing(post, {"views"})
+
+        # A mixin that sets views on every save adds it to a non-empty only
+        # first, then asks, so a key-only save still writes it.
+        assert not save_writes_nothing(post, [*{"id"}, "views"])
 
         # A new instance inserts, and save refuses only= on it.
         assert not save_writes_nothing(Post(title="Draft", author_id=1), set())
