@@ -158,6 +158,15 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     a `@field_serializer` method, or any column of a model with a
     `@model_serializer`; `create_dto` refuses each, naming the fix.
 
+    For a reader a type checker can name, declare it as a class of your own
+    on `ModelReader[<Model>]`, listing each column by annotation, typed as
+    the model types it and without its options, the key without `None`. A
+    field annotated with a reader of a forward-related model nests it. The
+    class is the reader `create_dto` makes for the same columns; a field the
+    reader would type differently, or anything in the body but the fields
+    and a docstring, is refused when the class is defined, naming the line
+    to write. [`Model.dtos`][ferro.Model.dtos] does not list it.
+
     Examples:
         ```python {test=run prelude=reference}
         from ferro import ModelReader, Read, create_dto
@@ -169,6 +178,23 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
 
         card = await PostCard.get(1)
         assert card.model_dump() == {"id": 1, "title": "Notes on the Analytical Engine"}
+        ```
+
+        The same kind of reader, declared as a class of your own:
+
+        ```python {test=run prelude=reference}
+        from ferro import ModelReader
+
+
+        class AuthorCard(ModelReader[Author]):
+            id: int
+            name: str
+
+
+        card = await AuthorCard.get(2)
+        assert isinstance(card, AuthorCard)
+        assert card.model_dump() == {"id": 2, "name": "Grace Hopper"}
+        assert AuthorCard.dto_columns == ("id", "name")
         ```
     """
 
