@@ -262,16 +262,12 @@ class Dto:
         default_factory=lambda: MappingProxyType({}), hash=False
     )
     """Each nested forward relation, mapped to the related model's read DTO name."""
-    from_class: bool = False
-    """Whether its columns are the fields of a declared class, not a lambda's list."""
 
     def __repr__(self) -> str:
         nested = f", nested={dict(self.nested)!r}" if self.nested else ""
-        from_class = ", from_class=True" if self.from_class else ""
         return (
             f"Dto(name={self.name!r}, kind={self.kind!r}, "
-            f"model={self.model.__name__}, columns={self.columns!r}{nested}"
-            f"{from_class})"
+            f"model={self.model.__name__}, columns={self.columns!r}{nested})"
         )
 
 
@@ -761,10 +757,21 @@ def dto_record(cls: type) -> Dto:
     """
     dto = cls.__dict__.get("__ferro_dto__")
     if dto is None:
+        from .model_input import ModelInput, ModelUpdate
+        from .reader import ModelReader
+
+        forms: dict[type, DtoKind] = {
+            ModelReader: "read",
+            ModelInput: "write",
+            ModelUpdate: "update",
+        }
+        kind = next(kind for form, kind in forms.items() if issubclass(cls, form))
+        example = {"read": "Card", "write": "Draft", "update": "Edit"}[kind]
         raise AttributeError(
             f"{cls.__name__} is the base a DTO is declared on, not a DTO: take "
-            "one from Model.dtos(), make one with create_dto(name, Model, "
-            "Read(...)), or declare one, as class ArticleCard(ModelReader[Article])"
+            f"one from Model.dtos(), make one with create_dto(name, Model, "
+            f"{kind.capitalize()}(...)), or declare one, as class "
+            f"Article{example}({_FORM_NAMES[kind]}[Article])"
         )
     return dto
 
@@ -880,9 +887,21 @@ def declared_class_dto(
         kind=kind,
         model=model,
         columns=tuple(field for field in model.model_fields if field in columns),
-        from_class=True,
     )
     return dto, annotations
+
+
+_DECLARED_CLASS = "__ferro_declared_class__"
+"""The attribute marking a DTO's class declared as a class, not made from a lambda."""
+
+
+def mark_declared_class(cls: type) -> None:
+    """Mark a DTO's class as declared, so a later refusal names a field to declare.
+
+    Args:
+        cls: The class `declared_class_dto` checked, once built.
+    """
+    type.__setattr__(cls, _DECLARED_CLASS, True)
 
 
 def _declared_model(
@@ -1022,7 +1041,7 @@ def add_column_fix(dto_class: type, column: str) -> str:
             for a declared class, as ``declare `body: str` on ArticleCard``.
     """
     dto = dto_record(dto_class)
-    if dto.from_class:
+    if dto_class.__dict__.get(_DECLARED_CLASS):
         return f"declare `{_column_line(dto.model, dto.kind, column)}` on {dto.name}"
     row = _snake(dto.model.__name__)
     return f"list {row}.{column} in {dto.name}'s {dto.kind.capitalize()} lambda"

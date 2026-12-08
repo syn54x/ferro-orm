@@ -6,9 +6,10 @@ refusal names the class line or the class field to change: a declared class
 has no lambda to edit.
 """
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import pytest
+from pydantic import BaseModel, TypeAdapter
 
 from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read, fn
 
@@ -25,6 +26,13 @@ class Folio(Model):
 
 class FolioStamp:
     pass
+
+
+class FolioShade(BaseModel):
+    width: int
+
+
+FolioT = TypeVar("FolioT")
 
 
 class FolioReadParent(ModelReader[Folio]):
@@ -64,6 +72,8 @@ def _refusal_of(form: str, source: str) -> str:
         form: base,
         "Folio": Folio,
         "FolioStamp": FolioStamp,
+        "FolioShade": FolioShade,
+        "FolioT": FolioT,
         "FolioParent": parent,
         "ClassVar": ClassVar,
     }
@@ -90,10 +100,18 @@ def _expected(form: str, case: str) -> tuple[str, str]:
             f"class FolioCard({form}):\n    {line}\n",
             f"class FolioCard({form}) names no model: {fix}",
         ),
-        "not-a-model": (
-            f"class FolioCard({form}[int]):\n    {line}\n",
-            f"class FolioCard({form}[int]) binds int, which is not a Model: {fix}",
-        ),
+        **{
+            case: (
+                f"class FolioCard({form}[{bound}]):\n    {line}\n",
+                f"class FolioCard({form}[{bound}]) binds {bound}, which is not a "
+                f"Model: {fix}",
+            )
+            for case, bound in (
+                ("not-a-model", "int"),
+                ("a-pydantic-model", "FolioShade"),
+                ("a-type-variable", "FolioT"),
+            )
+        },
         "second-base": (
             f"class FolioCard({form}[Folio], FolioStamp):\n    {line}\n",
             f"class FolioCard({form}[Folio], FolioStamp) has a second base, "
@@ -144,6 +162,8 @@ CASES = [
     "taken-name",
     "no-model",
     "not-a-model",
+    "a-pydantic-model",
+    "a-type-variable",
     "second-base",
     "subclass",
     "method",
@@ -227,3 +247,59 @@ def test_a_declared_reader_names_the_field_to_add_for_an_order_key():
         "FolioHeading does not list folio.body. Fix it: declare `body: str` on "
         "FolioHeading, or pass the position tuple to after() or before()"
     )
+
+
+BASE = (
+    "{base} is the base a DTO is declared on, not a DTO: take one from "
+    "Model.dtos(), make one with create_dto(name, Model, {declaration}(...)), or "
+    "declare one, as class {example}({form}[Article])"
+)
+
+
+@pytest.mark.parametrize(
+    ("ask", "message"),
+    [
+        (
+            lambda: ModelReader.dto_kind,
+            BASE.format(
+                base="ModelReader",
+                declaration="Read",
+                example="ArticleCard",
+                form="ModelReader",
+            ),
+        ),
+        (
+            lambda: ModelReader[Folio].dto_name,
+            BASE.format(
+                base="ModelReader[Folio]",
+                declaration="Read",
+                example="ArticleCard",
+                form="ModelReader",
+            ),
+        ),
+        (
+            lambda: TypeAdapter(ModelInput[Folio]),
+            BASE.format(
+                base="ModelInput",
+                declaration="Write",
+                example="ArticleDraft",
+                form="ModelInput",
+            ),
+        ),
+        (
+            lambda: ModelUpdate.dto_kind,
+            BASE.format(
+                base="ModelUpdate",
+                declaration="Update",
+                example="ArticleEdit",
+                form="ModelUpdate",
+            ),
+        ),
+    ],
+    ids=["reader", "parametrized-reader", "input-adapter", "update"],
+)
+def test_a_form_itself_names_the_dto_to_declare_on_it(ask, message):
+    with pytest.raises(AttributeError) as refused:
+        ask()
+
+    assert str(refused.value) == message

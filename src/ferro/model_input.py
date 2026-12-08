@@ -43,6 +43,7 @@ from .dto import (
     DtoClassMeta,
     declared_class_dto,
     dto_record,
+    mark_declared_class,
     refuse_declared_fields,
 )
 
@@ -107,6 +108,7 @@ class _ModelBodyMeta(abc.ABCMeta, DtoClassMeta):
         if dto is None and kind is None:
             # a base of the forms, or a form itself
             return super().__new__(mcs, name, bases, namespace, **kwargs)
+        declared = dto is None
         if dto is None:
             assert kind is not None
             form = next((b for b in bases if b in _FORMS), None)
@@ -149,6 +151,8 @@ class _ModelBodyMeta(abc.ABCMeta, DtoClassMeta):
             "__ferro_keys__",
             SchemaValidator(_keys_schema(accepted), core_schema.CoreConfig(title=name)),
         )
+        if declared:
+            mark_declared_class(cls)
         return cls
 
 
