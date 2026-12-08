@@ -385,7 +385,7 @@ pub fn hydrate_record_instance<'py>(
                      nested reader column."
                 ))
             };
-            let ((_, _, columns), row) = nested
+            let (NestedReader { columns, .. }, row) = nested
                 .get(index)
                 .zip(rows.get_mut(index))
                 .ok_or_else(unknown)?;
@@ -408,7 +408,13 @@ pub fn hydrate_record_instance<'py>(
             py_col_names,
             converters,
         )?;
-        for ((relation, reader, _), row) in nested.iter().zip(rows) {
+        for (
+            NestedReader {
+                relation, reader, ..
+            },
+            row,
+        ) in nested.iter().zip(rows)
+        {
             let value = if row.present {
                 hydrate_record_instance(py, reader, row.fields, py_col_names, &row.converters)?
             } else {
@@ -468,9 +474,18 @@ struct NestedRow<'py> {
     converters: FieldConverters<'py>,
 }
 
-/// A model reader's nested readers, from its `__ferro_nested__`: each
-/// forward relation with the reader class its row is built as and that
-/// reader's columns, in order. Empty for a reader that nests nothing.
+/// One entry of a model reader's `__ferro_nested__`.
+struct NestedReader<'py> {
+    /// The forward relation the nested row is loaded through.
+    relation: String,
+    /// The reader class the nested row is built as.
+    reader: Bound<'py, PyAny>,
+    /// That reader's columns, in the order the query projects them.
+    columns: Vec<String>,
+}
+
+/// A model reader's nested readers, from its `__ferro_nested__`, in order.
+/// Empty for a reader that nests nothing.
 ///
 /// # Errors
 /// Any `PyErr` reading the mapping, or an entry that is not a
@@ -478,7 +493,7 @@ struct NestedRow<'py> {
 fn nested_readers<'py>(
     py: Python<'py>,
     record_cls: &Bound<'py, PyAny>,
-) -> PyResult<Vec<(String, Bound<'py, PyAny>, Vec<String>)>> {
+) -> PyResult<Vec<NestedReader<'py>>> {
     let Some(nested) = record_cls.getattr_opt(pyo3::intern!(py, "__ferro_nested__"))? else {
         return Ok(Vec::new());
     };
@@ -493,7 +508,11 @@ fn nested_readers<'py>(
             let columns = reader
                 .getattr(pyo3::intern!(py, "dto_columns"))?
                 .extract::<Vec<String>>()?;
-            Ok((relation, reader, columns))
+            Ok(NestedReader {
+                relation,
+                reader,
+                columns,
+            })
         })
         .collect()
 }

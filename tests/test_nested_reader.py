@@ -301,7 +301,10 @@ def _long_names() -> Any:
     class Contact(Model):
         __ferro_dtos__ = {
             "ContactRead": Read(
-                lambda contact: (contact.id, contact.preferred_communication_channel_type)
+                lambda contact: (
+                    contact.id,
+                    contact.preferred_communication_channel_type,
+                )
             )
         }
 
