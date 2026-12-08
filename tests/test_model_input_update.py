@@ -336,15 +336,16 @@ def test_a_null_for_a_non_nullable_column_is_refused_as_patch_refuses_it():
     row, twin = _row(), _row()
     before = _state(row)
 
+    update = ArticleUpdate(title=None)
     with pytest.raises(ValidationError) as through_body:
-        ArticleUpdate(title=None).update_instance(row)
+        update.update_instance(row)
     with pytest.raises(ValidationError) as through_patch:
         twin.patch({"title": None})
 
     assert through_body.value.errors() == through_patch.value.errors()
     assert [e["loc"] for e in through_body.value.errors()] == [("title",)]
     assert through_body.value.__notes__ == [UPDATE_NOTE]
-    assert refused_by_model_input(through_body.value) is ArticleUpdate
+    assert refused_by_model_input(through_body.value) is update
     assert not hasattr(through_patch.value, "__notes__")
     assert refused_by_model_input(through_patch.value) is None
     assert _state(row) == before

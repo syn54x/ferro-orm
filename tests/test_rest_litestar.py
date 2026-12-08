@@ -27,9 +27,11 @@ from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 
 import pytest
+import msgspec
 from litestar import Litestar, Response, get, patch, post
+from litestar.enums import RequestEncodingType
 from litestar.exceptions import ImproperlyConfiguredException
-from litestar.params import JSONBody
+from litestar.params import Body, JSONBody
 from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
 from litestar.testing import TestClient
 from pydantic import (
@@ -200,6 +202,30 @@ async def update_article(pk: int, data: JSONBody[LsArticleEdit]) -> None:
         await row.save(only=data.update_instance(row))
 
 
+MsgpackBody = Body(media_type=RequestEncodingType.MESSAGEPACK)
+"""A body sent as MessagePack, which Litestar decodes before Ferro's decoder."""
+
+
+@post("/articles/msgpack")
+async def create_msgpack(data: Annotated[LsArticleCreate, MsgpackBody]) -> None:
+    SEEN.append(data.create_instance(owner_id=9))
+
+
+@patch("/articles/{pk:int}/msgpack")
+async def update_msgpack(pk: int, data: Annotated[LsArticleEdit, MsgpackBody]) -> None:
+    async with ferro.engines.session():
+        row = await LsArticle.get(pk)
+        await row.save(only=data.update_instance(row))
+
+
+def _msgpack(sent: dict[str, Any]) -> dict[str, Any]:
+    """A request's keyword arguments that send `sent` as MessagePack."""
+    return {
+        "content": msgspec.msgpack.encode(sent),
+        "headers": {"content-type": "application/x-msgpack"},
+    }
+
+
 @get("/articles/{pk:int}")
 async def read_article(pk: int) -> ls_article_read:  # ty: ignore[invalid-type-form]
     async with ferro.engines.session():
@@ -221,6 +247,8 @@ ROUTES = [
     server_value,
     summarised,
     update_article,
+    create_msgpack,
+    update_msgpack,
     read_article,
     read_articles,
 ]
@@ -389,6 +417,18 @@ def test_a_refusal_is_litestars_own_400_for_a_pydantic_body(path, sent):
     assert len(SEEN) == (0 if path == "/marked" else 1)
 
 
+@pytest.mark.parametrize(
+    "sent", [{"title": 5}, {"body": "b"}], ids=["refused", "missing"]
+)
+def test_a_messagepack_body_is_refused_as_the_json_one_is(sent):
+    with TestClient(_app()) as client:
+        ours = client.post("/articles/msgpack", **_msgpack(sent))
+        as_json = client.post("/articles", json=sent)
+    assert ours.status_code == as_json.status_code == 400, ours.text
+    detail = as_json.json()["detail"].replace("/articles", "/articles/msgpack")
+    assert ours.json() == {**as_json.json(), "detail": detail}
+
+
 def test_a_missing_listed_field_is_a_400_at_its_key():
     with TestClient(_app()) as client:
         response = client.post("/articles", json={"body": "b"})
@@ -486,15 +526,22 @@ async def test_an_update_changes_only_the_sent_columns(db_url):
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
-async def test_an_update_the_model_refuses_is_litestars_400_at_the_sent_key(db_url):
+@pytest.mark.parametrize("encoding", ["json", "msgpack"])
+async def test_an_update_the_model_refuses_is_litestars_400_at_the_sent_key(
+    db_url, encoding
+):
     await ferro.connect(db_url, auto_migrate=True)
     async with ferro.engines.session():
         saved = LsArticle(title="old")
         await saved.save()
+    path = f"/articles/{saved.id}" + ("/msgpack" if encoding == "msgpack" else "")
     with TestClient(_app()) as client:
         answers = [
             (
-                client.patch(f"/articles/{saved.id}", json=sent),
+                client.patch(
+                    path,
+                    **(_msgpack(sent) if encoding == "msgpack" else {"json": sent}),
+                ),
                 client.patch(f"/control/{saved.id}", json=sent),
             )
             for sent in ({"title": 5}, {"rankNo": -5})
@@ -502,7 +549,7 @@ async def test_an_update_the_model_refuses_is_litestars_400_at_the_sent_key(db_u
     keys = []
     for ours, theirs in answers:
         assert ours.status_code == theirs.status_code == 400, ours.text
-        detail = f"Validation failed for PATCH /articles/{saved.id}"
+        detail = f"Validation failed for PATCH {path}"
         assert ours.json() == {**theirs.json(), "detail": detail}
         keys.append(ours.json()["extra"])
     assert keys == [
