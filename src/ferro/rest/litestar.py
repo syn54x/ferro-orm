@@ -35,9 +35,8 @@ try:
     from litestar.openapi.spec import Reference, Schema
     from litestar.params import KwargDefinition
     from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
-    from litestar.types import ASGIApp, Empty, Receive, Scope, Send
+    from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
-    from litestar.utils.scope.state import ScopeState
 except ImportError as missing:
     raise ImportError(
         'ferro.rest.litestar needs Litestar. Install it with: pip install "ferro-orm[litestar]"'
@@ -47,8 +46,9 @@ from ferro.model_input import (
     _ModelBody,
     _ModelBodyMeta,
     _refuse_without_ferro_plugin,
+    as_sent,
     refused_by_model_input,
-    sent_key,
+    server_values_refusal,
 )
 from ferro.reader import ModelReader
 from ferro.rest._openapi import (
@@ -122,25 +122,6 @@ def _served(app: ASGIApp) -> ASGIApp:
     return middleware
 
 
-def _as_sent(
-    error: ErrorDetails, model_input: type[_ModelBody[Any]], sent: Any
-) -> ErrorDetails | None:
-    """One of the model's errors placed at the key the client sent, or `None`.
-
-    The model validated the client's values merged with the server values. An
-    error at a field the client did not send is about a server value, so it is
-    `None`, unless it is a key the DTO lists that nobody sent (a missing field).
-    """
-    loc = error["loc"]
-    if not loc:
-        return error
-    key = sent_key(model_input, sent, loc[0]) if isinstance(sent, Mapping) else None
-    if key is not None:
-        return ErrorDetails(**{**error, "loc": (key, *loc[1:])})
-    listed = any(loc[0] in keys for keys in model_input.__ferro_accepted__.values())
-    return error if error["type"] == "missing" and len(loc) == 1 and listed else None
-
-
 def _entry(error: ErrorDetails) -> dict[str, str]:
     """One error as an entry of Litestar's 400, as its signature model writes it."""
     # Litestar keeps a message up to its first " - ".
@@ -148,15 +129,6 @@ def _entry(error: ErrorDetails) -> dict[str, str]:
     if error["loc"]:
         entry["key"] = ".".join(str(part) for part in error["loc"])
     return entry
-
-
-def _sent_body(request: Request[Any, Any, Any]) -> Any:
-    """The JSON body Litestar decoded for the handler's `data`, or `{}` when none was."""
-    # Read from the connection state, where `Request.json` keeps what it
-    # decoded (litestar/connection/request.py): an exception handler is called
-    # synchronously and cannot await the body.
-    sent = ScopeState.from_scope(request.scope).json
-    return {} if sent is Empty else sent
 
 
 def _answer_as_litestar(
@@ -355,22 +327,17 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                 del handlers[ValidationError]
                 if own is not None:
                     handlers[ValidationError] = own
-            model_input = refused_by_model_input(error)
-            if model_input is None:
+            refused_body = refused_by_model_input(error)
+            if refused_body is None:
                 # Not Ferro's: the answer the app gives without the plugin.
                 return _answer_as_litestar(request, error, handlers)
+            # What the client sent is the refused body itself, in whatever
+            # encoding it arrived, never the request read again.
             errors = error.errors(include_url=False)
-            placed = [_as_sent(e, model_input, _sent_body(request)) for e in errors]
+            placed = [as_sent(e, refused_body) for e in errors]
             servers = [e for e, at in zip(errors, placed) if at is None]
             if servers:
-                keys = ", ".join(dict.fromkeys(str(e["loc"][0]) for e in servers))
-                message = (
-                    f"{model_input.dto_model.__name__} refused values the client did "
-                    f"not send, at {keys}, so they came from the server. Ferro answers "
-                    "this as a server error rather than show them to the client in a "
-                    f"400. Fix the server values passed to {model_input.__name__}"
-                    ".create_instance()."
-                )
+                message = server_values_refusal(refused_body, servers, 400)
                 _logger.error(message, exc_info=error)
                 failed = RuntimeError(message)
                 failed.__cause__ = error
