@@ -1,10 +1,10 @@
 {
-  "vector_name": "query_owner_not_exists_v14",
+  "vector_name": "query_owner_not_exists_v15",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 14,
+    "ir_version": 15,
     "payload": {
       "model_name": "Owner",
       "where": [
