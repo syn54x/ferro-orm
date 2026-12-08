@@ -651,6 +651,9 @@ def test_sent_key_names_the_key_the_client_sent_for_a_refused_field(
     dto, sent, name, key
 ):
     assert sent_key(dto, sent, name) == key
+
+
+def test_an_update_bodys_component_requires_nothing_and_keeps_its_columns_nullability():
     document = _app(extra=_edits).openapi()
     content = document["paths"]["/articles/{pk}"]["patch"]["requestBody"]["content"]
     assert content["application/json"]["schema"] == {
