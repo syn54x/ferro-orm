@@ -509,9 +509,10 @@ def test_a_server_value_the_model_refuses_is_a_500_never_a_400(path, key, value)
     [record] = records
     assert record.levelno == logging.ERROR
     assert record.getMessage() == (
-        f"LsArticle refused values the client did not send, at {key}, so they came "
-        "from the server. Ferro answers this as a server error rather than show them "
-        f"to the client in a 400. Fix the server values passed to {dto}.create_instance()."
+        "LsArticle refused values the client did not send, so Ferro answers this as "
+        "a server error rather than show them to the client in a 400. The value at "
+        f"{key} came from the server: fix the server values passed to "
+        f"{dto}.create_instance()."
     )
     assert record.exc_info is not None
     assert isinstance(record.exc_info[1], ValidationError)
@@ -802,3 +803,146 @@ def test_without_litestar_the_piece_names_its_extra_and_ferro_still_imports():
         [sys.executable, "-c", script], capture_output=True, text=True, check=True
     )
     assert 'pip install "ferro-orm[litestar]"' in result.stdout
+
+
+class LsPage(Model):
+    __ferro_table__ = "ls_page"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    slug: str = Field(default="", max_length=10)
+    owner_id: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "title" in data:
+            return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
+        return data
+
+    @model_validator(mode="after")
+    def _not_bad(self) -> "LsPage":
+        if self.title == "bad":
+            raise ValueError("title is bad")
+        return self
+
+
+class LsPageCreate(ModelInput[LsPage]):
+    title: str
+
+
+class LsPageEdit(ModelUpdate[LsPage]):
+    title: str
+
+
+class LsPageControl(BaseModel):
+    """A body Litestar parses itself, refused as a whole as `LsPage` refuses one."""
+
+    title: str
+
+    @model_validator(mode="after")
+    def _not_bad(self) -> "LsPageControl":
+        if self.title == "bad":
+            raise ValueError("title is bad")
+        return self
+
+
+# Each update builds the row as a fetch returns it, so it needs no database.
+@post("/pages")
+async def create_page(data: LsPageCreate) -> None:
+    data.create_instance()
+
+
+@post("/pages/owned")
+async def create_owned_page(data: LsPageCreate) -> None:
+    data.create_instance(owner_id=7)
+
+
+@post("/pages/built")
+async def create_built_page() -> None:
+    LsPageCreate(title="bad").create_instance()
+
+
+@patch("/pages/{pk:int}")
+async def update_page(pk: int, data: LsPageEdit) -> None:
+    data.update_instance(LsPage(id=pk, title="short"))
+
+
+@patch("/pages/{pk:int}/built")
+async def update_built_page(pk: int) -> None:
+    LsPageEdit(title="bad").update_instance(LsPage(id=pk, title="short"))
+
+
+@post("/pages/control")
+async def control_page(data: JSONBody[LsPageControl]) -> None:
+    return None
+
+
+def _pages_app() -> Litestar:
+    return Litestar(
+        route_handlers=[
+            create_page,
+            create_owned_page,
+            create_built_page,
+            update_page,
+            update_built_page,
+            control_page,
+        ],
+        plugins=[FerroPlugin()],
+    )
+
+
+# The client sent only the title; the model validator derived a slug the
+# column refuses, so the fix is the validator's, on a create and an update.
+@pytest.mark.parametrize(
+    ("method", "path"), [("POST", "/pages"), ("PATCH", "/pages/1")]
+)
+def test_a_column_a_model_validator_derives_is_a_500_naming_it(method, path):
+    with _logged() as records, TestClient(_pages_app()) as client:
+        response = client.request(method, path, json={"title": "A Much Longer Title"})
+    assert response.status_code == 500, response.text
+    assert "a-much-longer-title" not in response.text
+    [record] = records
+    assert record.getMessage() == (
+        "LsPage refused values the client did not send, so Ferro answers this as a "
+        "server error rather than show them to the client in a 400. The value at "
+        "slug was set by the model validator LsPage._slug_from_title. Change "
+        "LsPage._slug_from_title so it gives slug a value LsPage accepts."
+    )
+
+
+# A refusal with no place is about the body as a whole: the client's 400, as
+# Litestar answers its own body, when the body came from the request.
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/pages"), ("POST", "/pages/owned"), ("PATCH", "/pages/1")],
+    ids=["create", "create-with-server-values", "update"],
+)
+def test_a_refusal_of_the_body_as_a_whole_is_litestars_own_400(method, path):
+    with TestClient(_pages_app()) as client:
+        response = client.request(method, path, json={"title": "bad"})
+        control = client.post("/pages/control", json={"title": "bad"})
+    assert response.status_code == control.status_code == 400, response.text
+    detail = control.json()["detail"].replace("POST /pages/control", f"{method} {path}")
+    assert response.json() == {**control.json(), "detail": detail}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "dto"),
+    [
+        ("POST", "/pages/built", "LsPageCreate"),
+        ("PATCH", "/pages/1/built", "LsPageEdit"),
+    ],
+    ids=["create", "update"],
+)
+def test_a_refusal_of_a_built_body_as_a_whole_is_a_500(method, path, dto):
+    with _logged() as records, TestClient(_pages_app()) as client:
+        response = client.request(method, path)
+    assert response.status_code == 500, response.text
+    [record] = records
+    assert record.getMessage() == (
+        "LsPage refused values the client did not send, so Ferro answers this as a "
+        "server error rather than show them to the client in a 400. The row was "
+        "refused as a whole, and the code that built the body gave its values: fix "
+        f"the values passed to {dto}()."
+    )
