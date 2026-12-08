@@ -327,3 +327,85 @@ def test_the_body_is_the_dtos_component_and_nested_input_definitions_are_apart()
     }
     assert "$defs" not in json.dumps(document)
     assert not {"Card-Input", "Cat", "Dog"} & set(schemas)
+
+
+class _App:
+    """Classes of the application's own whose names a DTO's component takes."""
+
+    class ArticleCreate(BaseModel):
+        other: int
+
+    class Card(BaseModel):
+        serial: int
+
+
+class Shop(Model):
+    __ferro_table__ = "rest_shop"
+
+    id: int | None = Field(default=None, primary_key=True)
+    card: _App.Card | None = None
+
+
+class ShopCreate(ModelInput[Shop]):
+    card: _App.Card | None
+
+
+def _response_named_like_the_dto(app: FastAPI) -> None:
+    @app.get("/clash")
+    async def clash() -> _App.ArticleCreate:
+        return _App.ArticleCreate(other=1)
+
+
+def _second_card(app: FastAPI) -> None:
+    @app.post("/shops")
+    async def create_shop(body: ShopCreate):
+        return {}
+
+
+CLASH_WITH_AN_APP_CLASS = (
+    "The OpenAPI schema name 'ArticleCreate' belongs to two different schemas: "
+    "the body of the DTO ArticleCreate on Article, and the class "
+    f"{__name__}._App.ArticleCreate. Rename one of them: a DTO in its model's "
+    "__ferro_dtos__, a class where it is defined."
+)
+CLASH_OF_TWO_CARDS = (
+    "The OpenAPI schema name 'Card-In' belongs to two different schemas: the class "
+    "Card nested in the body of the DTO ArticleCreate on Article, and the class Card "
+    "nested in the body of the DTO ShopCreate on Shop. Rename one of them: a DTO in "
+    "its model's __ferro_dtos__, a class where it is defined."
+)
+
+
+def _with_own_lifespan(clash):
+    def extra(app: FastAPI) -> None:
+        @asynccontextmanager
+        async def lifespan(_app):
+            yield
+
+        app.router.lifespan_context = lifespan
+        clash(app)
+
+    return extra
+
+
+@pytest.mark.parametrize(
+    ("clash", "message"),
+    [
+        pytest.param(
+            _response_named_like_the_dto, CLASH_WITH_AN_APP_CLASS, id="app-class"
+        ),
+        pytest.param(_second_card, CLASH_OF_TWO_CARDS, id="two-cards"),
+    ],
+)
+@pytest.mark.parametrize("own_lifespan", [False, True], ids=["", "own-lifespan"])
+def test_a_schema_name_clash_stops_startup_naming_both_owners(
+    clash, message, own_lifespan
+):
+    app = _app(extra=_with_own_lifespan(clash) if own_lifespan else clash)
+    with pytest.raises(TypeError) as at_startup:
+        with TestClient(app):
+            pass
+    assert str(at_startup.value) == message
+    with pytest.raises(TypeError) as from_openapi:
+        app.openapi()
+    assert str(from_openapi.value) == message
