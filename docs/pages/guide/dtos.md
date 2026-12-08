@@ -21,7 +21,7 @@ id=1 title='Notes on the Analytical Engine' body='The engine weaves algebraic pa
 
 The row carries the three columns `ArticleRead` lists, and nothing else. The blocks below run inside this session; see [Sessions](connections.md#sessions).
 
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs. The two creates, the four-row insert and the read send these statements; on PostgreSQL only the placeholders differ:
+Every example on this page that sends SQL is followed by it, captured from Ferro when the example runs. The route sections are the exception: they show the HTTP requests and responses, since their statements are the kinds the reading, creating and updating sections already show. The two creates, the four-row insert and the read send these statements; on PostgreSQL only the placeholders differ:
 
 ```sql
 -- dtos.py:session (sqlite)
@@ -176,7 +176,7 @@ FROM "article"
 WHERE "article"."is_draft" = ?;
 ```
 
-The `WHERE` clause reads `is_draft`, and the `SELECT` lists only `id`, `title` and `body`. A predicate compares a boolean column with `==`, `article.is_draft == False`: `not article.is_draft` would hand `where()` a plain `bool`, which it refuses.
+The `WHERE` clause reads `is_draft`, and the `SELECT` lists only `id`, `title` and `body`. A predicate compares a boolean column with `==`, `article.is_draft == False`: negating the column with Python's `not` hands `where()` a plain `bool`, which it refuses.
 
 A reader row is a frozen record of what is stored, filled by Ferro with no validation, so it refuses `save()`, `delete()` and `patch()`, naming the fetch to use:
 
@@ -469,7 +469,7 @@ It prints:
 [{'id': 1, 'title': 'On Computable Numbers'}]
 ```
 
-The reader rows a route returns are sent as stored, with no second validation. A refused body gets FastAPI's own 422, a key the class does not list and a value the model refuses alike:
+FastAPI checks what a route returns against its return annotation, `-> list[ArticleCard]`. A reader row is already an `ArticleCard`, and Pydantic passes an instance of the annotated class through as it is, so the rows are sent as stored, with no second validation. A route with no return annotation sends them as stored too, with no response schema in the OpenAPI document. A refused body gets FastAPI's own 422, a key the class does not list and a value the model refuses alike:
 
 ```python
 --8<-- "docs/examples/dtos_fastapi.py:refusals"
