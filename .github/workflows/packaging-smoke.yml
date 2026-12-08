@@ -63,6 +63,12 @@ jobs:
           python -m pip install --find-links dist "ferro-orm[fastapi]"
           python -c "import ferro.rest.fastapi"
 
+      - name: Import check with the litestar extra
+        shell: bash
+        run: |
+          python -m pip install --find-links dist "ferro-orm[litestar]"
+          python -c "import ferro.rest.litestar"
+
   # GitHub at times has no macOS arm64 runner for a push to main and cancels
   # the job after 900 s (#1003). A release and a manual run still run it.
   packaging-smoke-macos:
@@ -110,3 +116,9 @@ jobs:
         run: |
           python -m pip install --find-links dist "ferro-orm[fastapi]"
           python -c "import ferro.rest.fastapi"
+
+      - name: Import check with the litestar extra
+        shell: bash
+        run: |
+          python -m pip install --find-links dist "ferro-orm[litestar]"
+          python -c "import ferro.rest.litestar"
