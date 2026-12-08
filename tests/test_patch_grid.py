@@ -433,13 +433,15 @@ def test_a_before_model_validator_that_drops_a_sent_field_is_refused_naming_it()
 
     trip = Trip.model_construct(id=1, name="n")
 
-    with pytest.raises(ValidationError) as refused:
+    with pytest.raises(TypeError) as refused:
         trip.patch({"name": "x"})
 
-    assert (
-        "a before model validator must return the row as a dict holding every "
-        "field patch() sends"
-    ) in str(refused.value)
+    assert str(refused.value) == (
+        "patch() cannot read the row the model validator Trip._drops_name "
+        "returned: it is a dict without name, and patch() needs a dict holding "
+        "every field it sends. Change Trip._drops_name to return the row it was "
+        "given as a dict, with every field in it."
+    )
     assert trip.name == "n"
 
 

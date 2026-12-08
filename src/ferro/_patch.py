@@ -18,10 +18,12 @@ A validator that changes an unsent column changes the row the patch makes,
 so that column is part of what the patch changed. Four things can: a model
 validator, a validator that receives `info` (a sent field's validator
 reaches the unsent stored values through `info.data`), a type whose own
-core schema does the same, and an overridden `model_post_init`. A class
-whose core schema holds none of them changes only its sent fields, and its
-patch copies and compares nothing; `_reaches_unsent` decides that once per
-schema. On any other, validation runs over a deep copy of the stored row,
+core schema does the same, and an overridden `model_post_init`; a nested
+model's validators see only the nested value, and a Ferro load-skipping
+wrapper counts as the user's function it runs. A class whose core schema
+holds none of them changes only its sent fields, and its patch copies and
+compares nothing; `changers` lists them once per schema, and names them
+when a refusal needs a fix. On any other, validation runs over a deep copy of the stored row,
 and each unsent column whose result differs from the stored value is kept:
 a `before` or `wrap` model validator's new input for it is validated as a
 sent value is. A column patch never writes (`never_written`: the primary
@@ -42,7 +44,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, get_args
 
 from pydantic import ValidationError
 from pydantic_core import ErrorType, PydanticCustomError, SchemaValidator, core_schema
@@ -52,6 +54,10 @@ if TYPE_CHECKING:
 
 _PATCH = "ferro_patch"
 """The validation context key that carries the stored row and the sent names to the swapped node."""
+
+_READER = "patch()"
+_FIX = "patch the row by assigning its fields and saving it"
+"""How a refusal of a schema patch cannot read names patch() and its fix."""
 
 _WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
 """The core schema nodes a model's validators and its `model` node wrap its fields in."""
@@ -105,7 +111,8 @@ def validate_patch(
             not read, the message naming the node it found; or a validator
             changed a column patch never writes, the message naming it.
     """
-    validator, reaches_unsent = _validator(model_cls)
+    validator, found = _validator(model_cls)
+    reaches_unsent = any(changer.field is None for changer in found)
     validated = model_cls.__new__(model_cls)
     # A copy, so a validator that changes a stored value in place changes the
     # copy, which the comparisons with `stored` then see, never the instance.
@@ -132,7 +139,7 @@ def validate_patch(
         elif reaches_unsent:
             value = validated.__dict__.get(name, _ABSENT)
             if value is not _ABSENT and not _same(value, stored.get(name, _ABSENT)):
-                _refuse_carried(model_cls, name, "after")
+                _refuse_carried(model_cls, found, name, "after")
                 changed[name] = value
     return changed
 
@@ -163,77 +170,139 @@ def never_written(model_cls: type[Model], name: str) -> str | None:
 
 
 def _refuse_carried(
-    model_cls: type[Model], name: str, phase: Literal["before", "after"]
+    model_cls: type[Model],
+    found: list[Changer],
+    name: str,
+    phase: Literal["before", "after"],
 ) -> None:
     """Refuse an unsent column a validator changed in a patch, when patch never writes it."""
     reason = never_written(model_cls, name)
     if reason is None:
         return
-    who, change = changing_validators(model_cls, phase)
+    who, change = who_changed(candidates(found, phase, name))
     raise TypeError(
         f"patch() cannot keep {model_cls.__name__}.{name}, which {who} changed: it "
         f"is {reason}. {change} to leave {name} as it is."
     )
 
 
-def changing_validators(
-    model_cls: type[Model], phase: Literal["before", "after"]
-) -> tuple[str, str]:
-    """Name what may have changed a column the caller did not set, as candidates.
-
-    Every candidate is named and none as certain: a single one gets the
-    definite wording, several are "one of".
-
-    Args:
-        model_cls: The model whose validators to name.
-        phase: `"before"` for a change made to the input (a `before` or
-            `wrap` model validator, or a validator that receives `info`),
-            `"after"` for one made to the built row (an `after` or `wrap`
-            model validator, a validator that receives `info`, or
-            `model_post_init`).
-
-    Returns:
-        Who changed it, such as "the model validator Page._slug", and the
-            sentence that starts the fix, such as "Change Page._slug".
-    """
-    found = [
-        (name, model) for name, phases, model in _changers(model_cls) if phase in phases
-    ]
-    names = [name for name, _ in found]
-    kind = "model validator" if all(model for _, model in found) else "validator"
-    if len(names) == 1:
-        return f"the {kind} {names[0]}", f"Change {names[0]}"
-    if names:
-        return f"one of the {kind}s {', '.join(names)}", "Change that validator"
-    return "a validator", "Change the validator"
+def _refuse_broken_row(found: list[Changer], data: Any, missing: list[str]) -> NoReturn:
+    """Refuse the row a before model validator handed patch(), naming that validator."""
+    returned = (
+        f"a dict without {', '.join(missing)}"
+        if isinstance(data, dict)
+        else f"a {type(data).__name__}"
+    )
+    who, change = who_changed(
+        [c for c in candidates(found, "before") if c.kind == "model validator"]
+    )
+    raise TypeError(
+        f"patch() cannot read the row {who} returned: it is {returned}, and "
+        "patch() needs a dict holding every field it sends. "
+        f"{change} to return the row it was given as a dict, with every field in it."
+    )
 
 
-_PHASES = {
-    "before": ("before",),
-    "after": ("after",),
-    "wrap": ("before", "after"),
-    "plain": ("before",),
-}
+class Changer(NamedTuple):
+    """Something a model's validation runs that can change a column it was not given."""
+
+    name: str
+    """Its name as the user wrote it: `Model.method` for one the model declares."""
+    kind: str
+    """`"model validator"`, `"validator"` or `"post-init hook"`."""
+    phases: tuple[str, ...]
+    """When it can change a column: `"before"` (the input) and `"after"` (the built row)."""
+    field: str | None
+    """The one field it can change, for a validator that reads no `info`; `None` for any."""
+
+
+_PHASES = {"before": ("before",), "after": ("after",), "wrap": ("before", "after")}
 """The phases a model validator of each mode can change a column in."""
 
+_NESTED = ("model", "dataclass")
+"""The core schema nodes of a nested value whose validators see only that value."""
 
-def _changers(model_cls: type[Model]) -> list[tuple[str, tuple[str, ...], bool]]:
-    """Everything the model's validation runs that can change a column it was not sent.
 
-    Each is named by the model's own name for it where it has one, with the
-    phases it can change a column in and whether it is a model validator,
-    the model's own validators in the order it declares them. A model
-    validator can, as can `model_post_init` (the `model` node's
-    `post_init`) and any validator that receives `info`, whose `info.data`
-    holds the unsent values. A validator without `info` sees only its own
-    field's value. Read from the whole core schema, so a validator a type's
-    own `__get_pydantic_core_schema__` adds counts too.
+def changers(model_cls: type[Model], *, reader: str, fix: str) -> list[Changer]:
+    """Return everything the model's validation runs that can change a column it was not given.
+
+    Args:
+        model_cls: The model whose validation to read.
+        reader: What reads it, as a refusal of an unreadable schema names it.
+        fix: What to do instead, as that refusal names it.
+
+    Returns:
+        Each one, the model's own in the order it declares them.
+
+    Raises:
+        TypeError: The model's core schema has a layout `fields_schema` does
+            not read.
     """
-    _, _, path = fields_schema(
-        model_cls,
-        reader="patch()",
-        fix="patch the row by assigning its fields and saving it",
+    node, _, path = fields_schema(model_cls, reader=reader, fix=fix)
+    return _changers(model_cls, node, path)
+
+
+def candidates(
+    found: list[Changer], phase: Literal["before", "after"], column: str | None = None
+) -> list[Changer]:
+    """Return those of `found` that could have changed `column` in `phase`.
+
+    Args:
+        found: What `changers` returned.
+        phase: `"before"` for a change to the input, `"after"` for one to
+            the built row.
+        column: The column's field name; `None` for a change to the row as
+            a whole.
+
+    Returns:
+        Each candidate once, in the order `found` lists them.
+    """
+    seen: dict[str, Changer] = {}
+    for changer in found:
+        if phase in changer.phases and changer.field in (None, column):
+            seen.setdefault(changer.name, changer)
+    return list(seen.values())
+
+
+def who_changed(found: list[Changer]) -> tuple[str, str]:
+    """Name the candidates for a change, none as certain.
+
+    Args:
+        found: The candidates, as `candidates` returns them.
+
+    Returns:
+        Who changed it, such as "the model validator Page._slug" or "one of
+            the validators Page._slug, Page._tag", and the sentence that
+            starts the fix, such as "Change Page._slug".
+    """
+    if len(found) == 1:
+        return f"the {found[0].kind} {found[0].name}", f"Change {found[0].name}"
+    if not found:
+        return "a validator", "Change the validator"
+    kinds = {changer.kind for changer in found}
+    plural = (
+        "model validators"
+        if kinds == {"model validator"}
+        else "validators and hooks"
+        if "post-init hook" in kinds
+        else "validators"
     )
+    names = ", ".join(changer.name for changer in found)
+    return f"one of the {plural} {names}", "Change that validator"
+
+
+def _changers(model_cls: type[Model], node: Any, path: list[Any]) -> list[Changer]:
+    """Read the changers from the model's `model-fields` node and the nodes around it.
+
+    A model validator can change any column, as can `model_post_init` (the
+    `model` node's `post_init`) and any validator that reads `info`, whose
+    `info.data` holds the other values. A validator that reads no `info`
+    changes only its own field. A Ferro load-skipping wrapper always takes
+    `info`, so it is read through the user's function it runs. A nested
+    model's validators see only the nested value, so none is a changer.
+    """
+    from .validators import wrapped
+
     model = model_cls.__name__
     decorators = model_cls.__pydantic_decorators__
     declared = [
@@ -245,32 +314,62 @@ def _changers(model_cls: type[Model]) -> list[tuple[str, tuple[str, ...], bool]]
         id(getattr(func, "__func__", func)): (index, f"{model}.{name}")
         for index, (name, func) in enumerate(declared)
     }
+    found: list[tuple[int, Changer]] = []
 
-    def named(function: Any) -> tuple[int, str]:
+    def named(function: Any, field: str | None) -> tuple[int, str]:
         raw = getattr(function, "__func__", function)
-        return own.get(id(raw), (len(own), getattr(raw, "__qualname__", repr(raw))))
+        if id(raw) in own:
+            return own[id(raw)]
+        user = wrapped(function)
+        written = user.function if user is not None else raw
+        name = getattr(written, "__qualname__", repr(written))
+        return len(own), name if field is None else f"{name} on {model}.{field}"
 
-    found: dict[str, tuple[int, tuple[str, ...], bool]] = {}
-    for node in path:
-        if node["type"] != "model":
-            index, name = named(node["function"]["function"])
-            mode = node["type"].removeprefix("function-")
-            found[name] = (index, _PHASES[mode], True)
-        elif node.get("post_init"):
-            found[f"{model}.{node['post_init']}"] = (len(own) + 1, ("after",), False)
-    pending: list[Any] = [model_cls.__pydantic_core_schema__]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            function = node.get("function")
-            if isinstance(function, dict) and function.get("type") == "with-info":
-                index, name = named(function["function"])
-                found.setdefault(name, (index, ("before", "after"), False))
-            pending.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            pending.extend(node)
-    ordered = sorted(found.items(), key=lambda item: (item[1][0], item[0]))
-    return [(name, phases, model) for name, (_, phases, model) in ordered]
+    for wrapper in path:
+        if wrapper["type"] != "model":
+            index, name = named(wrapper["function"]["function"], None)
+            mode = wrapper["type"].removeprefix("function-")
+            found.append((index, Changer(name, "model validator", _PHASES[mode], None)))
+        elif wrapper.get("post_init"):
+            name = f"{model}.{wrapper['post_init']}"
+            found.append(
+                (len(own) + 1, Changer(name, "post-init hook", ("after",), None))
+            )
+    for field, schema in node["fields"].items():
+        pending: list[Any] = [schema]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                if item.get("type") in _NESTED:
+                    continue
+                function = item.get("function")
+                if isinstance(function, dict) and _users(function["function"], own):
+                    user = wrapped(function["function"])
+                    reads_info = (
+                        user.takes_info
+                        if user is not None
+                        else function.get("type") == "with-info"
+                    )
+                    reach = None if reads_info else field
+                    index, name = named(function["function"], reach)
+                    changer = Changer(name, "validator", ("before", "after"), reach)
+                    found.append((index, changer))
+                pending.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                pending.extend(item)
+    found.sort(key=lambda entry: (entry[0], entry[1].name))
+    return [changer for _, changer in found]
+
+
+def _users(function: Any, own: Mapping[int, Any]) -> bool:
+    """Whether a validator function is the user's: declared on the model, wrapped by Ferro, or written outside Pydantic and Ferro."""
+    from .validators import wrapped
+
+    raw = getattr(function, "__func__", function)
+    if id(raw) in own or wrapped(function) is not None:
+        return True
+    module = getattr(raw, "__module__", None) or ""
+    return not module.startswith(("pydantic", "ferro."))
 
 
 def fields_schema(
@@ -321,28 +420,26 @@ def _same(value: Any, stored: Any) -> bool:
         return False
 
 
-def _validator(model_cls: type[Model]) -> tuple[SchemaValidator, bool]:
-    """The model's patch validator and whether it reaches unsent columns, built again when the model's schema is."""
+def _validator(model_cls: type[Model]) -> tuple[SchemaValidator, list[Changer]]:
+    """The model's patch validator and what can change a column it was not sent, built again when the model's schema is."""
     schema = model_cls.__pydantic_core_schema__
     # The class's own attribute: a subclass builds its own.
     cached = model_cls.__dict__.get(_OWN)
     if cached is None or cached[0] is not schema:
-        cached = (schema, _build(model_cls), _reaches_unsent(model_cls))
+        node, definitions, path = fields_schema(model_cls, reader=_READER, fix=_FIX)
+        found = _changers(model_cls, node, path)
+        cached = (schema, _build(model_cls, node, definitions, path, found), found)
         setattr(model_cls, _OWN, cached)
     return cached[1], cached[2]
 
 
-def _reaches_unsent(model_cls: type[Model]) -> bool:
-    """Whether anything the model's validation runs can change a column it was not sent."""
-    return bool(_changers(model_cls))
-
-
-def _build(model_cls: type[Model]) -> SchemaValidator:
-    node, definitions, path = fields_schema(
-        model_cls,
-        reader="patch()",
-        fix="patch the row by assigning its fields and saving it",
-    )
+def _build(
+    model_cls: type[Model],
+    node: Any,
+    definitions: list[Any],
+    path: list[Any],
+    found: list[Changer],
+) -> SchemaValidator:
     config = next(n.get("config") for n in path if n["type"] == "model")
     fields = SchemaValidator(
         core_schema.definitions_schema(node, definitions) if definitions else node,
@@ -354,10 +451,9 @@ def _build(model_cls: type[Model]) -> SchemaValidator:
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
         held, stored, sent, extra = info.context[_PATCH]
         if not isinstance(data, dict) or not sent <= data.keys():
-            raise ValueError(
-                "a before model validator must return the row as a dict holding "
-                "every field patch() sends"
-            )
+            # The developer's validator broke patch()'s row: never the client's.
+            missing = [name for name in order if name in sent and name not in data]
+            _refuse_broken_row(found, data, missing)
         row = dict(held)
         refusals: list[ValidationError] = []
         for name in order:
@@ -366,7 +462,7 @@ def _build(model_cls: type[Model]) -> SchemaValidator:
                 # or changed the held copy of its stored one in place.
                 if name not in data or _same(data[name], stored.get(name, _ABSENT)):
                     continue
-                _refuse_carried(model_cls, name, "before")
+                _refuse_carried(model_cls, found, name, "before")
             try:
                 row, _, _ = fields.validate_assignment(
                     row, name, data[name], context=info.context

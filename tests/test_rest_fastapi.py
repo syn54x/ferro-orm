@@ -801,6 +801,9 @@ class RestPage(Model):
     @model_validator(mode="before")
     @classmethod
     def _slug_from_title(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("title") == "drop":
+            # Breaks the row patch() hands it: the developer's bug, never the client's.
+            return {key: value for key, value in data.items() if key != "title"}
         if isinstance(data, dict) and "title" in data:
             return {**data, "slug": str(data["title"]).lower().replace(" ", "-")}
         return data
@@ -886,6 +889,21 @@ def test_a_column_a_model_validator_derives_is_a_server_error_naming_it(method, 
         "a server error rather than show them to the client in a 422. The value at "
         "slug was set by the model validator RestPage._slug_from_title. Change "
         "RestPage._slug_from_title so it gives slug a value RestPage accepts."
+    )
+
+
+# A before model validator that breaks the row patch() reads is the
+# developer's bug: patch() raises a TypeError naming it, never a 422.
+def test_a_validator_that_breaks_the_patch_row_is_a_500_naming_it():
+    app = _app(extra=_pages)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.patch("/pages/1", json={"title": "drop"})
+    assert response.status_code == 500
+    with TestClient(app) as client, pytest.raises(TypeError) as raised:
+        client.patch("/pages/1", json={"title": "drop"})
+    assert (
+        str(raised.value)
+        == "patch() cannot read the row the model validator RestPage._slug_from_title returned: it is a dict without title, and patch() needs a dict holding every field it sends. Change RestPage._slug_from_title to return the row it was given as a dict, with every field in it."
     )
 
 

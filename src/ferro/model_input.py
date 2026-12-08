@@ -380,10 +380,10 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         """Apply an update body to a fetched row through [`Model.patch`][ferro.Model.patch].
 
         Each sent field is validated once, as an assignment, in Python mode;
-        the model's cross-field rules then run once on the row it makes, and
-        an unsent column is not validated. A column a model validator
-        changes is applied with the sent ones. A `None` clears a nullable
-        column and is refused for one the model declares non-nullable. On
+        the model's cross-field rules then run once on the row it makes. A
+        column a model validator changes is applied with the sent ones. A
+        `None` clears a nullable column and is refused for one the model
+        declares non-nullable. On
         any refusal the row is left as it was. A write body builds a new row
         instead, so it refuses this call and names
         [`create_instance`][ferro.ModelInput.create_instance].
@@ -776,33 +776,52 @@ def _server_message(
     Each is put down to its source and given that source's fix: a server
     value passed to `create_instance()` (a required column nobody gave
     included), the code that built the body by keyword (the row as a whole
-    too, when the model refused it with no place), or a validator that
-    derived it from what the client sent. The stored row is never a source:
-    an update validates no stored value it leaves.
+    too, when the model refused it with no place), a validator that may
+    have derived it from what the client sent, or, where nothing could
+    have, the field's default. The stored row is never a source: an update
+    validates no stored value it leaves.
     """
-    from ._patch import changing_validators
+    from ._patch import candidates, changers, who_changed
 
     cls = type(body)
-    model = cls.dto_model.__name__
+    model_cls = cls.dto_model
+    model = model_cls.__name__
     server_keys = getattr(error, _SERVER_KEYS, frozenset())
-    sources: dict[str, list[str]] = {"server": [], "built": [], "derived": []}
+    sources: dict[str, list[str]] = {"server": [], "built": []}
+    derived: dict[str, list[str]] = {}
+    fixes: dict[str, str] = {}
+    found = None
     whole = False
     for refused in servers:
         loc = refused["loc"]
         if not loc:
-            # Only a body built in code has a refusal with no place that is not the client's.
+            # The model's rule over the whole row: the client's on a sent body, never here.
             whole = True
             continue
         key = str(loc[0])
         if body._sent is None and _sent_key(cls, body, key) is not None:
-            source = "built"
+            sources["built"].append(key)
         elif cls.dto_kind == "write" and (
             key in server_keys or refused["type"] == "missing"
         ):
-            source = "server"
+            sources["server"].append(key)
         else:
-            source = "derived"
-        sources[source].append(key)
+            if found is None:
+                found = changers(model_cls, reader=_REFUSAL_READER, fix=_REFUSAL_FIX)
+            name = _field_named(model_cls, key)
+            field = model_cls.model_fields.get(name)
+            could = candidates(found, "before", name)
+            if could or field is None:
+                who, change = who_changed(could)
+                how = f"set by {who}"
+            else:
+                factory = field.default_factory is not None
+                source = (
+                    f"{model}.{name}'s {'default_factory' if factory else 'default'}"
+                )
+                how, change = f"from {source}", f"Change {source}"
+            derived.setdefault(how, []).append(key)
+            fixes[how] = change
     parts = [
         f"{model} refused values the client did not send, so Ferro answers this as "
         f"a server error rather than show them to the client in a {client_status}."
@@ -818,18 +837,50 @@ def _server_message(
             f"body: fix the values passed to {cls.__name__}()."
         )
     if whole:
-        parts.append(
-            "The row was refused as a whole, and the code that built the body "
-            f"gave its values: fix the values passed to {cls.__name__}()."
+        if server_keys:
+            parts.append(
+                "The row was refused as a whole, and the code that built the body "
+                "and the server gave its values: fix the values passed to "
+                f"{cls.__name__}() and to {cls.__name__}.create_instance()."
+            )
+        else:
+            parts.append(
+                "The row was refused as a whole, and the code that built the body "
+                f"gave its values: fix the values passed to {cls.__name__}()."
+            )
+    for how, keys in derived.items():
+        unique = list(dict.fromkeys(keys))
+        verb = (
+            "came" if how.startswith("from ") else "were" if len(unique) > 1 else "was"
         )
-    if sources["derived"]:
-        keys = list(dict.fromkeys(sources["derived"]))
-        who, change = changing_validators(cls.dto_model, "before")
         parts.append(
-            f"{_values_at(keys)} {'were' if len(keys) > 1 else 'was'} set by {who}. "
-            f"{change} so it gives {', '.join(keys)} a value {model} accepts."
+            f"{_values_at(unique)} {verb} {how}. "
+            f"{fixes[how]} so it gives {', '.join(unique)} a value {model} accepts."
         )
     return " ".join(parts)
+
+
+_REFUSAL_READER = "A model input's server refusal"
+_REFUSAL_FIX = (
+    "declare the request body as a Pydantic class of your own and build the row "
+    "from its values with the model's constructor"
+)
+
+
+def _field_named(model_cls: type[Any], key: str) -> str:
+    """The field a refusal's key names: the key itself, or the field it is an alias of."""
+    if key in model_cls.model_fields:
+        return key
+    for name, field in model_cls.model_fields.items():
+        alias = (
+            field.validation_alias
+            if field.validation_alias is not None
+            else field.alias
+        )
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        if key in choices:
+            return name
+    return key
 
 
 def _values_at(keys: list[str]) -> str:
