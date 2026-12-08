@@ -320,7 +320,11 @@ def test_order_by_refuses_a_dotted_or_internal_name_and_lists_no_alias(name, fix
     message = str(refused.value)
     assert message.endswith(
         "On this projected query, output field names also sort: id, title."
-        + ("" if fix is None else f" A related column sorts only through a lambda: {fix}.")
+        + (
+            ""
+            if fix is None
+            else f" A related column sorts only through a lambda: {fix}."
+        )
     )
     assert "0.0" not in message
 

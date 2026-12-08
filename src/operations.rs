@@ -927,9 +927,7 @@ fn record_rows_to_parsed_data(
     for field in fields {
         let (column, path, agg, present) = match &field.source {
             ProjectedSource::Column { column, path } => (column, path, None, false),
-            ProjectedSource::Aggregate { func, column, path } => {
-                (column, path, Some(*func), false)
-            }
+            ProjectedSource::Aggregate { func, column, path } => (column, path, Some(*func), false),
             ProjectedSource::Present { column, path } => (column, path, None, true),
         };
         let codec_plan = if path.is_empty() {

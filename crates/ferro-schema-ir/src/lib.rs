@@ -1910,7 +1910,10 @@ mod tests {
         assert_eq!(present, vec![false, true, false]);
         let encoded =
             serde_json::to_value(&envelope).expect("query nested present IR must serialize");
-        assert_eq!(encoded, ir, "query nested present round-trip must not drift");
+        assert_eq!(
+            encoded, ir,
+            "query nested present round-trip must not drift"
+        );
     }
 
     #[test]
