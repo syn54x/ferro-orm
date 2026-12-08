@@ -6,12 +6,24 @@ refusal names the class line or the class field to change: a declared class
 has no lambda to edit.
 """
 
+import dataclasses
 from typing import Any, ClassVar, TypeVar
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from ferro import Field, Model, ModelInput, ModelReader, ModelUpdate, Read, fn
+from ferro import (
+    Field,
+    Model,
+    ModelInput,
+    ModelReader,
+    ModelUpdate,
+    Read,
+    Update,
+    Write,
+    create_dto,
+    fn,
+)
 
 
 class Folio(Model):
@@ -303,3 +315,23 @@ def test_a_form_itself_names_the_dto_to_declare_on_it(ask, message):
         ask()
 
     assert str(refused.value) == message
+
+
+@pytest.mark.parametrize(
+    ("form", "declaration", "line"),
+    [
+        ("ModelReader", Read(lambda folio: (folio.id,)), "id: int"),
+        ("ModelInput", Write(lambda folio: (folio.title,)), "title: str"),
+        ("ModelUpdate", Update(lambda folio: (folio.title,)), "title: str"),
+    ],
+)
+def test_a_dto_record_says_whether_a_class_declared_it(form, declaration, line):
+    scope: dict[str, Any] = {form: FORMS[form][0], "Folio": Folio}
+    exec(f"class FolioNamed({form}[Folio]):\n    {line}\n", scope)
+    made = create_dto("FolioNamed", Folio, declaration).__ferro_dto__
+
+    declared = scope["FolioNamed"].__ferro_dto__
+    assert (declared.declared, made.declared) == (True, False)
+    assert declared != made
+    assert declared == dataclasses.replace(made, declared=True)
+    assert repr(declared) == repr(made).removesuffix(")") + ", declared=True)"
