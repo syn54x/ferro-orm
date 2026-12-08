@@ -83,12 +83,32 @@ validator, a validator that receives `info` (a sent field's
 `@field_validator` reaches the unsent stored values through `info.data`,
 and can append to a stored list there), a type whose own
 `__get_pydantic_core_schema__` adds such a validator, and an overridden
-`model_post_init`. `_reaches_unsent` reads them from the whole core schema
-(any node of the path around the fields but the `model` node, the `model`
-node's `post_init`, any function node of type `with-info`), once per
-schema, cached beside the validator. A model with none of them copies and
-compares nothing: its patch returns the sent names, at no cost per column,
-which matters for a large JSON column.
+`model_post_init`. Two functions in `_patch.py` read them, because the two
+questions they answer need opposite errors:
+
+- `_copies` is a safety gate, so it over-counts. It reads the whole core
+  schema, definitions included (any node of the path around the fields but
+  the `model` node, the `model` node's `post_init`, any function node of
+  type `with-info`), once per schema, cached beside the validator. A model
+  with none of them copies and compares nothing: its patch returns the sent
+  names, at no cost per column, which matters for a large JSON column. A
+  validator that sits in a shared definition, such as a `TypeAliasType`
+  two fields use, counts too; narrowing the walk to the fields lost it once
+  and brought back the in-place change below.
+- `blame` names what could have changed a column, for a refusal's fix, so it
+  under-counts. It names only what the user declared: the model's
+  decorators, the function behind a Ferro load-skipping wrapper, an
+  overridden `model_post_init`, and on a create the column's validated
+  default. Any other function, such as the `functools.partial` Pydantic
+  runs for `Field(max_length=5)` beside an `AfterValidator`, is "a
+  validator in the model's schema", never a repr. On a patch, `blame` is
+  given the sent names: `patch()` validates only the sent fields, so a
+  column it carried is put down to a model validator, the post-init hook,
+  or a validator that reads `info` on a sent field. The carried column's
+  own validators, with or without `info`, and those of any other unsent
+  field never ran, so none is named. A server refusal is different: every
+  field of the body was validated, so the refused column's own validators
+  count there too.
 
 On any other model the validators run over a deep copy of the stored row,
 so one that changes a value in place changes the copy and never the

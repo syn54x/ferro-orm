@@ -995,8 +995,9 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
                 generated column, a retired column, a frozen field, a column
                 of a frozen model or no column of the model; or a validator
                 changed the primary key, a generated column or a frozen
-                field, or a `before` model validator returned a row without
-                a sent field. The message names the fix. Also raised when
+                field, or a `before` model validator returned something
+                other than the row as a dict holding every sent field. The
+                message names the fix. Also raised when
                 the model's Pydantic schema has a layout `patch` cannot
                 read, such as one a custom `__get_pydantic_core_schema__`
                 wraps.

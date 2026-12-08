@@ -909,7 +909,7 @@ def test_a_column_a_model_validator_derives_is_a_500_naming_it(method, path):
     assert record.getMessage() == (
         "LsPage refused values the client did not send, so Ferro answers this as a "
         "server error rather than show them to the client in a 400. The value at "
-        "slug was set by the model validator LsPage._slug_from_title. Change "
+        "slug came from the model validator LsPage._slug_from_title. Change "
         "LsPage._slug_from_title so it gives slug a value LsPage accepts."
     )
 
