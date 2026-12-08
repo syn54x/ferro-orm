@@ -4,13 +4,19 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, get_args
 
-from fastapi import FastAPI, Request
-from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ValidationError
-from starlette.routing import BaseRoute, Match
-from starlette.types import ASGIApp, Receive, Scope, Send
+
+try:
+    from fastapi import FastAPI, Request
+    from fastapi.exception_handlers import request_validation_exception_handler
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.routing import APIRoute
+    from starlette.routing import BaseRoute, Match
+    from starlette.types import ASGIApp, Receive, Scope, Send
+except ImportError as missing:
+    raise ImportError(
+        'ferro.rest.fastapi needs FastAPI. Install it with: pip install "ferro-orm[fastapi]"'
+    ) from missing
 
 from ferro.model_input import _ModelBody, _ModelBodyMeta, refused_by_model_input
 from ferro.rest._openapi import (
