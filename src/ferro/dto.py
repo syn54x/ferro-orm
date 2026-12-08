@@ -411,6 +411,7 @@ def _resolve_dto(
     declaration: Read | Write | Update,
     *,
     where: str | None = None,
+    declared_class: bool = False,
 ) -> Dto:
     """Run every check of `create_dto` and return the DTO's `Dto` record.
 
@@ -420,6 +421,9 @@ def _resolve_dto(
         declaration: The `Read`, `Write` or `Update` to check.
         where: What a refusal names as the place it was made. Defaults to
             the `__ferro_dtos__` entry, or the `create_dto(...)` call.
+        declared_class: Whether the columns are the fields of a class
+            named `where`, so a refusal names the field to remove, not the
+            lambda. Defaults to `False`.
 
     Returns:
         The DTO's record, its columns in the order the model declares them.
@@ -463,7 +467,9 @@ def _resolve_dto(
     row = _row_name(declaration.columns, model)
     listed = _listed_names(where, declaration, row)
     for column in listed:
-        _check_column(model, where, declaration, column, row)
+        _check_column(
+            model, where, declaration, column, row, declared_class=declared_class
+        )
     nested = (
         _checked_nesting(model, where, declaration.nested, row)
         if isinstance(declaration, Read) and declaration.nested is not None
@@ -567,13 +573,24 @@ def _listed_names(where: str, declaration: _Declaration, row: str) -> list[str]:
 
 
 def _check_column(
-    model: type[Model], where: str, declaration: _Declaration, name: str, row: str
+    model: type[Model],
+    where: str,
+    declaration: _Declaration,
+    name: str,
+    row: str,
+    *,
+    declared_class: bool = False,
 ) -> None:
     """Refuse one listed name its DTO's kind may not carry, naming the fix."""
     model_name = model.__name__
     kind = type(declaration).__name__
-    listed = f"{where} lists {row}.{name}"
-    drop = f"remove {row}.{name} from the {kind} lambda"
+    if declared_class:
+        listed = f"{where}.{name} reads {row}.{name}"
+        drop = leave_out = f"remove {where}.{name}"
+    else:
+        listed = f"{where} lists {row}.{name}"
+        drop = f"remove {row}.{name} from the {kind} lambda"
+        leave_out = f"leave {row}.{name} out of the Read lambda"
     relation = getattr(model, "__ferro_relations__", {}).get(name)
     if isinstance(relation, ForwardRelation) and declaration.kind == "read":
         raise TypeError(
@@ -588,17 +605,14 @@ def _check_column(
         )
     if name in model.__ferro_retired_names__:
         raise TypeError(
-            f"{listed}.{retired_clause(model, name)} "
-            f"Remove {row}.{name} from the {kind} lambda."
+            f"{listed}.{retired_clause(model, name)} {drop[:1].upper()}{drop[1:]}."
         )
     field_info = model.model_fields.get(name)
     if field_info is None:
         if relation is not None:
-            what = (
-                "a many-to-many relation"
-                if isinstance(relation, ManyToManyRelation)
-                else "a reverse relation"
-            )
+            what = _list_relation_kind(relation)
+            if declared_class:
+                raise TypeError(f"{listed}, {what}: {drop}: {_beside_owner(relation)}")
         elif name in model.model_computed_fields:
             what = "a computed field"
         elif isinstance(inspect.getattr_static(model, name, None), property):
@@ -615,7 +629,7 @@ def _check_column(
             f"{_RAILS}: {drop}, or write that class yourself."
         )
     if declaration.kind == "read":
-        _check_read_column(model, listed, field_info, name, row)
+        _check_read_column(model, listed, field_info, name, leave_out)
         return
     if name in model.__ferro_generated__:
         raise TypeError(
@@ -643,10 +657,9 @@ def _check_column(
 
 
 def _check_read_column(
-    model: type[Model], listed: str, field_info: FieldInfo, name: str, row: str
+    model: type[Model], listed: str, field_info: FieldInfo, name: str, leave_out: str
 ) -> None:
     """Refuse a column a reader cannot send as the model would, naming the fix."""
-    leave_out = f"leave {row}.{name} out of the Read lambda"
     if secret_class_from_annotation(field_info.annotation) is not None:
         raise TypeError(
             f"{listed}, a secret column, which a reader would send as stars or "
@@ -694,6 +707,21 @@ def _target_name(relation: Any) -> str:
     if isinstance(to, type):
         return to.__name__
     return str(getattr(to, "__forward_arg__", to))
+
+
+def _list_relation_kind(relation: Any) -> str:
+    """`a many-to-many relation` or `a reverse relation`: a list of related rows."""
+    if isinstance(relation, ManyToManyRelation):
+        return "a many-to-many relation"
+    return "a reverse relation"
+
+
+def _beside_owner(relation: Any) -> str:
+    """Why a list of related rows is no field of a reader, and where to read them."""
+    return (
+        "a list of related rows is not loaded beside its owner; read those rows "
+        f"through a reader of {_target_name(relation)}"
+    )
 
 
 def _flat_reads(related: type[Model]) -> list[str]:
@@ -793,15 +821,9 @@ def _checked_nesting(
         relation = relations.get(name)
         nests = f"{where} nests {row}.{name}"
         if isinstance(relation, (ReverseRelation, ManyToManyRelation)):
-            kind = (
-                "many-to-many relation"
-                if isinstance(relation, ManyToManyRelation)
-                else "reverse relation"
-            )
             raise TypeError(
-                f"{nests}, a {kind}: leave {row}.{name} out of nested=: a list "
-                "of related rows is not loaded beside its owner; read those "
-                f"rows through a reader of {_target_name(relation)}"
+                f"{nests}, {_list_relation_kind(relation)}: leave {row}.{name} out "
+                f"of nested=: {_beside_owner(relation)}"
             )
         if not isinstance(relation, ForwardRelation):
             fix = (
