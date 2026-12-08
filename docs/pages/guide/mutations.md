@@ -425,6 +425,8 @@ The `UPDATE` sets only `name` and `views`.
 
 `patch()` validates only the fields you send, so a row saved before a rule was tightened can still be patched as long as the patch leaves that column alone. When a cross-field rule such as a `@model_validator` refuses the result, the error reports only the mapping you sent as its input, never the stored row, so a route that returns `error.errors()` sends the client no column it did not send.
 
+If a validator changes a column you did not send, such as a `@model_validator` that sets `slug` from `title`, that change is part of the patch. `patch()` returns the column with the names you sent, so `save(only=...)` writes it beside them. A validator that changes the primary key, a generated column or a frozen field is refused with a `TypeError` naming it, because `patch()` never writes those columns.
+
 ## Batch updates and deletes
 
 `update(**values)` and `delete()` on a query change every matching row in one statement, without loading instances. Each returns the number of rows it changed:

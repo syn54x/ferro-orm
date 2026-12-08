@@ -367,11 +367,12 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
         return self._validated(lambda: model.model_validate(merged))
 
     def update_instance(self, row: M) -> frozenset[str]:
-        """Apply an update body to a fetched row, as `row.patch(body.as_builtins())`.
+        """Apply an update body to a fetched row through [`Model.patch`][ferro.Model.patch].
 
         Each sent field is validated once, as an assignment, in Python mode;
         the model's cross-field rules then run once on the row it makes, and
-        an unsent column is never validated. A `None` clears a nullable
+        an unsent column is not validated. A column a model validator
+        changes is applied with the sent ones. A `None` clears a nullable
         column and is refused for one the model declares non-nullable. On
         any refusal the row is left as it was. A write body builds a new row
         instead, so it refuses this call and names
@@ -383,15 +384,17 @@ class _ModelBody(Mapping[str, Any], Generic[M], metaclass=_ModelBodyMeta):
 
         Returns:
             The names of the fields the client sent, an aliased key under its
-                field's name, fit to pass as `row.save(only=...)`; an empty set
-                for an empty body.
+                field's name, and of any column a validator changed, fit
+                to pass as `row.save(only=...)`; an empty set for an empty body.
 
         Raises:
             ValidationError: The model refused a value. It is the error
                 [`Model.patch`][ferro.Model.patch] raises, with a note naming
                 the framework hook that answers it.
             TypeError: The body is a write body, `row` is not a row of the
-                DTO's model, or `patch` refused a sent name.
+                DTO's model, `patch` refused a sent name, or a validator
+                changed a column `patch` never writes (the primary key, a
+                generated column or a frozen field).
         """
         cls = type(self)
         if cls.dto_kind == "write":
@@ -504,13 +507,15 @@ def _model_fields(
     model: type[Model],
 ) -> tuple[dict[str, Any], dict[str, core_schema.CoreSchema]]:
     """The model's core schema of each field, and the definitions they may refer to."""
-    node: Any = model.__pydantic_core_schema__
-    definitions: dict[str, core_schema.CoreSchema] = {}
-    while node["type"] != "model-fields":
-        if node["type"] == "definitions":
-            definitions.update((d["ref"], d) for d in node["definitions"])
-        node = node["schema"]
-    return node["fields"], definitions
+    from ._patch import fields_schema
+
+    node, definitions, _ = fields_schema(
+        model,
+        reader="A model input's JSON schema",
+        fix="declare the request body as a Pydantic class of your own and pass "
+        "its fields to the model",
+    )
+    return node["fields"], {d["ref"]: d for d in definitions}
 
 
 def _referenced(
