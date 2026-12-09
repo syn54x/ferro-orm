@@ -644,7 +644,7 @@ def columns_before_relations(path: Path) -> list[Violation]:
     return sorted(violations, key=lambda violation: violation.line)
 
 
-_TAB = re.compile(r'^(?P<indent>[ \t]*)===[!+]? "(?P<label>[^"]*)"')
+_TAB = re.compile(r'^(?P<indent>[ \t]*)===(?P<mark>[!+]{0,2}) "(?P<label>[^"]*)"')
 _EMBEDDED_SCRIPT = re.compile(r'--8<-- "docs/examples/(?P<script>[A-Za-z0-9_]+)\.py:')
 _DIALECT_LABELS = {"sqlite": ("SQL", "SQLite"), "postgres": ("PostgreSQL",)}
 _SQL_TAB_FIX = (
@@ -661,7 +661,8 @@ def _tab_group(
     Returns ``(label, first, last)``, 1-based lines of the group's first tab
     label and its last content line, or ``None`` when the fence is in no tab.
     A group is the run of ``=== "…"`` tabs at one indentation with only blank
-    lines and their indented content between them.
+    lines and their indented content between them; a ``===! "…"`` tab starts
+    a new group, as it does on the rendered page.
     """
     indent = len(fence_indent) - 4
     if indent < 0:
@@ -681,8 +682,11 @@ def _tab_group(
     label = tab(above) if above > 0 else None
     if label is None:
         return None
+    def starts_group(number: int) -> bool:
+        return "!" in tab(number)["mark"]
+
     first = above
-    while True:
+    while not starts_group(first):
         previous = first - 1
         while previous > 0 and (
             not lines[previous - 1].strip() or depth(previous) > indent
@@ -694,7 +698,9 @@ def _tab_group(
             break
     last = fence_line
     while last < len(lines) and (
-        not lines[last].strip() or depth(last + 1) > indent or tab(last + 1)
+        not lines[last].strip()
+        or depth(last + 1) > indent
+        or (tab(last + 1) and not starts_group(last + 1))
     ):
         last += 1
     return label["label"], first, last
