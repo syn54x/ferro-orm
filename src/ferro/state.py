@@ -227,7 +227,8 @@ def resolve_transaction_scope(
 
     Raises:
         ValueError: `using` conflicts with the session's connection.
-        RuntimeError: There is no route, or the session is closed.
+        RuntimeError: There is no route, the session is closed, or the call's
+            session is not the session of the open transaction.
     """
     parent_tx_id = _CURRENT_TRANSACTION.get()
     tx_connection = _CURRENT_TRANSACTION_CONNECTION.get()

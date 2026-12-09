@@ -304,9 +304,7 @@ def evict_instance(
 
     Raises:
         RuntimeError: No session, `using=` or transaction gives the call a
-            database route, or the call's session is not the session of an
-            open transaction. See
-            [Sessions inside a transaction](../guide/transactions.md#sessions-inside-a-transaction).
+            database route.
 
     Examples:
         ```python {test=run prelude=reference}
@@ -359,7 +357,9 @@ async def transaction(
 
     Raises:
         RuntimeError: No session, `using=` or transaction gives the call a
-            database route.
+            database route, or the call's session is not the session of an
+            open transaction. See
+            [Sessions inside a transaction](../guide/transactions.md#sessions-inside-a-transaction).
 
     Examples:
         A failure inside the block rolls back every write in it:
