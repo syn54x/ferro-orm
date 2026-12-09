@@ -31,11 +31,13 @@ class Slot(Model):
 
 
 async def load_for_patch(tx, postgres: bool, pk: int) -> Slot:
+    if postgres:
+        await tx.fetch_one('SELECT 1 AS locked FROM "slot" WHERE "id" = $1 FOR UPDATE', pk)
     return await Slot.get(pk)
 
 
 def open_for_patch():
-    return transaction()
+    return transaction(immediate=True)
 
 
 @pytest.mark.asyncio
