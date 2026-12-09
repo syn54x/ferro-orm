@@ -676,15 +676,15 @@ def _tab_group(
         match = _TAB.match(lines[number - 1])
         return match if match and len(match["indent"]) == indent else None
 
+    def starts_group(number: int) -> bool:
+        return "!" in tab(number)["mark"]
+
     above = fence_line - 1
     while above > 0 and (not lines[above - 1].strip() or depth(above) > indent):
         above -= 1
     label = tab(above) if above > 0 else None
     if label is None:
         return None
-    def starts_group(number: int) -> bool:
-        return "!" in tab(number)["mark"]
-
     first = above
     while not starts_group(first):
         previous = first - 1

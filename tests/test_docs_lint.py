@@ -166,9 +166,7 @@ def test_generated_sql_not_tabbed_beside_its_example_fails_the_lint(
             id="python-sqlite-postgresql",
         ),
         pytest.param(
-            _PYTHON_TAB.format(script="x.py", region="query").replace(
-                "===", "===!", 1
-            )
+            _PYTHON_TAB.format(script="x.py", region="query").replace("===", "===!", 1)
             + _sql_tab("SQL", "x.py:query (sqlite)"),
             id="group-opened-with-a-new-group-marker",
         ),
