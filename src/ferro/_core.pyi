@@ -673,6 +673,7 @@ async def fetch_filtered(
     hop_classes: dict[str, type] | None = None,
     *,
     secret_values: Iterable[object] = ...,
+    for_update: bool = False,
 ) -> list[Any]: ...
 async def count_filtered(
     name: str,
@@ -736,6 +737,7 @@ async def render_fetch(
     hop_classes: dict[str, type] | None = None,
     *,
     secret_values: Iterable[object] = ...,
+    for_update: bool = False,
 ) -> RenderedParts: ...
 async def render_count(
     name: str,

@@ -24,9 +24,9 @@ use ferro_schema_ir::{Materialization, QueryIrPayload, QueryJoinHop, QueryValueE
 use pyo3::prelude::*;
 use sea_query::extension::postgres::PgExpr;
 use sea_query::{
-    Alias, Condition, Expr, Iden, InsertStatement, JoinType, NullOrdering, OnConflict, Order,
-    PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, SqliteQueryBuilder, UpdateStatement,
-    Value as SeaValue,
+    Alias, Condition, Expr, Iden, InsertStatement, JoinType, LockType, NullOrdering, OnConflict,
+    Order, PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, SqliteQueryBuilder,
+    UpdateStatement, Value as SeaValue,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -2196,6 +2196,7 @@ pub fn begin_transaction(
 
             let mut handle = TransactionHandle::nested(conn, savepoint_name, connection_name);
             handle.settings_version = opened_version;
+            handle.immediate = parent.immediate;
             tx_insert(r.session_id.as_deref(), tx_id.clone(), handle)?;
         } else {
             let (connection_name, engine, _, _) = route_engine(r)?;
@@ -2226,7 +2227,9 @@ pub fn begin_transaction(
                         .begin_transaction_connection_with(true)
                         .await
                         .map_err(|e| crate::errors::map_db_error("Failed to BEGIN IMMEDIATE", e))?;
-                    TransactionHandle::root(conn, connection_name)
+                    let mut handle = TransactionHandle::root(conn, connection_name);
+                    handle.immediate = true;
+                    handle
                 }
                 None => {
                     let conn = begin_transaction_with_settings(
@@ -3526,6 +3529,38 @@ fn fetch_request(
     ))
 }
 
+/// Refuse a locked fetch the route cannot hold a lock for, before any
+/// statement is sent.
+///
+/// A row lock lasts until its transaction ends, so outside one it would end
+/// with the statement. SQLite has no row locks: the lock is the write lock a
+/// root opened with `BEGIN IMMEDIATE` holds, which a savepoint shares.
+///
+/// # Errors
+/// `PyRuntimeError` naming the fix: `async with transaction():` outside a
+/// transaction, `transaction(immediate=True)` under a deferred SQLite root.
+fn refuse_unlockable_route(route: &crate::state::RouteHandle, backend: Dialect) -> PyResult<()> {
+    let Some(tx_id) = route.tx_id.as_deref() else {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "for_update() locks the rows a fetch returns until its transaction ends, \
+             and this fetch runs outside any transaction, where the lock would end \
+             with the statement. Fetch inside `async with transaction():`.",
+        ));
+    };
+    if matches!(backend, Dialect::Sqlite)
+        && !tx_get(route.session_id.as_deref(), tx_id)?.is_some_and(|tx| tx.immediate)
+    {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "for_update() on SQLite locks through the database write lock that \
+             `transaction(immediate=True)` takes when it begins, and this \
+             transaction began without it, so another transaction could write the \
+             rows first. Open the transaction with \
+             `async with transaction(immediate=True):`.",
+        ));
+    }
+    Ok(())
+}
+
 /// A fetch's statement, and what decoding its rows needs.
 struct BuiltFetch {
     statement: BuiltStatement,
@@ -3545,11 +3580,13 @@ struct BuiltFetch {
 /// `PyRuntimeError` for an unregistered model or a failed catalog probe;
 /// `PyValueError` for a relation path, order key or paging bound the plan
 /// cannot render.
+#[allow(clippy::too_many_arguments)]
 async fn build_fetch(
     plan: &mut QueryPlan,
     name: &str,
     include_paths: Option<&[Vec<QueryJoinHop>]>,
     projected: Option<&[ProjectedField]>,
+    for_update: bool,
     engine: &EngineHandle,
     exec: Executor<'_>,
     backend: Dialect,
@@ -3712,6 +3749,13 @@ async fn build_fetch(
         if let Some(offset) = offset {
             select.offset(offset);
         }
+        // Only the root's rows are locked: `include()` renders a LEFT JOIN,
+        // and Postgres refuses a bare FOR UPDATE on the nullable side of an
+        // outer join. SQLite has no row locks; its lock is the write lock
+        // `BEGIN IMMEDIATE` took (see `refuse_unlockable_route`).
+        if for_update && matches!(backend, Dialect::Postgres) {
+            select.lock_with_tables(LockType::Update, [Alias::new(&table_name)]);
+        }
         let (sql, values) = sea_query_build_for_backend!(select, backend);
         BuiltStatement::from_sea(sql, &values)
     };
@@ -3742,14 +3786,21 @@ async fn build_fetch(
 ///     hop_classes (dict[str, type] | None): Included hop model classes keyed
 ///         by physical table name, for an `instances` plan. Required for an
 ///         instances plan, forbidden otherwise.
+///     for_update (bool): Lock the root's rows until the transaction ends:
+///         `FOR UPDATE OF` the root table on Postgres, nothing on SQLite,
+///         whose lock is an immediate root's write lock. Refused outside a
+///         transaction, and on SQLite under a root opened without
+///         `BEGIN IMMEDIATE` (see [`refuse_unlockable_route`]).
 ///
 /// Returns:
 ///     list[PyAny]: Hydrated model instances (loaded when included), or
 ///     projected records.
 #[pyfunction]
 #[pyo3(signature = (
-    cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None
+    cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
+    for_update=false
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_filtered<'py>(
     py: Python<'py>,
     cls: Bound<'py, PyAny>,
@@ -3758,6 +3809,7 @@ pub fn fetch_filtered<'py>(
     record_cls: Option<Bound<'py, PyAny>>,
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
+    for_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
@@ -3775,6 +3827,9 @@ pub fn fetch_filtered<'py>(
     let operation = async move {
         let r = route.get();
         let (connection_name, engine, tx_conn, backend) = route_engine(r)?;
+        if for_update {
+            refuse_unlockable_route(r, backend)?;
+        }
         let session_id = r.session_id.clone();
 
         let scope = OperationScope::open(
@@ -3799,6 +3854,7 @@ pub fn fetch_filtered<'py>(
                 &name,
                 include_paths.as_deref(),
                 projected.as_deref(),
+                for_update,
                 &engine,
                 exec,
                 backend,
@@ -4840,17 +4896,22 @@ macro_rules! render_on_route {
 ///     hop_classes (dict[str, type] | None): As for `fetch_filtered`.
 ///     secret_values (Iterable[object]): The secret-typed literals the query
 ///         compiled with, masked in the answer.
+///     for_update (bool): As for `fetch_filtered`; rendering sends nothing,
+///         so it needs no transaction.
 ///
 /// Returns:
 ///     tuple[str, tuple, tuple[bool, ...], str]: The SQL, the parameters
 ///     (`None` where masked), the mask and the dialect.
 ///
 /// # Errors
-/// The errors `fetch_filtered` raises before it sends.
+/// The errors `fetch_filtered` raises before it sends, but for a lock's
+/// refusal of its transaction.
 #[pyfunction]
 #[pyo3(signature = (
-    cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None
+    cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
+    for_update=false
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn render_fetch<'py>(
     py: Python<'py>,
     cls: Bound<'py, PyAny>,
@@ -4859,6 +4920,7 @@ pub fn render_fetch<'py>(
     record_cls: Option<Bound<'py, PyAny>>,
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
+    for_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
@@ -4871,6 +4933,7 @@ pub fn render_fetch<'py>(
                 &name,
                 request.include_paths.as_deref(),
                 request.projected.as_deref(),
+                for_update,
                 engine,
                 exec,
                 backend,

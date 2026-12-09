@@ -679,6 +679,7 @@ class Query(Generic[T]):
         self._before: tuple[Any, ...] | None = None
         self._m2m_context: M2mContext | None = None
         self._m2m_label = ""  # "post.tags": names the relation in refusals
+        self._for_update = False
         # Relation paths that must render a join, insertion-ordered (full path
         # tuple -> registered join_type). Populated by where()/order_by()
         # traversal ("inner") and by the explicit join()/left_join() chainers
@@ -816,8 +817,8 @@ class Query(Generic[T]):
         Raises:
             AttributeError: A selector names a column the model does not have.
             TypeError: The selectors mix a lambda with column names, select a
-                relation or a comparison instead of a field, or nest a dict
-                and a tuple.
+                relation or a comparison instead of a field, nest a dict
+                and a tuple, or follow `for_update()`.
             ValueError: The selection is empty, two fields share an output
                 name, a string names a related column, or the query already
                 has an `include()`.
@@ -842,6 +843,7 @@ class Query(Generic[T]):
         """
         if not selectors:
             return self._clone()
+        self._refuse_lock("select(...)")
         row = _row_name(selectors[0], self.model_cls)
         if self._includes:
             raise ValueError(
@@ -1119,6 +1121,53 @@ class Query(Generic[T]):
         new._limit = value
         return new
 
+    def for_update(self) -> Self:
+        """Lock the rows the query returns until the transaction ends.
+
+        Another transaction that locks the same rows waits until this one
+        ends, then reads what it stored, so a read, a check and a write on a
+        row are atomic. On Postgres the fetch ends in `FOR UPDATE OF` the
+        queried table, so rows `include()` loads and tables `where()` or
+        `join()` reach stay unlocked. SQLite has no row locks: there the
+        lock is the write lock `transaction(immediate=True)` takes when it
+        begins. See [Locking a row](../guide/transactions.md#locking-a-row-for_update).
+
+        Returns:
+            A new query that locks its rows when awaited with
+                [`all`][ferro.query.builder.Query.all] or
+                [`first`][ferro.query.builder.Query.first].
+
+        Raises:
+            TypeError: The query is a projection, an aggregate or a model
+                reader's (raised here), or is later awaited with `count()`,
+                `exists()`, `update()` or `delete()`, or projected with
+                `select(...)`: none returns a model instance to save.
+            RuntimeError: Awaited outside a transaction, or on SQLite in a
+                transaction not opened with `transaction(immediate=True)`.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from ferro import transaction
+
+            async with transaction(immediate=True):
+                post = await Post.where(lambda post: post.id == 2).for_update().first()
+                post.views += 1
+                await post.save(only={"views"})
+            ```
+        """
+        new = self._clone()
+        new._for_update = True
+        return new
+
+    def _refuse_lock(self, verb: str) -> None:
+        """Refuse `verb` on a locked query: it returns no model instance to save."""
+        if self._for_update:
+            raise TypeError(
+                f"{verb} cannot take a row lock: it returns no "
+                f"{self.model_cls.__name__} instance to save. Drop for_update(), "
+                "or fetch the rows with first() or all() and save each one."
+            )
+
     def offset(self, value: int) -> Self:
         """Skip the first `value` rows.
 
@@ -1377,6 +1426,7 @@ class Query(Generic[T]):
             route,
             hop_classes=compiled.hop_classes,
             secret_values=compiled.secret_values,
+            for_update=self._for_update,
         )
         if self._before is not None:
             rows.reverse()
@@ -1392,6 +1442,10 @@ class Query(Generic[T]):
         Returns:
             The number of matching rows.
 
+        Raises:
+            TypeError: The query has `for_update()`; a count returns no
+                instance to save.
+
         Examples:
             ```python {test=run prelude=reference}
             assert await Post.where(lambda post: post.views > 900).count() == 2
@@ -1401,6 +1455,7 @@ class Query(Generic[T]):
 
     async def _count(self, operation: Literal["count", "exists"]) -> int:
         """Count the matching rows, naming the statement-log records `operation`."""
+        self._refuse_lock(f"{operation}()")
         compiled = compile_query(self, "count")
         route = await self._transaction_or_using()
         return await send(count_filtered, render_count)(
@@ -1440,7 +1495,8 @@ class Query(Generic[T]):
 
         Raises:
             TypeError: Both forms are given, the recipe is not callable or
-                does not return a dict, or a keyword value is not a literal.
+                does not return a dict, a keyword value is not a literal, or
+                the query has `for_update()`.
             ValueError: The recipe assigns nothing, the query has a
                 `limit()`, `offset()`, `after()` or `before()`, or it reaches
                 into a related model.
@@ -1461,6 +1517,7 @@ class Query(Generic[T]):
             assert [post.views for post in posts] == [1844, 953]
             ```
         """
+        self._refuse_lock("update()")
         if recipe is not None and fields:
             raise TypeError(
                 "update() accepts either a recipe callable or keyword "
@@ -1508,6 +1565,8 @@ class Query(Generic[T]):
                 `before()`, or reaches into a related model through
                 `where()`, `join()` or `left_join()`. Filter on the model's own columns instead,
                 such as the foreign key column `author_id`.
+            TypeError: The query has `for_update()`; a delete returns no
+                instance to save.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -1515,6 +1574,7 @@ class Query(Generic[T]):
             assert deleted == 1
             ```
         """
+        self._refuse_lock("delete()")
         compiled = compile_query(self, "delete")
         route = await self._transaction_or_using()
         return await send(delete_filtered, render_delete)(
@@ -1530,6 +1590,10 @@ class Query(Generic[T]):
 
         Returns:
             `True` when at least one row matches, otherwise `False`.
+
+        Raises:
+            TypeError: The query has `for_update()`; an existence test
+                returns no instance to save.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -2216,6 +2280,23 @@ class ProjectedQuery(Query[T]):
             "projection changes the result type mid-chain. Name every "
             "projected column in one select() call, or start a new query "
             "from the model."
+        )
+
+    def for_update(self: Never) -> NoReturn:  # type: ignore[override]
+        """Refuse `for_update()`: a record is not a model instance that can be saved.
+
+        A type checker reports the call as an error too.
+
+        Raises:
+            TypeError: Always. Drop `for_update()`, or lock the model's own
+                rows with a query without `select(...)`.
+        """
+        name = self.model_cls.__name__
+        raise TypeError(
+            "for_update() cannot lock the rows of a projection, an aggregate or "
+            "a model reader: each returns records, not instances that can be "
+            f"saved. Drop for_update(), or lock {name}'s own rows with "
+            f"{name}.where(...).for_update()."
         )
 
     def include(self: Never, selector: Any) -> NoReturn:  # type: ignore[override]
