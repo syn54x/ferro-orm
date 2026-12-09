@@ -1139,9 +1139,9 @@ class Query(Generic[T]):
 
         Raises:
             TypeError: The query is a projection, an aggregate or a model
-                reader's (raised here), or is later awaited with `count()`,
-                `exists()`, `update()` or `delete()`, or projected with
-                `select(...)`: none returns a model instance to save.
+                reader's. A locked query also refuses `count()`, `exists()`,
+                `update()`, `delete()` and `select(...)`, since none returns
+                a model instance to save.
             RuntimeError: Awaited outside a transaction, or on SQLite in a
                 transaction not opened with `transaction(immediate=True)`.
 

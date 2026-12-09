@@ -1695,6 +1695,9 @@ class ModelConnection[M: Model]:
 
         Raises:
             ModelDoesNotExist: No row has that key.
+            RuntimeError: `for_update` is set outside a transaction, or on
+                SQLite in a transaction not opened with
+                `transaction(immediate=True)`.
         """
         instance = await self.get_or_none(pk, for_update=for_update)
         if instance is None:
@@ -1714,7 +1717,9 @@ class ModelConnection[M: Model]:
             The record whose primary key is `pk`, or `None`.
 
         Raises:
-            RuntimeError: The model declares no primary key.
+            RuntimeError: The model declares no primary key, or `for_update`
+                is set outside a transaction, or on SQLite in a transaction
+                not opened with `transaction(immediate=True)`.
         """
         pk_field_name = self.model_cls.__ferro_pk__
         if pk_field_name is None:
