@@ -6,15 +6,15 @@ description: "Insert, update and delete rows with create(), save(), batch update
 
 This guide shows how to insert, update and delete rows: `create()`, `save()`, batch `update()` and `delete()`, and the insert-or-update helpers.
 
-Every call runs inside a session. Connect, open one, and create a customer:
+Every call runs inside a session. Connect, open one, and create a customer.
 
-```python
---8<-- "docs/examples/mutations.py:session"
-```
+`create()` sends the one `INSERT` in the SQLite and PostgreSQL tabs, which asks for the new `id` back with `RETURNING`. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-`create()` returns the saved instance, with the primary key the database assigned and `plan` filled from its default. The blocks below run inside this session; see [Sessions](connections.md#sessions).
+=== "Python"
 
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs. `create()` sends one `INSERT`, which asks for the new `id` back with `RETURNING`. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:session"
+    ```
 
 === "SQLite"
 
@@ -33,6 +33,10 @@ Every example on this page is followed by the SQL it sends, captured from Ferro 
     VALUES ($1, $2, $3, $4, CAST($5 AS timestamptz))
     RETURNING "id";
     ```
+
+`create()` returns the saved instance, with the primary key the database assigned and `plan` filled from its default. The blocks below run inside this session; see [Sessions](connections.md#sessions).
+
+Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs.
 
 The examples use one model, a customer with a unique email:
 
@@ -61,15 +65,15 @@ Ferro has four ways to write a row, and each does only what its name says:
 
 ## Creating rows
 
-`create()` validates the fields, inserts the row and returns the saved instance. `bulk_create()` inserts a list of instances and returns how many it inserted:
+`create()` validates the fields, inserts the row and returns the saved instance. `bulk_create()` inserts a list of instances and returns how many it inserted.
 
-```python
---8<-- "docs/examples/mutations.py:create"
-```
+`create()`, `bulk_create()` and `count()` send the statements in the SQLite and PostgreSQL tabs. The single-row insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The table now holds four customers. Fields you leave out take their defaults, so Carol's `plan` is `"free"`.
+=== "Python"
 
-`create()`, `bulk_create()` and `count()` send these statements. The single-row insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:create"
+    ```
 
 === "SQLite"
 
@@ -103,6 +107,8 @@ The table now holds four customers. Fields you leave out take their defaults, so
     WHERE TRUE;
     ```
 
+The table now holds four customers. Fields you leave out take their defaults, so Carol's `plan` is `"free"`.
+
 `bulk_create()` sends one multi-row `INSERT` with no `RETURNING`, which is why it writes no IDs back.
 
 To create a row with a foreign key, see [Relationships](relationships.md). Pydantic validates each instance when it is built, so invalid data raises before Ferro sends anything to the database.
@@ -110,53 +116,51 @@ To create a row with a foreign key, see [Relationships](relationships.md). Pydan
 A batch can be any size. SQLite binds at most 32,766 parameters in one statement and PostgreSQL 65,535, so Ferro splits a large batch across as many `INSERT` statements as the database needs. The batch stays atomic: inside a [`transaction()`](transactions.md) block the transaction is the boundary, and outside one, a failing row (a unique violation late in the batch, say) leaves none of the batch inserted.
 
 !!! note "`bulk_create()` skips the identity map"
-    For speed, `bulk_create()` sends the instances straight to the database. It does not register them in the session's [identity map](../concepts/identity-map.md) and does not write generated IDs back onto them. Query the rows again when you need tracked instances:
+    For speed, `bulk_create()` sends the instances straight to the database. It does not register them in the session's [identity map](../concepts/identity-map.md) and does not write generated IDs back onto them. Query the rows again when you need tracked instances. The batch and the lookup send the statements in the SQLite and PostgreSQL tabs; PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+
+    === "Python"
+
+        ```python
+        --8<-- "docs/examples/mutations.py:bulk-identity"
+        ```
+
+    === "SQLite"
+
+        ```sql
+        -- mutations.py:bulk-identity (sqlite)
+        INSERT INTO "customer" ("email", "name", "plan", "views", "updated_at")
+        VALUES (?, ?, ?, ?, ?);
+
+        SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+        FROM "customer"
+        WHERE "customer"."email" = ?
+        LIMIT ?;
+        ```
+
+    === "PostgreSQL"
+
+        ```sql
+        -- mutations.py:bulk-identity (postgres)
+        INSERT INTO "customer" ("email", "name", "plan", "views", "updated_at")
+        VALUES ($1, $2, $3, $4, CAST($5 AS timestamptz));
+
+        SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+        FROM "customer"
+        WHERE "customer"."email" = $1
+        LIMIT $2;
+        ```
+
+    The instance passed to `bulk_create()` still has `id = None`; the one loaded back has the database's ID, `5`. The batch's `INSERT` returns no `id` on either database.
+
+`create()` always inserts. A duplicate primary key or unique value raises `UniqueViolationError` and leaves the existing row as it was.
+
+The refused insert and the lookup send the statements in the SQLite and PostgreSQL tabs. Each `INSERT` asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+
+=== "Python"
 
     ```python
-    --8<-- "docs/examples/mutations.py:bulk-identity"
+    --8<-- "docs/examples/mutations.py:create-strict"
     ```
-
-    The instance passed to `bulk_create()` still has `id = None`; the one loaded back has the database's ID, `5`.
-
-The batch and the lookup in that note send these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
-
-=== "SQLite"
-
-    ```sql
-    -- mutations.py:bulk-identity (sqlite)
-    INSERT INTO "customer" ("email", "name", "plan", "views", "updated_at")
-    VALUES (?, ?, ?, ?, ?);
-
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-    FROM "customer"
-    WHERE "customer"."email" = ?
-    LIMIT ?;
-    ```
-
-=== "PostgreSQL"
-
-    ```sql
-    -- mutations.py:bulk-identity (postgres)
-    INSERT INTO "customer" ("email", "name", "plan", "views", "updated_at")
-    VALUES ($1, $2, $3, $4, CAST($5 AS timestamptz));
-
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-    FROM "customer"
-    WHERE "customer"."email" = $1
-    LIMIT $2;
-    ```
-
-The batch's `INSERT` returns no `id` on either database.
-
-`create()` always inserts. A duplicate primary key or unique value raises `UniqueViolationError` and leaves the existing row as it was:
-
-```python
---8<-- "docs/examples/mutations.py:create-strict"
-```
-
-Alice's row still holds the name `"Alice"`. Use [`upsert()`](#upsert) when you want insert-or-update instead.
-
-The refused insert and the lookup send these statements. Each `INSERT` asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
 === "SQLite"
 
@@ -186,19 +190,21 @@ The refused insert and the lookup send these statements. Each `INSERT` asks for 
     LIMIT $2;
     ```
 
+Alice's row still holds the name `"Alice"`. Use [`upsert()`](#upsert) when you want insert-or-update instead.
+
 The database refused the `INSERT`; `UniqueViolationError` carries its report.
 
 ## Saving: insert or update
 
-An instance is either **transient** (built with `Customer(...)` and never saved) or **persisted** (loaded from the database, or saved). `save()` reads that state: it inserts a transient instance and updates a persisted one by primary key:
+An instance is either **transient** (built with `Customer(...)` and never saved) or **persisted** (loaded from the database, or saved). `save()` reads that state: it inserts a transient instance and updates a persisted one by primary key.
 
-```python
---8<-- "docs/examples/mutations.py:save-insert-update"
-```
+The two saves and the count send the statements in the SQLite and PostgreSQL tabs. The insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The first `save()` inserted Frank and set his `id`; the second updated the same row, so there is still one Frank. A transient instance with a duplicate primary key or unique value raises `UniqueViolationError`, as `create()` does.
+=== "Python"
 
-The two saves and the count send these statements. The insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:save-insert-update"
+    ```
 
 === "SQLite"
 
@@ -234,17 +240,19 @@ The two saves and the count send these statements. The insert asks for the new `
     WHERE "customer"."name" = $1;
     ```
 
+The first `save()` inserted Frank and set his `id`; the second updated the same row, so there is still one Frank. A transient instance with a duplicate primary key or unique value raises `UniqueViolationError`, as `create()` does.
+
 The second `save()` wrote every column, by primary key.
 
-If the row behind a persisted instance is gone (another writer deleted it, or you changed the primary key before saving), the update matches nothing. `save()` then raises `ModelDoesNotExist` instead of inserting the row again:
+If the row behind a persisted instance is gone (another writer deleted it, or you changed the primary key before saving), the update matches nothing. `save()` then raises `ModelDoesNotExist` instead of inserting the row again.
 
-```python
---8<-- "docs/examples/mutations.py:save-missing"
-```
+The batch delete and the save send the statements in the SQLite and PostgreSQL tabs. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-Frank stays deleted. `instance.delete()` makes an instance transient again, so a later `save()` on it inserts a new row.
+=== "Python"
 
-The batch delete and the save send these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:save-missing"
+    ```
 
 === "SQLite"
 
@@ -272,6 +280,8 @@ The batch delete and the save send these statements. PostgreSQL also casts the `
     WHERE "id" = $6;
     ```
 
+Frank stays deleted. `instance.delete()` makes an instance transient again, so a later `save()` on it inserts a new row.
+
 The `UPDATE` matched no row, so `save()` raised instead of sending an `INSERT`.
 
 !!! note "Copies share persistence state"
@@ -279,15 +289,15 @@ The `UPDATE` matched no row, so `save()` raised instead of sending an `INSERT`.
 
 ### Partial updates with `only=` and `exclude=`
 
-`save(only=...)` writes only the columns you name and leaves the rest of the row alone:
+`save(only=...)` writes only the columns you name and leaves the rest of the row alone.
 
-```python
---8<-- "docs/examples/mutations.py:save-only"
-```
+The fetch, the partial save and the refresh send the statements in the SQLite and PostgreSQL tabs. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The row kept `plan = "pro"`, while the instance still held `"enterprise"` until `refresh()` reloaded it. Ferro runs no `SELECT` after the update, which is why the instance and the row can differ.
+=== "Python"
 
-The fetch, the partial save and the refresh send these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:save-only"
+    ```
 
 === "SQLite"
 
@@ -327,17 +337,19 @@ The fetch, the partial save and the refresh send these statements. PostgreSQL al
     LIMIT $2;
     ```
 
+The row kept `plan = "pro"`, while the instance still held `"enterprise"` until `refresh()` reloaded it. Ferro runs no `SELECT` after the update, which is why the instance and the row can differ.
+
 The `UPDATE` sets only `name` and `updated_at`.
 
-`save(exclude=...)` writes every column except the ones you name:
+`save(exclude=...)` writes every column except the ones you name.
 
-```python
---8<-- "docs/examples/mutations.py:save-exclude"
-```
+The save and the refresh send the statements in the SQLite and PostgreSQL tabs. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The name changed and the plan did not.
+=== "Python"
 
-The save and the refresh send these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:save-exclude"
+    ```
 
 === "SQLite"
 
@@ -367,21 +379,23 @@ The save and the refresh send these statements. PostgreSQL also casts the `datet
     LIMIT $2;
     ```
 
+The name changed and the plan did not.
+
 Every column but `plan` and the primary key is in the `SET`.
 
 Two rules matter most. A partial save is an update, so it needs a persisted instance: on a transient one, `only=` and `exclude=` raise `ValueError`. And a call takes one write-set, not both. An `only=` with no column to write, an empty set or one holding only the primary key, writes nothing and sends no statement, so the empty set an empty `patch()` returns saves as a no-op. The [`Model.save`](../api/model.md#ferro.Model.save) reference lists the rest: which names count as columns, and when `exclude=` is refused for leaving nothing to write.
 
 ### Partial updates from a mapping with `patch()`
 
-[`patch()`][ferro.Model.patch] applies a mapping of field names to new values, such as the JSON object a client sent, and returns the names it set, ready to pass to `save(only=...)`:
+[`patch()`][ferro.Model.patch] applies a mapping of field names to new values, such as the JSON object a client sent, and returns the names it set, ready to pass to `save(only=...)`.
 
-```python
---8<-- "docs/examples/mutations.py:patch"
-```
+The fetch, the save and the refresh send the statements in the SQLite and PostgreSQL tabs:
 
-The row now holds the new name and view count, and `plan` kept `"pro"`.
+=== "Python"
 
-The fetch, the save and the refresh send these statements:
+    ```python
+    --8<-- "docs/examples/mutations.py:patch"
+    ```
 
 === "SQLite"
 
@@ -421,6 +435,8 @@ The fetch, the save and the refresh send these statements:
     LIMIT $2;
     ```
 
+The row now holds the new name and view count, and `plan` kept `"pro"`.
+
 The `UPDATE` sets only `name` and `views`.
 
 `patch()` validates each field you send, and a column a `before` or `wrap` model validator gives a new value, as the next paragraph describes. When a cross-field rule such as a `@model_validator` refuses the result, the error reports only the mapping you sent as its input, never the stored row, so a route that returns `error.errors()` sends the client no column it did not send.
@@ -429,26 +445,30 @@ If a validator changes a column you did not send, such as a `@model_validator` t
 
 ## Batch updates and deletes
 
-`update(**values)` and `delete()` on a query change every matching row in one statement, without loading instances. Each returns the number of rows it changed:
+`update(**values)` and `delete()` on a query change every matching row in one statement, without loading instances. Each returns the number of rows it changed.
 
-```python
---8<-- "docs/examples/mutations.py:update-delete"
-```
+The update and the delete send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:update-delete"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- mutations.py:update-delete (sqlite)
+    UPDATE "customer"
+    SET "plan" = ?
+    WHERE "customer"."plan" = ?;
+
+    DELETE
+    FROM "customer"
+    WHERE "customer"."name" = ?;
+    ```
 
 Three free customers moved to the `"trial"` plan, and Erin's row is gone.
-
-The update and the delete send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- mutations.py:update-delete (sqlite)
-UPDATE "customer"
-SET "plan" = ?
-WHERE "customer"."plan" = ?;
-
-DELETE
-FROM "customer"
-WHERE "customer"."name" = ?;
-```
 
 Each is one statement over every matching row, with the query's filter as its `WHERE`.
 
@@ -457,27 +477,31 @@ Each is one statement over every matching row, with the query's filter as its `W
 
 ### Expression updates
 
-`update()` with keyword arguments sets literal values. To compute a value in the database, pass a lambda that returns a dict of column expressions:
+`update()` with keyword arguments sets literal values. To compute a value in the database, pass a lambda that returns a dict of column expressions.
 
-```python
---8<-- "docs/examples/mutations.py:recipe-update"
-```
+The update and the refresh send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:recipe-update"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- mutations.py:recipe-update (sqlite)
+    UPDATE "customer"
+    SET "views" = "views" + ?, "updated_at" = CURRENT_TIMESTAMP
+    WHERE "customer"."id" = ?;
+
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = ?
+    LIMIT ?;
+    ```
 
 The database added 1 to Alice's `views` and stamped `updated_at` with its own clock.
-
-The update and the refresh send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- mutations.py:recipe-update (sqlite)
-UPDATE "customer"
-SET "views" = "views" + ?, "updated_at" = CURRENT_TIMESTAMP
-WHERE "customer"."id" = ?;
-
-SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-FROM "customer"
-WHERE "customer"."id" = ?
-LIMIT ?;
-```
 
 `customer.views + 1` became `"views" + ?`, and `now` became `CURRENT_TIMESTAMP`.
 
@@ -497,29 +521,33 @@ On PostgreSQL, `.merge()` merges a dict into a JSON object column, with the patc
     --8<-- "docs/examples/mutations_annotated.py:conversation"
     ```
 
-This block needs a PostgreSQL database. It creates a conversation and merges one turn into it:
+This block needs a PostgreSQL database. It creates a conversation and merges one turn into it. The create, the update and the refresh send the statements in the PostgreSQL tab:
 
-```python
---8<-- "docs/examples/mutations.py:merge"
-```
+=== "Python"
 
-After the update, `turns` holds `{"r1": {"role": "user"}}`. The create, the update and the refresh send these statements:
+    ```python
+    --8<-- "docs/examples/mutations.py:merge"
+    ```
 
-```sql
--- mutations.py:merge (postgres)
-INSERT INTO "conversation" ("turns")
-VALUES (CAST($1 AS json))
-RETURNING "id";
+=== "PostgreSQL"
 
-UPDATE "conversation"
-SET "turns" = (COALESCE("turns"::jsonb, '{}'::jsonb)) || CAST($1 AS jsonb)
-WHERE "conversation"."id" = $2;
+    ```sql
+    -- mutations.py:merge (postgres)
+    INSERT INTO "conversation" ("turns")
+    VALUES (CAST($1 AS json))
+    RETURNING "id";
 
-SELECT "conversation"."id", "conversation"."turns"
-FROM "conversation"
-WHERE "conversation"."id" = $1
-LIMIT $2;
-```
+    UPDATE "conversation"
+    SET "turns" = (COALESCE("turns"::jsonb, '{}'::jsonb)) || CAST($1 AS jsonb)
+    WHERE "conversation"."id" = $2;
+
+    SELECT "conversation"."id", "conversation"."turns"
+    FROM "conversation"
+    WHERE "conversation"."id" = $1
+    LIMIT $2;
+    ```
+
+After the update, `turns` holds `{"r1": {"role": "user"}}`.
 
 The `||` operator merges the patch into the column read as `jsonb`, and `COALESCE` stands in `{}` for a `NULL` column. `.merge()` raises when the query is built if the connection is SQLite, the column holds a list, or the patch is a list.
 
@@ -538,73 +566,81 @@ The error prints:
 ValueError: delete() does not support limit/offset/after/before: portable SQL has no DELETE ... LIMIT. Remove the .limit()/.offset()/.after()/.before() call, or fetch primary keys first and delete by primary-key set.
 ```
 
-To change a bounded set of rows, fetch their primary keys first, then filter on them:
+To change a bounded set of rows, fetch their primary keys first, then filter on them.
 
-```python
---8<-- "docs/examples/mutations.py:mutation-by-key"
-```
+The fetch and the delete send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:mutation-by-key"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- mutations.py:mutation-by-key (sqlite)
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."plan" = ?
+    ORDER BY "customer"."id" ASC NULLS LAST
+    LIMIT ?;
+
+    DELETE
+    FROM "customer"
+    WHERE "customer"."id" IN (?);
+    ```
 
 Only Alice, the oldest trial customer, was deleted.
-
-The fetch and the delete send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- mutations.py:mutation-by-key (sqlite)
-SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-FROM "customer"
-WHERE "customer"."plan" = ?
-ORDER BY "customer"."id" ASC NULLS LAST
-LIMIT ?;
-
-DELETE
-FROM "customer"
-WHERE "customer"."id" IN (?);
-```
 
 The `DELETE` filters on the fetched keys with `IN`.
 
 ## Deleting one row
 
-`instance.delete()` deletes the row behind an instance:
+`instance.delete()` deletes the row behind an instance.
 
-```python
---8<-- "docs/examples/mutations.py:delete-one"
-```
+The lookup, the delete and the check send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:delete-one"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- mutations.py:delete-one (sqlite)
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."email" = ?
+    LIMIT ?;
+
+    DELETE
+    FROM "customer"
+    WHERE "customer"."id" = ?;
+
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = ?
+    LIMIT ?;
+    ```
 
 Carol's row is gone. Deleting a parent row applies the `on_delete` rule of every foreign key that points at it, `CASCADE` by default; read [Delete behavior](relationships.md#delete-behavior) before deleting rows that have children.
-
-The lookup, the delete and the check send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- mutations.py:delete-one (sqlite)
-SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-FROM "customer"
-WHERE "customer"."email" = ?
-LIMIT ?;
-
-DELETE
-FROM "customer"
-WHERE "customer"."id" = ?;
-
-SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-FROM "customer"
-WHERE "customer"."id" = ?
-LIMIT ?;
-```
 
 `carol.delete()` deletes one row by primary key.
 
 ## `upsert()`
 
-`upsert(**fields)` inserts the row, or updates the existing row when the primary key already exists:
+`upsert(**fields)` inserts the row, or updates the existing row when the primary key already exists.
 
-```python
---8<-- "docs/examples/mutations.py:upsert"
-```
+The two upserts, the count and the lookup send the statements in the SQLite and PostgreSQL tabs. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The second call updated row 100 in place. It wrote the whole row, so `name` went back to its default `""`: pass every field you want to keep.
+=== "Python"
 
-The two upserts, the count and the lookup send these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:upsert"
+    ```
 
 === "SQLite"
 
@@ -654,21 +690,23 @@ The two upserts, the count and the lookup send these statements. PostgreSQL also
     LIMIT $2;
     ```
 
+The second call updated row 100 in place. It wrote the whole row, so `name` went back to its default `""`: pass every field you want to keep.
+
 Each upsert is one `INSERT ... ON CONFLICT ("id") DO UPDATE` that sets every column from the row it tried to insert, which is why `name` was reset.
 
 The conflict target is the primary key only, so a conflict on another unique column still raises `UniqueViolationError`. Without a primary key there is nothing to conflict on, and the call inserts a new row. `upsert()` is shorthand for `instance.save(on_conflict="update")`, which does the same for an instance you already hold.
 
 ## `get_or_create()` and `update_or_create()`
 
-`get_or_create(defaults={...}, **filters)` looks up a row by exact-match filters and creates it if none matches. It returns `(instance, created)`, and applies `defaults` only when it creates:
+`get_or_create(defaults={...}, **filters)` looks up a row by exact-match filters and creates it if none matches. It returns `(instance, created)`, and applies `defaults` only when it creates.
 
-```python
---8<-- "docs/examples/mutations.py:get-or-create"
-```
+The two calls send the statements in the SQLite and PostgreSQL tabs. The insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-The first call created Heidi; the second found the same row.
+=== "Python"
 
-The two calls send these statements. The insert asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:get-or-create"
+    ```
 
 === "SQLite"
 
@@ -708,17 +746,19 @@ The two calls send these statements. The insert asks for the new `id` with `RETU
     LIMIT $2;
     ```
 
+The first call created Heidi; the second found the same row.
+
 The first call looked the row up, found nothing and inserted it; the second stopped after the lookup.
 
-`update_or_create(defaults={...}, **filters)` takes the same arguments, but when a row matches it applies `defaults` to it and saves it:
+`update_or_create(defaults={...}, **filters)` takes the same arguments, but when a row matches it applies `defaults` to it and saves it.
 
-```python
---8<-- "docs/examples/mutations.py:update-or-create"
-```
+The call sends the statements in the SQLite and PostgreSQL tabs. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
-Heidi's row now has the `"pro"` plan.
+=== "Python"
 
-The call sends these statements. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+    ```python
+    --8<-- "docs/examples/mutations.py:update-or-create"
+    ```
 
 === "SQLite"
 
@@ -748,6 +788,8 @@ The call sends these statements. PostgreSQL also casts the `datetime` parameter 
     WHERE "id" = $6;
     ```
 
+Heidi's row now has the `"pro"` plan.
+
 It looked the row up, then saved it with an `UPDATE` by primary key.
 
 !!! note "Not atomic"
@@ -755,50 +797,45 @@ It looked the row up, then saved it with an `UPDATE` by primary key.
 
 ## `refresh()`
 
-`refresh()` reloads an instance from its row and discards its in-memory values:
+`refresh()` reloads an instance from its row and discards its in-memory values.
 
-```python
---8<-- "docs/examples/mutations.py:refresh"
-```
+The update and the refresh send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:refresh"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- mutations.py:refresh (sqlite)
+    UPDATE "customer"
+    SET "name" = ?
+    WHERE "customer"."id" = ?;
+
+    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    FROM "customer"
+    WHERE "customer"."id" = ?
+    LIMIT ?;
+    ```
 
 The batch update changed the row but not the instance; `refresh()` brought the new name in. It raises `RuntimeError` if the instance has no primary key or its row no longer exists.
-
-The update and the refresh send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- mutations.py:refresh (sqlite)
-UPDATE "customer"
-SET "name" = ?
-WHERE "customer"."id" = ?;
-
-SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
-FROM "customer"
-WHERE "customer"."id" = ?
-LIMIT ?;
-```
 
 `refresh()` is a `SELECT` by primary key.
 
 ## Database errors
 
-Every database failure raises a typed exception under `FerroError`, so you never match on driver message text. Constraint violations are subclasses of `IntegrityError` and keep the driver's details as attributes:
-
-```python
---8<-- "docs/examples/mutations.py:handling-errors"
-```
-
-On SQLite it prints:
-
-<!-- prints: mutations.py:handling-errors -->
-```text
-2067
-None
-UNIQUE constraint failed: customer.email
-```
-
-`sqlstate` is the database's error code (`"23505"` on PostgreSQL, `"2067"` on SQLite), `constraint` names the violated constraint on PostgreSQL and is `None` on SQLite, and `driver_message` is the driver's own text, for logs. The [exceptions reference](../api/exceptions.md) lists the whole hierarchy.
+Every database failure raises a typed exception under `FerroError`, so you never match on driver message text. Constraint violations are subclasses of `IntegrityError` and keep the driver's details as attributes.
 
 The refused statement is this `INSERT`. It asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/mutations.py:handling-errors"
+    ```
 
 === "SQLite"
 
@@ -817,6 +854,17 @@ The refused statement is this `INSERT`. It asks for the new `id` with `RETURNING
     VALUES ($1, $2, $3, $4, CAST($5 AS timestamptz))
     RETURNING "id";
     ```
+
+On SQLite it prints:
+
+<!-- prints: mutations.py:handling-errors -->
+```text
+2067
+None
+UNIQUE constraint failed: customer.email
+```
+
+`sqlstate` is the database's error code (`"23505"` on PostgreSQL, `"2067"` on SQLite), `constraint` names the violated constraint on PostgreSQL and is `None` on SQLite, and `driver_message` is the driver's own text, for logs. The [exceptions reference](../api/exceptions.md) lists the whole hierarchy.
 
 The database rejected it, and the exception carries the database's own report.
 
