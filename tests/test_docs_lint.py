@@ -118,6 +118,18 @@ def _prints(region: str) -> str:
             + _sql_tab("PostgreSQL", "x.py:query (sqlite)"),
             id="sqlite-fence-under-postgresql",
         ),
+        pytest.param(
+            _PYTHON_TAB.format(script="x.py", region="query")
+            + _sql_tab("SQL", "x.py:query (sqlite)").replace("===", "===!", 1),
+            id="sql-tab-starts-a-new-group",
+        ),
+        pytest.param(
+            _sql_tab("SQL", "x.py:query (sqlite)")
+            + _PYTHON_TAB.format(script="x.py", region="query").replace(
+                "===", "===!", 1
+            ),
+            id="python-tab-below-starts-a-new-group",
+        ),
     ],
 )
 def test_generated_sql_not_tabbed_beside_its_example_fails_the_lint(
@@ -152,6 +164,13 @@ def test_generated_sql_not_tabbed_beside_its_example_fails_the_lint(
             + _sql_tab("PostgreSQL", "x.py:query (postgres)")
             + _prints("query"),
             id="python-sqlite-postgresql",
+        ),
+        pytest.param(
+            _PYTHON_TAB.format(script="x.py", region="query").replace(
+                "===", "===!", 1
+            )
+            + _sql_tab("SQL", "x.py:query (sqlite)"),
+            id="group-opened-with-a-new-group-marker",
         ),
         pytest.param(
             '=== "Assignment"\n\n    ```python\n'
