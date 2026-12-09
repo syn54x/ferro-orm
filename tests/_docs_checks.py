@@ -653,7 +653,9 @@ _SQL_TAB_FIX = (
 )
 
 
-def _tab_group(lines: list[str], fence_line: int, fence_indent: str):
+def _tab_group(
+    lines: list[str], fence_line: int, fence_indent: str
+) -> tuple[str, int, int] | None:
     """The tab ``fence_line`` sits in and the span of its tab group.
 
     Returns ``(label, first, last)``, 1-based lines of the group's first tab
