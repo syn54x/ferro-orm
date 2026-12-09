@@ -79,6 +79,7 @@ with a message that names the difference and the fix, never silently (I-6,
    page that documents it says so.
 6. **Framework idioms work as the framework documents them.** A body
    parameter, a `response_model`, a `TestClient`.
+7. **A session opened inside another session's transaction is refused, not joined.** A Django user expects it to join, a SQLAlchemy user expects it separate, so either silent choice surprises one of them. Refused: #870.
 
 The list grows. When a decision keeps or breaks something a Pydantic or
 framework user would assume, the pull request that makes it adds a line here

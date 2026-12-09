@@ -484,6 +484,34 @@ def test_links_from_api_pages_land_on_existing_anchors(built_site: Path) -> None
     assert not dead, "links to anchors that do not exist:\n" + "\n".join(dead)
 
 
+_SITE_URL = re.compile(r"https://ferro-orm\.x54\.sh/([^\s\"'`)\\]*)")
+
+
+def test_every_site_url_in_a_message_lands_on_a_page_and_anchor(
+    built_site: Path,
+) -> None:
+    dead = []
+    for source in sorted((REPO_ROOT / "src" / "ferro").rglob("*.py")):
+        for path, _, fragment in (
+            match.group(1).partition("#")
+            for match in _SITE_URL.finditer(source.read_text(encoding="utf-8"))
+        ):
+            target = built_site / path.strip("/") / "index.html"
+            if not target.is_file() or (
+                fragment
+                and f'id="{fragment}"' not in target.read_text(encoding="utf-8")
+            ):
+                dead.append(f"{source.name}: /{path}#{fragment}")
+    assert not dead, "URLs in src/ferro that do not land:\n" + "\n".join(dead)
+
+
+def test_the_transactions_guide_has_the_sessions_inside_a_transaction_section(
+    built_site: Path,
+) -> None:
+    page = _page(built_site, "guide/transactions")
+    assert 'id="sessions-inside-a-transaction"' in page
+
+
 # --- Navigation, front matter and moved pages (#723) ---
 
 DOCS_PAGES = REPO_ROOT / "docs" / "pages"

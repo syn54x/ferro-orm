@@ -67,6 +67,7 @@ from .session import _to_the_end
 from .state import (
     _CURRENT_TRANSACTION,
     _CURRENT_TRANSACTION_CONNECTION,
+    _CURRENT_TRANSACTION_SESSION,
     RouteHandle,
     resolve_operation_scope,
     resolve_transaction_scope,
@@ -303,7 +304,9 @@ def evict_instance(
 
     Raises:
         RuntimeError: No session, `using=` or transaction gives the call a
-            database route.
+            database route, or the call's session is not the session of an
+            open transaction. See
+            [Sessions inside a transaction](../guide/transactions.md#sessions-inside-a-transaction).
 
     Examples:
         ```python {test=run prelude=reference}
@@ -394,6 +397,7 @@ async def transaction(
     child_route = route_for_transaction(connection_name, tx_id, route.session_id)
     token = _CURRENT_TRANSACTION.set(tx_id)
     connection_token = _CURRENT_TRANSACTION_CONNECTION.set(connection_name)
+    session_token = _CURRENT_TRANSACTION_SESSION.set(route.session_id)
     # Each end is awaited to its end even when the caller is cancelled: it may
     # be delivering the session's settings again to the connection, and a
     # cancellation that dropped it there would leave that connection on the
@@ -430,6 +434,7 @@ async def transaction(
     finally:
         _CURRENT_TRANSACTION.reset(token)
         _CURRENT_TRANSACTION_CONNECTION.reset(connection_token)
+        _CURRENT_TRANSACTION_SESSION.reset(session_token)
 
 
 def _hydrated_returning(cls: type["Model"], returned: dict[str, Any]) -> dict[str, Any]:

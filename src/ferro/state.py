@@ -20,6 +20,11 @@ _CURRENT_TRANSACTION_CONNECTION: ContextVar[str | None] = ContextVar(
     "current_transaction_connection", default=None
 )
 
+_CURRENT_TRANSACTION_SESSION: ContextVar[str | None] = ContextVar(
+    "current_transaction_session", default=None
+)
+"""The id of the session the open transaction was opened in, or `None`."""
+
 
 class SessionLike(Protocol):
     """What routing reads from a session: its id, connection and settings."""
@@ -59,6 +64,21 @@ _NO_ROUTE_MESSAGE = (
 )
 
 
+_FOREIGN_SESSION_MESSAGE = (
+    "This call's session is not the session of the open transaction() it runs "
+    "in, and Ferro does not run one session's calls in another's transaction. "
+    "Use the transaction's session, move this work out of the transaction, or "
+    "open this session before transaction(). "
+    "See https://ferro-orm.x54.sh/guide/transactions/#sessions-inside-a-transaction"
+)
+
+
+def _refuse_foreign_session(session_id: str | None) -> None:
+    """Refuse a call whose session is not the open transaction's session."""
+    if session_id != _CURRENT_TRANSACTION_SESSION.get():
+        raise RuntimeError(_FOREIGN_SESSION_MESSAGE)
+
+
 def _using_conflict_message(using: str, session_connection: str) -> str:
     return (
         f"Explicit `using={using!r}` conflicts with the ambient session bound "
@@ -89,8 +109,9 @@ def resolve_operation_scope(
     Raises:
         ValueError: `using` names another connection than the session's or
             the transaction's, or an explicit session and `using` disagree.
-        RuntimeError: There is no route (no session, no `using`), or the
-            session is closed.
+        RuntimeError: There is no route (no session, no `using`), the
+            session is closed, or the call's session is not the session of
+            the open transaction.
     """
     tx_id = _CURRENT_TRANSACTION.get()
     tx_connection = _CURRENT_TRANSACTION_CONNECTION.get()
@@ -116,6 +137,7 @@ def resolve_operation_scope(
     session_id = effective_session.session_id if effective_session is not None else None
 
     if tx_id is not None:
+        _refuse_foreign_session(session_id)
         if using is not None and using != tx_connection:
             raise ValueError(
                 "Operations inside a transaction inherit the transaction connection"
@@ -230,6 +252,7 @@ def resolve_transaction_scope(
     session_id = effective_session.session_id if effective_session is not None else None
 
     if parent_tx_id is not None:
+        _refuse_foreign_session(session_id)
         # Nested tx route is always inherited from parent.
         return RouteHandle(
             connection_name=tx_connection, tx_id=parent_tx_id, session_id=session_id
