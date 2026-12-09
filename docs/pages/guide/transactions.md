@@ -99,6 +99,30 @@ A transaction holds a pooled connection, and the database's locks, until it ends
 
 `transaction()` uses the session you are in. To pin it to a session handle you hold instead, pass `transaction(session=handle)`. `Session.close()` raises `RuntimeError` while a transaction in that session is still open, so leave every `transaction()` block before you close it.
 
+## Sessions inside a transaction
+
+A call runs in one session, and a transaction belongs to the session it opened in. A call whose session is not that one, such as a write in an `engines.session()` you opened inside a `transaction()`, raises `RuntimeError` before any statement is sent. A Django user expects that write to join the transaction and a SQLAlchemy user expects it to stay separate, so Ferro refuses rather than surprise either. Entering the inner session is allowed; only a call routed through it is refused. Pick the rewrite that matches what you meant.
+
+**The write belongs to the transaction.** Drop the inner session and call in the enclosing one:
+
+```python
+--8<-- "docs/examples/transactions.py:session_joins"
+```
+
+**The write is kept whatever happens.** Move it after the transaction, or into a `finally` around it:
+
+```python
+--8<-- "docs/examples/transactions.py:session_kept"
+```
+
+**The inner session changes settings.** Open it before `transaction()`, with the transaction inside it. The example opens a plain session because it runs on SQLite, which refuses a session that declares `settings=`; the same order holds for a session with `settings=`:
+
+```python
+--8<-- "docs/examples/transactions.py:session_settings"
+```
+
+A call in the inner session that passes `session=` the transaction's session runs in the transaction, and the handle `transaction()` yields runs raw SQL from anywhere inside the block.
+
 ## Transactions on a named connection
 
 `transaction(using="analytics")` pins a transaction to a [named connection](connections.md#named-connections). Every call inside the block runs on that connection, unqualified calls included, and routing a call to another connection raises `ValueError`. One transaction spans one connection, so writes to two databases never commit together. [How to use several databases](../howto/multiple-databases.md#transactions-on-a-named-connection) shows it with two connections.

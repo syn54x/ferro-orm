@@ -121,6 +121,34 @@ async def main() -> None:
         assert savings.balance == 86
         # --8<-- [end:short]
 
+        # --8<-- [start:session_joins]
+        async with transaction():
+            await Account.create(number="JOIN-1", owner="Dana")  # the enclosing session
+
+        assert await Account.where(lambda account: account.owner == "Dana").count() == 1
+        # --8<-- [end:session_joins]
+
+        # --8<-- [start:session_kept]
+        try:
+            async with transaction():
+                raise RuntimeError("abandon the transfer")
+        except RuntimeError:
+            ...
+        finally:
+            async with engines.session():  # after the transaction, so its own
+                await Account.create(number="KEPT-1", owner="Erin")
+
+        assert await Account.where(lambda account: account.owner == "Erin").count() == 1
+        # --8<-- [end:session_kept]
+
+        # --8<-- [start:session_settings]
+        async with engines.session():  # open it first, the transaction inside it
+            async with transaction():
+                await Account.create(number="SET-1", owner="Finn")
+
+        assert await Account.where(lambda account: account.owner == "Finn").count() == 1
+        # --8<-- [end:session_settings]
+
     print("transactions example ran successfully")
 
 
