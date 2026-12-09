@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from tests._docs_harness import fenced_examples
+from tests._docs_harness import fenced_blocks, fenced_examples
 
 # Query methods the docs call with a lambda whose signature does not say so
 # (aggregate projections, keyset paging). The signatures add the rest.
@@ -644,6 +644,122 @@ def columns_before_relations(path: Path) -> list[Violation]:
     return sorted(violations, key=lambda violation: violation.line)
 
 
+_TAB = re.compile(r'^(?P<indent>[ \t]*)===(?P<mark>[!+]{0,2}) "(?P<label>[^"]*)"')
+_EMBEDDED_SCRIPT = re.compile(r'--8<-- "docs/examples/(?P<script>[A-Za-z0-9_]+)\.py:')
+_DIALECT_LABELS = {"sqlite": ("SQL", "SQLite"), "postgres": ("PostgreSQL",)}
+_SQL_TAB_FIX = (
+    'put the `sql` fence in a `=== "SQL"` tab (or `SQLite` / `PostgreSQL`) in '
+    'the same tab group as the `=== "Python"` tab that embeds the example'
+)
+
+
+def _tab_group(
+    lines: list[str], fence_line: int, fence_indent: str
+) -> tuple[str, int, int] | None:
+    """The tab ``fence_line`` sits in and the span of its tab group.
+
+    Returns ``(label, first, last)``, 1-based lines of the group's first tab
+    label and its last content line, or ``None`` when the fence is in no tab.
+    A group is the run of ``=== "…"`` tabs at one indentation with only blank
+    lines and their indented content between them; a ``===! "…"`` tab starts
+    a new group, as it does on the rendered page.
+    """
+    indent = len(fence_indent) - 4
+    if indent < 0:
+        return None
+
+    def depth(number: int) -> int:
+        text = lines[number - 1]
+        return len(text) - len(text.lstrip())
+
+    def tab(number: int) -> re.Match[str] | None:
+        match = _TAB.match(lines[number - 1])
+        return match if match and len(match["indent"]) == indent else None
+
+    def starts_group(number: int) -> bool:
+        return "!" in tab(number)["mark"]
+
+    above = fence_line - 1
+    while above > 0 and (not lines[above - 1].strip() or depth(above) > indent):
+        above -= 1
+    label = tab(above) if above > 0 else None
+    if label is None:
+        return None
+    first = above
+    while not starts_group(first):
+        previous = first - 1
+        while previous > 0 and (
+            not lines[previous - 1].strip() or depth(previous) > indent
+        ):
+            previous -= 1
+        if previous > 0 and tab(previous):
+            first = previous
+        else:
+            break
+    last = fence_line
+    while last < len(lines) and (
+        not lines[last].strip()
+        or depth(last + 1) > indent
+        or (tab(last + 1) and not starts_group(last + 1))
+    ):
+        last += 1
+    return label["label"], first, last
+
+
+def sql_beside_its_example(path: Path) -> list[Violation]:
+    """Report each generated-SQL fence on a page not tabbed beside its example.
+
+    A generated-SQL fence is a ``sql`` fence whose first line is a marker,
+    ``-- <example>.py:<region> (sqlite|postgres)``. It must sit in a tab
+    labelled for its dialect (``SQL`` or ``SQLite`` for SQLite,
+    ``PostgreSQL`` for PostgreSQL) in a tab group whose Python fences embed
+    a region of the same example script or its ``_annotated`` twin.
+    """
+    from tests._docs_sql import MARKER
+
+    if path.suffix != ".md":
+        return []
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    fences = fenced_blocks(path, text)
+    violations = []
+    for fence in fences:
+        if fence.language != "sql":
+            continue
+        marker = MARKER.match(fence.body.split("\n", 1)[0])
+        if marker is None:
+            continue
+        example, dialect = marker["example"], marker["dialect"]
+        named = f"the generated SQL of {example}:{marker['snippet']}"
+        group = _tab_group(lines, fence.line, fence.indent)
+        if group is None:
+            problem = f"{named} sits outside any tab"
+        else:
+            label, first, last = group
+            stem = example.removesuffix(".py")
+            embeds = any(
+                match["script"] in (stem, f"{stem}_annotated")
+                for other in fences
+                if other.language == "python" and first <= other.line <= last
+                for match in _EMBEDDED_SCRIPT.finditer(other.body)
+            )
+            if not embeds:
+                problem = (
+                    f"{named} is in a tab group with no Python tab embedding "
+                    f"docs/examples/{example}"
+                )
+            elif label not in _DIALECT_LABELS[dialect]:
+                wanted = " or ".join(f'"{name}"' for name in _DIALECT_LABELS[dialect])
+                problem = (
+                    f'{named} ({dialect}) is in a tab labelled "{label}", '
+                    f"which should be {wanted}"
+                )
+            else:
+                continue
+        violations.append(Violation(path, fence.line, f"{problem}; {_SQL_TAB_FIX}"))
+    return violations
+
+
 def _files(paths: list[str]) -> Iterator[Path]:
     for name in paths:
         path = Path(name)
@@ -672,6 +788,7 @@ def main(argv: list[str]) -> int:
             violations += retired_vocabulary(path)
             violations += awaited_relations(path)
             violations += columns_before_relations(path)
+            violations += sql_beside_its_example(path)
         except SyntaxError as error:
             violations.append(
                 Violation(path, error.lineno or 0, f"does not parse: {error.msg}")

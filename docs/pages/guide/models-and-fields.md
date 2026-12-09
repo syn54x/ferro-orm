@@ -444,7 +444,7 @@ For a closed set of values in a single column, use `Field(db_check=True)` instea
 
 #### Functions in a check
 
-Either side of a comparison can call a function from [`ferro.fn`](../api/fields.md#ferro.fn), the same functions a [generated column](#generated-columns) uses. A refund is held to 500.00 in either direction, with its amount in cents:
+Either side of a comparison can call a function from [`ferro.fn`](../api/fields.md#ferro.fn), the same functions a [generated column](#generated-columns) uses. A refund is held to 500.00 in either direction, with its amount in cents. The SQLite and PostgreSQL tabs show the table it creates:
 
 === "Assignment"
 
@@ -457,8 +457,6 @@ Either side of a comparison can call a function from [`ferro.fn`](../api/fields.
     ```python
     --8<-- "docs/examples/generated_columns_annotated.py:check-model"
     ```
-
-`fn.abs` becomes the database's `abs()`. On PostgreSQL the column is cast to `bigint` first, as integer arithmetic in a [generated column](#generated-columns) is. On SQLite the comparison sits inside a guard, because `abs` of the smallest `bigint` overflows (see [value parity](#value-parity)):
 
 === "SQLite"
 
@@ -481,6 +479,8 @@ Either side of a comparison can call a function from [`ferro.fn`](../api/fields.
       CONSTRAINT "ck_refund_within_limit" CHECK ((abs(CAST("amount_minor" AS bigint)) <= 50000))
     );
     ```
+
+`fn.abs` becomes the database's `abs()`. On PostgreSQL the column is cast to `bigint` first, as integer arithmetic in a [generated column](#generated-columns) is. On SQLite the comparison sits inside a guard, because `abs` of the smallest `bigint` overflows (see [value parity](#value-parity)).
 
 Python's own `abs()` inside a predicate raises when the class is defined; write `fn.abs`. A function call in a check follows the [value parity](#value-parity) rules of a generated column.
 
@@ -525,11 +525,29 @@ The two dialects differ in how they keep an overflow from storing different valu
 
 ### Reading the value
 
-The database is the only place the value is computed, so an instance holds what the database last stored, or `None` while that is unknown:
+The database is the only place the value is computed, so an instance holds what the database last stored, or `None` while that is unknown.
 
-```python
---8<-- "docs/examples/generated_columns.py:lifecycle"
-```
+The two saves send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/generated_columns.py:lifecycle"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- generated_columns.py:lifecycle (sqlite)
+    INSERT INTO "transaction" ("amount_minor")
+    VALUES (?)
+    RETURNING "id", "direction";
+
+    UPDATE "transaction"
+    SET "amount_minor" = ?
+    WHERE "id" = ?
+    RETURNING "direction";
+    ```
 
 It prints:
 
@@ -541,42 +559,32 @@ None
 1
 ```
 
-Before the first `save()` there is no row, so `direction` is `None`. `save()` asks for the value back with `RETURNING` and fills it in. Assigning `amount_minor` sets `direction` back to `None`, because the stored `-1` no longer matches the row about to be written; the next `save()` reads the new value. The two saves send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- generated_columns.py:lifecycle (sqlite)
-INSERT INTO "transaction" ("amount_minor")
-VALUES (?)
-RETURNING "id", "direction";
-
-UPDATE "transaction"
-SET "amount_minor" = ?
-WHERE "id" = ?
-RETURNING "direction";
-```
+Before the first `save()` there is no row, so `direction` is `None`. `save()` asks for the value back with `RETURNING` and fills it in. Assigning `amount_minor` sets `direction` back to `None`, because the stored `-1` no longer matches the row about to be written; the next `save()` reads the new value.
 
 Neither statement lists `direction` among the columns it writes. A fetched instance carries the stored value, and `model_dump()` includes it. [`bulk_create()`](mutations.md) reads nothing back, so its instances keep `None`, as they keep `None` for an auto-assigned `id`.
 
-A generated column filters, orders and projects like any other column. The money that went out:
+A generated column filters, orders and projects like any other column. This query finds the money that went out. Its statement, in the SQL tab, compares the stored column, which `index=True` covers; on PostgreSQL only the placeholder differs:
 
-```python
---8<-- "docs/examples/generated_columns.py:filter"
-```
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/generated_columns.py:filter"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- generated_columns.py:filter (sqlite)
+    SELECT "transaction"."amount_minor", "transaction"."direction", "transaction"."id"
+    FROM "transaction"
+    WHERE "transaction"."direction" = ?;
+    ```
 
 It prints:
 
 <!-- prints: generated_columns.py:filter -->
 ```text
 [-1200]
-```
-
-The query compares the stored column, which `index=True` covers; on PostgreSQL only the placeholder differs:
-
-```sql
--- generated_columns.py:filter (sqlite)
-SELECT "transaction"."amount_minor", "transaction"."direction", "transaction"."id"
-FROM "transaction"
-WHERE "transaction"."direction" = ?;
 ```
 
 ### Writing to a generated column

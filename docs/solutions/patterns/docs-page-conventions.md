@@ -129,18 +129,43 @@ session (`{test=run prelude=<name>}`, from #704).
 ### Generated SQL beside each query
 
 Each query and each mutation an example runs shows the SQL Ferro sends, in a
-`sql` fence below the example's result sentence. A page never carries SQL a
-person typed: a hand-simplified block drifts (unquoted reserved words,
-invented aliases), and the four such blocks the audit found on the Queries
-guide had. The block's first line is a marker naming where its SQL comes from:
+tab beside the example's code. A page never carries SQL a person typed: a
+hand-simplified block drifts (unquoted reserved words, invented aliases), and
+the four such blocks the audit found on the Queries guide had. The `sql`
+fence's first line is a marker naming where its SQL comes from, and the
+fence sits in one tab group with the Python tab that embeds the example:
 
-```sql
--- predicates.py:first-query (sqlite)
-SELECT "transaction"."account_id", ...
-FROM "transaction"
-WHERE "transaction"."amount" <= ?
-ORDER BY "transaction"."amount" ASC NULLS LAST;
+````markdown
+The query sends the statement in the SQL tab; on PostgreSQL only the
+placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/predicates.py:first-query"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- predicates.py:first-query (sqlite)
+    SELECT "transaction"."account_id", ...
+    FROM "transaction"
+    WHERE "transaction"."amount" <= ?
+    ORDER BY "transaction"."amount" ASC NULLS LAST;
+    ```
+
+It prints:
+
+<!-- prints: predicates.py:first-query -->
+```text
+Rent -1450
+To savings -500
 ```
+
+The filter compares `amount` with a placeholder, and `NULLS LAST` fixes where
+`NULL` values sort on both databases.
+````
 
 `<example>.py` is a script in `docs/examples/`, `first-query` one of its
 snippet regions (`# --8<-- [start:first-query]`), and `(sqlite)` or
@@ -154,8 +179,9 @@ that sends nothing but prints statements (a `create_tables()` report's
 `statement.sql`) shows what it prints.
 
 `tests/test_docs_sql.py` regenerates every `sql` fence on the pages it lists
-(`PAGES`: Queries, Aggregations, Relationships, Mutations, Models and fields)
-and compares byte for byte, failing with the page, the line and the example.
+(`PAGES`: Queries, Aggregations, Relationships, Mutations, Models and fields,
+DTOs) and compares byte for byte, failing with the page, the line and the
+example.
 A fence whose whole body embeds one example snippet
 (`--8<-- "docs/examples/<example>.py:<region>"`) is skipped: it is a schema
 the example itself asserts equals what `create_tables()` ran, as
@@ -167,19 +193,36 @@ a block:
 
 1. Write the query in a snippet region of an example script; the region is
    what the block shows, so keep one example per region.
-2. Below the example's result sentence, write a lead-in naming the call and
+2. Above the example, write a lead-in naming the call, pointing at the tab and
    saying whether only the placeholders differ on PostgreSQL ("The query
-   sends this; on PostgreSQL only the placeholders differ:"), then a `sql`
-   fence holding just the marker line.
+   sends the statement in the SQL tab; on PostgreSQL only the placeholders
+   differ:"). Then write one tab group: a `=== "Python"` tab embedding the
+   region and a `=== "SQL"` tab holding a `sql` fence with just the marker
+   line. A model tabbed `Assignment` / `Annotated` takes the SQL tabs into
+   that same group (`Assignment` | `Annotated` | `SQL`); tabs never nest.
 3. Fill the fence from the test's failure message, which prints what the
-   region sends, then write the sentence after it: what in the SQL the reader
-   should notice.
+   region sends. Below the group, unindented, put the `prints:` block if the
+   region prints, so it shows whichever tab is open, then the sentence on
+   what happened and what in the SQL the reader should notice.
 4. Where PostgreSQL differs in more than placeholders (casts, `RETURNING`,
-   `serial`), show both as `=== "SQLite"` / `=== "PostgreSQL"` tabs, the
-   second marked `(postgres)`. Under `--db-backends=sqlite,postgres` the test
-   checks a `(postgres)` block exactly and a lone SQLite block once both
-   sides read each placeholder as `?`, so "only the placeholders differ"
-   stays true.
+   `serial`), use `=== "SQLite"` and `=== "PostgreSQL"` tabs in place of
+   `SQL`, in the same group, the second fence marked `(postgres)`. Under
+   `--db-backends=sqlite,postgres` the test checks a `(postgres)` block
+   exactly and a lone SQLite block once both sides read each placeholder as
+   `?`, so "only the placeholders differ" stays true.
+
+The labels are exactly `Python`, `SQL`, `SQLite` and `PostgreSQL` (with
+`Assignment` and `Annotated`). The site links tabs by label
+(`content.tabs.link`), so a reader who picks `SQL` or `PostgreSQL` once sees
+it on every example of the page.
+
+The docs lint (`python -m tests._docs_checks`, `sql_beside_its_example`) holds
+the layout: it reports a marked `sql` fence on a Markdown page that sits
+outside any tab, whose tab group has no Python fence embedding a region of
+the same example script (or its `_annotated` twin), or whose tab label does
+not match its dialect (`SQL` or `SQLite` for `(sqlite)`, `PostgreSQL` for
+`(postgres)`). Unmarked `sql` fences and fences that embed a snippet are not
+generated query SQL and stay where they are.
 
 Each statement is laid out one clause per line (`FROM`, `JOIN`, `WHERE`,
 `GROUP BY`, `ORDER BY`, `LIMIT` and the rest, at the top level only), a

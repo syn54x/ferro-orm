@@ -6,22 +6,15 @@ description: "Link models with foreign-key columns, forward and reverse relation
 
 This guide shows how to link models with foreign keys: a player holds its team's key in a column, a team lists its players, and players enter tournaments through a join table Ferro creates.
 
-Here is a whole program. It creates the tables, adds a team and a player, then reads the relation in both directions:
+Here is a whole program. It creates the tables, adds a team and a player, then reads the relation in both directions.
 
-```python
---8<-- "docs/examples/relationships.py:first"
-```
+Every example on this page shows the SQL it sends in a tab beside its code, captured from Ferro when the example runs. Here, the two creates and the roster read send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
-It prints:
+=== "Python"
 
-<!-- prints: relationships.py:first -->
-```text
-Rustaceans ['Ferris']
-```
-
-`ferris.team` is the `Team` this session already holds, so `await ferris.team.load()` returns it without a query. `rustaceans.players` is a query that runs when you call a terminal such as `.all()`. Every example on this page runs inside the session this program opens; see [Sessions](connections.md#sessions) for why and how to open one.
-
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs. The two creates and the roster read send these statements. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+    ```python
+    --8<-- "docs/examples/relationships.py:first"
+    ```
 
 === "SQLite"
 
@@ -57,6 +50,15 @@ Every example on this page is followed by the SQL it sends, captured from Ferro 
     WHERE "player"."team_id" = $1;
     ```
 
+It prints:
+
+<!-- prints: relationships.py:first -->
+```text
+Rustaceans ['Ferris']
+```
+
+`ferris.team` is the `Team` this session already holds, so `await ferris.team.load()` returns it without a query. `rustaceans.players` is a query that runs when you call a terminal such as `.all()`. Every example on this page runs inside the session this program opens; see [Sessions](connections.md#sessions) for why and how to open one.
+
 `rustaceans.players.all()` is a `SELECT` on `player` filtered by `team_id`; reading `ferris.team` sent nothing.
 
 ## The roster
@@ -85,28 +87,34 @@ A foreign-key column is a field you declare, holding the related row's primary k
 
 `foreign_key=` takes the class, or its name as a string when the class comes later in the file or is the model itself (`foreign_key="Player"`). The column's type must equal the target's primary-key type, `int` here. A mismatch is refused, printing the line to write: when the class is defined for a class target, and at `connect()`, when Ferro resolves the name, for a target named by string. Like any column, it takes `index`, `unique`, `on_delete`, `renamed_from` and `retired`.
 
-Read the column or filter on it without loading the team:
+Read the column or filter on it without loading the team.
 
-```python
---8<-- "docs/examples/relationships.py:foreign-key-column"
-```
+It sends the statement in the SQL tab; on PostgreSQL only the placeholders differ:
 
-`ferris.team_id` is already on the instance, and the count runs one query with no join. It sends this; on PostgreSQL only the placeholders differ:
+=== "Python"
 
-```sql
--- relationships.py:foreign-key-column (sqlite)
-SELECT COUNT(*)
-FROM "player"
-WHERE "player"."team_id" = ?;
-```
+    ```python
+    --8<-- "docs/examples/relationships.py:foreign-key-column"
+    ```
 
-The `player` table shows its two foreign-key columns and their constraints:
+=== "SQL"
 
-```python
---8<-- "docs/examples/relationships.py:player-ddl"
-```
+    ```sql
+    -- relationships.py:foreign-key-column (sqlite)
+    SELECT COUNT(*)
+    FROM "player"
+    WHERE "player"."team_id" = ?;
+    ```
 
-It prints these statements, laid out one column per line. PostgreSQL declares `id` as `serial` and runs the statements under a lock timeout:
+`ferris.team_id` is already on the instance, and the count runs one query with no join.
+
+The `player` table shows its two foreign-key columns and their constraints. The example prints the statements in the SQLite and PostgreSQL tabs, laid out one column per line. PostgreSQL declares `id` as `serial` and runs the statements under a lock timeout:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:player-ddl"
+    ```
 
 === "SQLite"
 
@@ -148,15 +156,15 @@ To filter or order by a column of the related model, a lambda can follow the rel
 
 ## One-to-many
 
-`Player.team` is a forward relation over `Player.team_id`, and `Team.players` is its reverse side, `Reverse("team_id")`. Add two more players, then read one team's roster in name order:
+`Player.team` is a forward relation over `Player.team_id`, and `Team.players` is its reverse side, `Reverse("team_id")`. Add two more players, then read one team's roster in name order.
 
-```python
---8<-- "docs/examples/relationships.py:one-to-many"
-```
+The three creates and the roster query send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
-Gordon plays for the Gophers, so the Rustaceans' roster is Corro and Ferris. `rustaceans.players` is a query, so you can filter, order and page it before you run it.
+=== "Python"
 
-The three creates and the roster query send these statements. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+    ```python
+    --8<-- "docs/examples/relationships.py:one-to-many"
+    ```
 
 === "SQLite"
 
@@ -202,15 +210,32 @@ The three creates and the roster query send these statements. Each single-row `I
     ORDER BY "player"."name" ASC NULLS LAST;
     ```
 
+Gordon plays for the Gophers, so the Rustaceans' roster is Corro and Ferris. `rustaceans.players` is a query, so you can filter, order and page it before you run it.
+
 The reverse relation is a filter on the foreign-key column, `team_id`.
 
 ### Loaded relations
 
-A forward relation is in one of two states: loaded, holding the whole related row, or unloaded, holding only its key. When a query will read a relation, ask for it with `include()`, and the related rows arrive in the same statement, loaded:
+A forward relation is in one of two states: loaded, holding the whole related row, or unloaded, holding only its key. When a query will read a relation, ask for it with `include()`, and the related rows arrive in the same statement, loaded.
 
-```python
---8<-- "docs/examples/relationships.py:loaded"
-```
+The query sends the statement in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:loaded"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:loaded (sqlite)
+    SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id", "j1_team"."id" AS "j1_team__id", "j1_team"."name" AS "j1_team__name"
+    FROM "player"
+    LEFT JOIN "team" AS "j1_team" ON "player"."team_id" = "j1_team"."id"
+    WHERE TRUE
+    ORDER BY "player"."name" ASC NULLS LAST;
+    ```
 
 It prints:
 
@@ -223,24 +248,32 @@ Gordon | Gophers
 
 `player.team` is the `Team` instance itself: reading it runs no query. `include()` loads forward relations only; read a reverse or many-to-many side with `await rustaceans.players.all()`. [Loading relations with `include()`](queries.md#loading-relations-with-include) covers nullable relations, multi-hop paths and how long a relation stays loaded.
 
-The query sends this; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:loaded (sqlite)
-SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id", "j1_team"."id" AS "j1_team__id", "j1_team"."name" AS "j1_team__name"
-FROM "player"
-LEFT JOIN "team" AS "j1_team" ON "player"."team_id" = "j1_team"."id"
-WHERE TRUE
-ORDER BY "player"."name" ASC NULLS LAST;
-```
-
 `include()` added a `LEFT JOIN` on `team`, whose columns come back under `j1_team__` names.
 
-A forward relation nothing loaded reads as an *unloaded instance*: a real `Team` holding only its key. Its key reads with no query, any other column is refused, and `await player.team.load()` fills that same object in place and returns it. A new session shows it, since the session this page runs in already holds the Rustaceans:
+A forward relation nothing loaded reads as an *unloaded instance*: a real `Team` holding only its key. Its key reads with no query, any other column is refused, and `await player.team.load()` fills that same object in place and returns it. A new session shows it, since the session this page runs in already holds the Rustaceans.
 
-```python
---8<-- "docs/examples/relationships.py:unloaded"
-```
+The fetch and the load send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:unloaded"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:unloaded (sqlite)
+    SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id"
+    FROM "player"
+    WHERE "player"."id" = ?
+    LIMIT ?;
+
+    SELECT "team"."id", "team"."name"
+    FROM "team"
+    WHERE "team"."id" = ?
+    LIMIT ?;
+    ```
 
 It prints:
 
@@ -251,20 +284,7 @@ InstanceNotLoaded: Team(id=1) is not loaded. Read it after include(lambda player
 True Rustaceans
 ```
 
-Reading `fetched.team` and its `id` sent nothing. Reading `name` raised `InstanceNotLoaded`, whose message names both ways to load the team, and `.load()` filled the object the relation already held, so `team is fetched.team`. The fetch and the load send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:unloaded (sqlite)
-SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id"
-FROM "player"
-WHERE "player"."id" = ?
-LIMIT ?;
-
-SELECT "team"."id", "team"."name"
-FROM "team"
-WHERE "team"."id" = ?
-LIMIT ?;
-```
+Reading `fetched.team` and its `id` sent nothing. Reading `name` raised `InstanceNotLoaded`, whose message names both ways to load the team, and `.load()` filled the object the relation already held, so `team is fetched.team`.
 
 The second `SELECT` is the one `.load()` sent, by the key the unloaded instance held. Inside one session the unloaded instance is the row's one object, so any later fetch of that team fills it too; [Identity map](../concepts/identity-map.md#the-unloaded-instance) shows it.
 
@@ -286,15 +306,15 @@ The [`Field`][ferro.Field], [`Forward`][ferro.Forward], [`Reverse`][ferro.Revers
 
 ## One-to-one
 
-Add `unique=True` to a foreign-key column to allow at most one child per parent. `Profile.player_id` is unique, so `Player.profile`, its reverse side `Reverse("player_id")`, holds at most one row. Like every reverse relation it is a query, annotated `Relation[list["Profile"]]`, and `.first()` reads that row or `None`:
+Add `unique=True` to a foreign-key column to allow at most one child per parent. `Profile.player_id` is unique, so `Player.profile`, its reverse side `Reverse("player_id")`, holds at most one row. Like every reverse relation it is a query, annotated `Relation[list["Profile"]]`, and `.first()` reads that row or `None`.
 
-```python
---8<-- "docs/examples/relationships.py:one-to-one"
-```
+The create and the two reads send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
-Ferris's profile comes back as one `Profile`, and `assert profile is not None` tells a type checker so before `profile.bio` is read. Corro has none, so `await corro.profile.first()` returns `None`. Ferro backs `unique=True` with a unique index on the foreign-key column, `uq_profile_player_id`, so a second profile for Ferris would fail. That index also serves lookups. `index=True` beside it adds a second index, `idx_profile_player_id`, that only costs writes, so leave it out.
+=== "Python"
 
-The create and the two reads send these statements. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+    ```python
+    --8<-- "docs/examples/relationships.py:one-to-one"
+    ```
 
 === "SQLite"
 
@@ -334,17 +354,21 @@ The create and the two reads send these statements. Each single-row `INSERT` ask
     LIMIT $2;
     ```
 
+Ferris's profile comes back as one `Profile`, and `assert profile is not None` tells a type checker so before `profile.bio` is read. Corro has none, so `await corro.profile.first()` returns `None`. Ferro backs `unique=True` with a unique index on the foreign-key column, `uq_profile_player_id`, so a second profile for Ferris would fail. That index also serves lookups. `index=True` beside it adds a second index, `idx_profile_player_id`, that only costs writes, so leave it out.
+
 Each read of the one-to-one side is a `SELECT` on `profile` by `player_id` with a `LIMIT` of 1.
 
 ## Many-to-many
 
-Declare [`ManyToMany(through="player_tournaments")`][ferro.ManyToMany] on one side and `Reverse("tournaments")`, naming that attribute, on the other. `Player.tournaments` and `Tournament.players` are the two sides. Enter players in tournaments, then read both directions:
+Declare [`ManyToMany(through="player_tournaments")`][ferro.ManyToMany] on one side and `Reverse("tournaments")`, naming that attribute, on the other. `Player.tournaments` and `Tournament.players` are the two sides. Enter players in tournaments, then read both directions.
 
-```python
---8<-- "docs/examples/relationships.py:many-to-many"
-```
+The creates, the links and the two reads send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
-Ferris entered both tournaments, and the Spring Open has Ferris and Gordon. The creates, the links and the two reads send these statements. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:many-to-many"
+    ```
 
 === "SQLite"
 
@@ -408,53 +432,61 @@ Ferris entered both tournaments, and the Spring Open has Ferris and Gordon. The 
     ORDER BY "player"."name" ASC NULLS LAST;
     ```
 
-Each `add()` is one `INSERT` into the join table, and each side reads through it with an `INNER JOIN`. Both sides are queries with three link methods, `add(*instances)`, `remove(*instances)` and `clear()`:
+Ferris entered both tournaments, and the Spring Open has Ferris and Gordon.
 
-```python
---8<-- "docs/examples/relationships.py:m2m-remove"
-```
+Each `add()` is one `INSERT` into the join table, and each side reads through it with an `INNER JOIN`. Both sides are queries with three link methods, `add(*instances)`, `remove(*instances)` and `clear()`.
+
+The calls send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:m2m-remove"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:m2m-remove (sqlite)
+    DELETE
+    FROM "player_tournaments"
+    WHERE "player_id" = ? AND "tournament_id" IN (?);
+
+    SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
+    FROM "tournament"
+    INNER JOIN "player_tournaments" ON "tournament"."id" = "player_tournaments"."tournament_id"
+    WHERE "player_tournaments"."player_id" = ?;
+
+    DELETE
+    FROM "player_tournaments"
+    WHERE "player_id" = ?;
+
+    SELECT COUNT(*)
+    FROM "tournament"
+    INNER JOIN "player_tournaments" ON "tournament"."id" = "player_tournaments"."tournament_id"
+    WHERE "player_tournaments"."player_id" = ?;
+
+    SELECT COUNT(*)
+    FROM "player"
+    INNER JOIN "player_tournaments" ON "player"."id" = "player_tournaments"."player_id"
+    WHERE "player_tournaments"."tournament_id" = ?;
+    ```
 
 `remove()` drops one of Ferris's links and `clear()` drops the rest. The tournaments themselves stay, and so does Gordon's entry. `add()` and `remove()` identify each instance by its primary key, whatever the field is called, so every instance must be saved first.
-
-The calls send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:m2m-remove (sqlite)
-DELETE
-FROM "player_tournaments"
-WHERE "player_id" = ? AND "tournament_id" IN (?);
-
-SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
-FROM "tournament"
-INNER JOIN "player_tournaments" ON "tournament"."id" = "player_tournaments"."tournament_id"
-WHERE "player_tournaments"."player_id" = ?;
-
-DELETE
-FROM "player_tournaments"
-WHERE "player_id" = ?;
-
-SELECT COUNT(*)
-FROM "tournament"
-INNER JOIN "player_tournaments" ON "tournament"."id" = "player_tournaments"."tournament_id"
-WHERE "player_tournaments"."player_id" = ?;
-
-SELECT COUNT(*)
-FROM "player"
-INNER JOIN "player_tournaments" ON "player"."id" = "player_tournaments"."player_id"
-WHERE "player_tournaments"."tournament_id" = ?;
-```
 
 `remove()` and `clear()` delete rows of the join table only.
 
 ### The join table
 
-Ferro creates the join table itself, under the name `through=` gives it, here `player_tournaments`, with one `<table>_id` column for each side. The name comes from `through=` alone, so renaming the model or the attribute leaves the table as it is. Print its statements from the `create_tables()` report:
+Ferro creates the join table itself, under the name `through=` gives it, here `player_tournaments`, with one `<table>_id` column for each side. The name comes from `through=` alone, so renaming the model or the attribute leaves the table as it is. Print its statements from the `create_tables()` report.
 
-```python
---8<-- "docs/examples/relationships.py:join-table-ddl"
-```
+It prints the statements in the SQLite and PostgreSQL tabs, laid out one column per line. PostgreSQL runs them under a lock timeout:
 
-It prints these statements, laid out one column per line. PostgreSQL runs them under a lock timeout:
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:join-table-ddl"
+    ```
 
 === "SQLite"
 
@@ -504,15 +536,15 @@ Both link columns cascade, so deleting a player or a tournament deletes its link
 
 ## Self-referential relations
 
-A model can point at itself, for mentors, org charts, threads or category trees. `Player.mentor_id` points at `Player`. A class cannot name itself while it is being defined, so `foreign_key=` takes the string `"Player"` and the relation is annotated with the string `"Player | None"`. The column is optional because its annotation is `int | None`:
+A model can point at itself, for mentors, org charts, threads or category trees. `Player.mentor_id` points at `Player`. A class cannot name itself while it is being defined, so `foreign_key=` takes the string `"Player"` and the relation is annotated with the string `"Player | None"`. The column is optional because its annotation is `int | None`.
 
-```python
---8<-- "docs/examples/relationships.py:self-referential"
-```
+The create and the mentees read send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
-Crabby's mentor is Ferris, and Ferris's mentees are Crabby. Ferris has no mentor, which `mentor_id: int | None` allows. `crabby.mentor` is typed `Player | None`, so the block checks it is not `None` before loading it.
+=== "Python"
 
-The create and the mentees read send these statements. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+    ```python
+    --8<-- "docs/examples/relationships.py:self-referential"
+    ```
 
 === "SQLite"
 
@@ -540,30 +572,36 @@ The create and the mentees read send these statements. Each single-row `INSERT` 
     WHERE "player"."mentor_id" = $1;
     ```
 
+Crabby's mentor is Ferris, and Ferris's mentees are Crabby. Ferris has no mentor, which `mentor_id: int | None` allows. `crabby.mentor` is typed `Player | None`, so the block checks it is not `None` before loading it.
+
 `crabby.mentor` is the `ferris` this session holds, so `await mentor.load()` sends nothing, and `ferris.mentees` filters `player` on `mentor_id`.
 
 ## Nullable relations
 
-A relation is optional when its foreign-key column is. `Tournament.winner_id` is `int | None` with a `None` default, and `Tournament.winner` is annotated `Relation[Team | None]`, so a tournament can exist before anyone wins it. Nullability comes from the column's annotation alone:
+A relation is optional when its foreign-key column is. `Tournament.winner_id` is `int | None` with a `None` default, and `Tournament.winner` is annotated `Relation[Team | None]`, so a tournament can exist before anyone wins it. Nullability comes from the column's annotation alone.
 
-```python
---8<-- "docs/examples/relationships.py:nullable"
-```
+The save and the query send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:nullable"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:nullable (sqlite)
+    UPDATE "tournament"
+    SET "name" = ?, "winner_id" = ?
+    WHERE "id" = ?;
+
+    SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
+    FROM "tournament"
+    WHERE "tournament"."winner_id" = ?;
+    ```
 
 The Autumn Cup has no winner, so its `winner_id` is `None`. Setting `winner_id` and saving records the Rustaceans' Spring Open win, and `rustaceans.titles` finds it.
-
-The save and the query send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:nullable (sqlite)
-UPDATE "tournament"
-SET "name" = ?, "winner_id" = ?
-WHERE "id" = ?;
-
-SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
-FROM "tournament"
-WHERE "tournament"."winner_id" = ?;
-```
 
 `save()` wrote `winner_id` with the rest of the row, and `rustaceans.titles` filters on it.
 
@@ -571,11 +609,28 @@ WHERE "tournament"."winner_id" = ?;
 
 ## Assigning a relation
 
-Assigning a forward relation sets its foreign-key column. Move Ferris to the Gophers and back, clear Crabby's mentor, then try three assignments Ferro refuses:
+Assigning a forward relation sets its foreign-key column. Move Ferris to the Gophers and back, clear Crabby's mentor, then try three assignments Ferro refuses.
 
-```python
---8<-- "docs/examples/relationships.py:assign"
-```
+The two saves send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:assign"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:assign (sqlite)
+    UPDATE "player"
+    SET "name" = ?, "team_id" = ?, "mentor_id" = ?
+    WHERE "id" = ?;
+
+    UPDATE "player"
+    SET "name" = ?, "team_id" = ?, "mentor_id" = ?
+    WHERE "id" = ?;
+    ```
 
 It prints:
 
@@ -591,51 +646,42 @@ TypeError: Player.team: team_id is not nullable, so the relation cannot be None.
 
 `ferris.team = gophers` set `team_id` to the Gophers' id and kept `gophers` as the loaded relation, so reading `ferris.team` needs no query. Setting `team_id` directly dropped that loaded relation: `ferris.team` then read as the Rustaceans this session holds. `crabby.mentor = None` cleared the optional key. Each refusal names its fix: a relation takes an instance of its own model, saved so it has a key, and `None` only when its column is optional. A type checker reports the first and third before the code runs, which is why the block types `wrong` as `Any`.
 
-The two saves send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:assign (sqlite)
-UPDATE "player"
-SET "name" = ?, "team_id" = ?, "mentor_id" = ?
-WHERE "id" = ?;
-
-UPDATE "player"
-SET "name" = ?, "team_id" = ?, "mentor_id" = ?
-WHERE "id" = ?;
-```
-
 Each `UPDATE` writes `team_id` with the rest of the row. Assigning sent nothing until `save()`.
 
 ## Building with a related instance
 
-A new row takes the related instance's key. A primary key declared `id: int | None = Field(default=None, primary_key=True)` is `None` until the row is saved, and a type checker reads the declared type, not the saved state. So in a constructor it reports `team_id=rustaceans.id` as `int | None` where `int` is required. `rustaceans.pk` is the same key typed `int`. There are three ways to write it that type-check clean:
+A new row takes the related instance's key. A primary key declared `id: int | None = Field(default=None, primary_key=True)` is `None` until the row is saved, and a type checker reads the declared type, not the saved state. So in a constructor it reports `team_id=rustaceans.id` as `int | None` where `int` is required. `rustaceans.pk` is the same key typed `int`. There are three ways to write it that type-check clean.
 
-```python
---8<-- "docs/examples/relationships.py:build"
-```
+The three writes send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:build"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:build (sqlite)
+    INSERT INTO "player" ("name", "team_id", "mentor_id")
+    VALUES (?, ?, ?)
+    RETURNING "id";
+
+    INSERT INTO "tournament" ("name", "winner_id")
+    VALUES (?, ?)
+    RETURNING "id";
+
+    INSERT INTO "player" ("name", "team_id", "mentor_id")
+    VALUES (?, ?, ?)
+    RETURNING "id";
+    ```
 
 Rusty, the Winter Cup and Oxide are each saved a different way:
 
 - `await Player.create(name="Rusty", team_id=rustaceans.id)` passes the key as it is. A type checker does not check `create()`'s arguments today, so it reports nothing here, right or wrong.
 - `winter.winner = gophers` builds the row first and assigns the relation. It suits an optional key, which the constructor can leave out; a required key cannot be left out.
 - `Player(name="Oxide", team_id=rustaceans.pk)` passes [`pk`][ferro.Model.pk], the saved key typed without `None`, so the constructor type-checks with no `assert` before it. On an instance that is not saved yet, `pk` raises a `RuntimeError` that says to save it first.
-
-The three writes send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:build (sqlite)
-INSERT INTO "player" ("name", "team_id", "mentor_id")
-VALUES (?, ?, ?)
-RETURNING "id";
-
-INSERT INTO "tournament" ("name", "winner_id")
-VALUES (?, ?)
-RETURNING "id";
-
-INSERT INTO "player" ("name", "team_id", "mentor_id")
-VALUES (?, ?, ?)
-RETURNING "id";
-```
 
 Each is one `INSERT`, the key written like any other column.
 
@@ -651,35 +697,39 @@ Each is one `INSERT`, the key written like any other column.
 | `"SET DEFAULT"` | The foreign-key column is reset to its column default. |
 | `"NO ACTION"` | Like `RESTRICT`, the delete fails while child rows exist; the database checks at the end of the statement rather than at once. |
 
-Delete the Rustaceans, and each rule in the roster runs:
+Delete the Rustaceans, and each rule in the roster runs.
 
-```python
---8<-- "docs/examples/relationships.py:on-delete"
-```
+The delete and the checks send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:on-delete"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- relationships.py:on-delete (sqlite)
+    DELETE
+    FROM "team"
+    WHERE "team"."id" = ?;
+
+    SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id"
+    FROM "player"
+    WHERE TRUE;
+
+    SELECT COUNT(*)
+    FROM "profile"
+    WHERE TRUE;
+
+    SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
+    FROM "tournament"
+    WHERE "tournament"."id" = ?
+    LIMIT ?;
+    ```
 
 Corro, Ferris, Crabby, Rusty and Oxide go with their team (`CASCADE` on `Player.team_id`), and Ferris's profile goes with Ferris (`CASCADE` on `Profile.player_id`). The Spring Open stays, with no winner (`SET NULL` on `Tournament.winner_id`). Gordon plays for the Gophers and stays. Had only Ferris been deleted, `SET NULL` on `Player.mentor_id` would have kept Crabby, with no mentor.
-
-The delete and the checks send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- relationships.py:on-delete (sqlite)
-DELETE
-FROM "team"
-WHERE "team"."id" = ?;
-
-SELECT "player"."id", "player"."mentor_id", "player"."name", "player"."team_id"
-FROM "player"
-WHERE TRUE;
-
-SELECT COUNT(*)
-FROM "profile"
-WHERE TRUE;
-
-SELECT "tournament"."id", "tournament"."name", "tournament"."winner_id"
-FROM "tournament"
-WHERE "tournament"."id" = ?
-LIMIT ?;
-```
 
 Ferro sends one `DELETE`; the database applies each `on_delete` rule itself.
 

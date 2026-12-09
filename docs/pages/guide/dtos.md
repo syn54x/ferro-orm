@@ -6,11 +6,38 @@ description: "Declare which columns cross your API as a model's DTOs, read, crea
 
 This guide shows how to declare a model's DTOs, the columns that may cross your application's boundary, read and write rows through them, and serve them from a route you write on FastAPI or Litestar.
 
-Every call runs inside a session. Connect, open one, add two authors and four articles, and read one article back through a read DTO:
+Every call runs inside a session. Connect, open one, add two authors and four articles, and read one article back through a read DTO.
 
-```python
---8<-- "docs/examples/dtos.py:session"
-```
+Every example on this page that sends SQL shows it in a tab beside its code, captured from Ferro when the example runs. The route sections are the exception: they show the HTTP requests and responses, since their statements are the kinds the reading, creating and updating sections already show.
+
+Here, the two creates, the four-row insert and the read send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:session"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:session (sqlite)
+    INSERT INTO "author" ("name", "email", "password_hash")
+    VALUES (?, ?, ?)
+    RETURNING "id";
+
+    INSERT INTO "author" ("name", "email", "password_hash")
+    VALUES (?, ?, ?)
+    RETURNING "id";
+
+    INSERT INTO "article" ("title", "summary", "body", "is_draft", "author_id")
+    VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?);
+
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
+    FROM "article"
+    WHERE "article"."id" = ?
+    LIMIT ?;
+    ```
 
 It prints:
 
@@ -20,27 +47,6 @@ id=1 title='Notes on the Analytical Engine' body='The engine weaves algebraic pa
 ```
 
 The row carries the three columns `ArticleRead` lists, and nothing else. The blocks below run inside this session; see [Sessions](connections.md#sessions).
-
-Every example on this page that sends SQL is followed by it, captured from Ferro when the example runs. The route sections are the exception: they show the HTTP requests and responses, since their statements are the kinds the reading, creating and updating sections already show. The two creates, the four-row insert and the read send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:session (sqlite)
-INSERT INTO "author" ("name", "email", "password_hash")
-VALUES (?, ?, ?)
-RETURNING "id";
-
-INSERT INTO "author" ("name", "email", "password_hash")
-VALUES (?, ?, ?)
-RETURNING "id";
-
-INSERT INTO "article" ("title", "summary", "body", "is_draft", "author_id")
-VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?);
-
-SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
-FROM "article"
-WHERE "article"."id" = ?
-LIMIT ?;
-```
 
 The read selects `id`, `title` and `body` only: the columns `summary`, `is_draft` and `author_id` never leave the database.
 
@@ -154,26 +160,30 @@ Every refusal names the fix, and for a value that is not a column the fix is a c
 
 ## Reading through a read DTO
 
-A read DTO is a reader: a class with the model's read entry points, `get`, `get_or_none`, `all`, `where` and `using`, that fetches only its own columns. A predicate may filter on a column the reader does not list:
+A read DTO is a reader: a class with the model's read entry points, `get`, `get_or_none`, `all`, `where` and `using`, that fetches only its own columns. A predicate may filter on a column the reader does not list.
 
-```python
---8<-- "docs/examples/dtos.py:read"
-```
+The query sends the statement in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:read"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:read (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
+    FROM "article"
+    WHERE "article"."is_draft" = ?;
+    ```
 
 It prints:
 
 <!-- prints: dtos.py:read -->
 ```text
 id=4 title='An Unsigned Letter' body='No one has claimed this letter yet.'
-```
-
-The query sends this; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:read (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
-FROM "article"
-WHERE "article"."is_draft" = ?;
 ```
 
 The `WHERE` clause reads `is_draft`, and the `SELECT` lists only `id`, `title` and `body`. A predicate compares a boolean column with `==`, `article.is_draft == False`: negating the column with Python's `not` hands `where()` a plain `bool`, which it refuses.
@@ -193,11 +203,25 @@ TypeError: ArticleRead rows are read-only: fetch the row with `await Article.get
 
 ### A nested reader
 
-`ArticleWithAuthor` nests the article's author as `AuthorCard`, `Read(..., nested={"author": "AuthorCard"})`, naming the forward relation and the related model's read DTO. A nested reader loads its related row in the same statement:
+`ArticleWithAuthor` nests the article's author as `AuthorCard`, `Read(..., nested={"author": "AuthorCard"})`, naming the forward relation and the related model's read DTO. A nested reader loads its related row in the same statement.
 
-```python
---8<-- "docs/examples/dtos.py:nested"
-```
+The query sends the one statement in the SQL tab, with one `LEFT JOIN`; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:nested"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:nested (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    FROM "article"
+    LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
+    WHERE "article"."is_draft" = ?;
+    ```
 
 It prints:
 
@@ -208,25 +232,35 @@ id=2 title='The Education of a Computer' author=AuthorCard(id=2, name='Grace Hop
 id=4 title='An Unsigned Letter' author=None
 ```
 
-The query sends one statement with one `LEFT JOIN`; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:nested (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
-FROM "article"
-LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
-WHERE "article"."is_draft" = ?;
-```
-
 The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0"` says whether the article has an author row, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. Ferro asks whether the key `IS NOT NULL` rather than selecting it, so a nested reader that does not list the key never fetches it. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
 
 ### Paging
 
-A reader query pages from its own rows. Order it, take a page with `limit()`, and pass the page's last row to `after()` for the next one:
+A reader query pages from its own rows. Order it, take a page with `limit()`, and pass the page's last row to `after()` for the next one.
 
-```python
---8<-- "docs/examples/dtos.py:paging"
-```
+The two pages send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:paging"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:paging (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
+    FROM "article"
+    WHERE "article"."is_draft" = ?
+    ORDER BY "id" ASC NULLS LAST
+    LIMIT ?;
+
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
+    FROM "article"
+    WHERE "article"."is_draft" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)
+    ORDER BY "id" ASC NULLS LAST;
+    ```
 
 It prints:
 
@@ -235,27 +269,33 @@ It prints:
 [1, 2] [4]
 ```
 
-The two pages send these statements; on PostgreSQL only the placeholders differ:
+The second page starts after row 2. A nesting reader pages by a column of its nested row the same way.
 
-```sql
--- dtos.py:paging (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
-FROM "article"
-WHERE "article"."is_draft" = ?
-ORDER BY "id" ASC NULLS LAST
-LIMIT ?;
+The two pages send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
 
-SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
-FROM "article"
-WHERE "article"."is_draft" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)
-ORDER BY "id" ASC NULLS LAST;
-```
+=== "Python"
 
-The second page starts after row 2. A nesting reader pages by a column of its nested row the same way:
+    ```python
+    --8<-- "docs/examples/dtos.py:nested-paging"
+    ```
 
-```python
---8<-- "docs/examples/dtos.py:nested-paging"
-```
+=== "SQL"
+
+    ```sql
+    -- dtos.py:nested-paging (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    FROM "article"
+    LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
+    WHERE "article"."is_draft" = ?
+    ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST
+    LIMIT ?;
+
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    FROM "article"
+    LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
+    WHERE "article"."is_draft" = ? AND ("j1_author"."name" > ? OR "j1_author"."name" IS NULL OR ("j1_author"."name" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)))
+    ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST;
+    ```
 
 It prints:
 
@@ -264,33 +304,28 @@ It prints:
 [1, 2] [4]
 ```
 
-The two pages send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:nested-paging (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
-FROM "article"
-LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
-WHERE "article"."is_draft" = ?
-ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST
-LIMIT ?;
-
-SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
-FROM "article"
-LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
-WHERE "article"."is_draft" = ? AND ("j1_author"."name" > ? OR "j1_author"."name" IS NULL OR ("j1_author"."name" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)))
-ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST;
-```
-
 A reader row gives `after()` and `before()` its position only for the order keys the reader lists, here `author.name` and `id`. For any other key the call is refused, naming the column to add to the reader.
 
 ### A declared reader as a return type
 
-A declared reader is a type, so a function that returns its rows can say so. A type checker reads `ArticleCard.where(...).all()` as `list[ArticleCard]`:
+A declared reader is a type, so a function that returns its rows can say so. A type checker reads `ArticleCard.where(...).all()` as `list[ArticleCard]`.
 
-```python
---8<-- "docs/examples/dtos.py:declared-read"
-```
+The query sends the statement in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:declared-read"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:declared-read (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title"
+    FROM "article"
+    WHERE "article"."is_draft" = ?;
+    ```
 
 It prints:
 
@@ -299,22 +334,26 @@ It prints:
 [ArticleCard(id=1, title='Notes on the Analytical Engine'), ArticleCard(id=2, title='The Education of a Computer'), ArticleCard(id=4, title='An Unsigned Letter')]
 ```
 
-The query sends this; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:declared-read (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title"
-FROM "article"
-WHERE "article"."is_draft" = ?;
-```
-
 ## Creating through a write DTO
 
-A write DTO's class makes a body: the values a client sent, with their keys checked and their values not yet validated. A framework binds a body from the request's JSON bytes, which `TypeAdapter(ArticleCreate).validate_json(raw)` does by hand. `create_instance()` then hands the values to the model, which validates the whole new row once, and takes the values only the server knows as keywords:
+A write DTO's class makes a body: the values a client sent, with their keys checked and their values not yet validated. A framework binds a body from the request's JSON bytes, which `TypeAdapter(ArticleCreate).validate_json(raw)` does by hand. `create_instance()` then hands the values to the model, which validates the whole new row once, and takes the values only the server knows as keywords.
 
-```python
---8<-- "docs/examples/dtos.py:create"
-```
+`save()` sends the one `INSERT` in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:create"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:create (sqlite)
+    INSERT INTO "article" ("title", "summary", "body", "is_draft", "author_id")
+    VALUES (?, ?, ?, ?, ?)
+    RETURNING "id";
+    ```
 
 It prints:
 
@@ -322,15 +361,6 @@ It prints:
 ```text
 {'title': 'On Computable Numbers', 'body': 'A number is computable if...'}
 5 On Computable Numbers 1
-```
-
-`save()` sends one `INSERT`; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:create (sqlite)
-INSERT INTO "article" ("title", "summary", "body", "is_draft", "author_id")
-VALUES (?, ?, ?, ?, ?)
-RETURNING "id";
 ```
 
 The client sent `title` and `body`, and the server added `author_id`. `ArticleCreate(title=..., body=...)` builds a body by keyword in code, and an editor reads those keywords as typed, every declared field required.
@@ -394,31 +424,35 @@ The note is the line a route's traceback ends with when the app has not register
 
 ## Updating through an update DTO
 
-An update DTO's body holds only the columns the client sent. `update_instance(row)` applies them to a fetched row and returns their names, ready for `save(only=...)`:
+An update DTO's body holds only the columns the client sent. `update_instance(row)` applies them to a fetched row and returns their names, ready for `save(only=...)`.
 
-```python
---8<-- "docs/examples/dtos.py:update"
-```
+The fetch and the save send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:update"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:update (sqlite)
+    SELECT "article"."author_id", "article"."body", "article"."id", "article"."is_draft", "article"."summary", "article"."title"
+    FROM "article"
+    WHERE "article"."id" = ?
+    LIMIT ?;
+
+    UPDATE "article"
+    SET "summary" = ?, "is_draft" = ?
+    WHERE "id" = ?;
+    ```
 
 It prints:
 
 <!-- prints: dtos.py:update -->
 ```text
 ['is_draft', 'summary'] False
-```
-
-The fetch and the save send these statements; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:update (sqlite)
-SELECT "article"."author_id", "article"."body", "article"."id", "article"."is_draft", "article"."summary", "article"."title"
-FROM "article"
-WHERE "article"."id" = ?
-LIMIT ?;
-
-UPDATE "article"
-SET "summary" = ?, "is_draft" = ?
-WHERE "id" = ?;
 ```
 
 The `UPDATE` sets `summary` and `is_draft` and leaves `title` alone. `update_instance(row)` applies the body through the row's [`patch()`](mutations.md#partial-updates-from-a-mapping-with-patch), so each sent column is validated once and written. A column a validator changes, such as a `slug` a model validator derives from `title`, is applied with the sent ones; [Partial updates from a mapping](mutations.md#partial-updates-from-a-mapping-with-patch) shows it. An empty body sends no columns, so `update_instance(row)` returns an empty set and the save sends no statement. A `null` for `summary` clears it, since the column stores `NULL`. A `null` for `title` is refused, since the column does not:
@@ -604,11 +638,24 @@ A DTO lists its model's columns and nothing else. For a value that is not a colu
 
 ### A response class of your own
 
-`ArticleTeaser` sends a reading time worked out from the article's body, which no column stores. Fill it from `ArticleRead` rows:
+`ArticleTeaser` sends a reading time worked out from the article's body, which no column stores. Fill it from `ArticleRead` rows.
 
-```python
---8<-- "docs/examples/dtos.py:teaser"
-```
+The fetch sends the statement in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:teaser"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:teaser (sqlite)
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
+    FROM "article"
+    WHERE TRUE;
+    ```
 
 It prints:
 
@@ -617,39 +664,34 @@ It prints:
 id=1 title='Notes on the Analytical Engine' reading_minutes=1
 ```
 
-The fetch sends this; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:teaser (sqlite)
-SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."body" AS "body"
-FROM "article"
-WHERE TRUE;
-```
-
 The reader fetches the three columns, and Python works out `reading_minutes` from `body`.
 
 ### A request class of your own
 
-`SignUp` takes a password, which no column stores. Its column values go to the write DTO `AuthorCreate` as a mapping, and the password becomes the server value `password_hash`, hashed with the standard library's `hashlib.scrypt` and a random salt:
+`SignUp` takes a password, which no column stores. Its column values go to the write DTO `AuthorCreate` as a mapping, and the password becomes the server value `password_hash`, hashed with the standard library's `hashlib.scrypt` and a random salt.
 
-```python
---8<-- "docs/examples/dtos.py:sign-up"
-```
+`save()` sends the one `INSERT` in the SQL tab; on PostgreSQL only the placeholders differ:
+
+=== "Python"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:sign-up"
+    ```
+
+=== "SQL"
+
+    ```sql
+    -- dtos.py:sign-up (sqlite)
+    INSERT INTO "author" ("name", "email", "password_hash")
+    VALUES (?, ?, ?)
+    RETURNING "id";
+    ```
 
 It prints:
 
 <!-- prints: dtos.py:sign-up -->
 ```text
 3 Katherine Johnson katherine@example.com
-```
-
-`save()` sends one `INSERT`; on PostgreSQL only the placeholders differ:
-
-```sql
--- dtos.py:sign-up (sqlite)
-INSERT INTO "author" ("name", "email", "password_hash")
-VALUES (?, ?, ?)
-RETURNING "id";
 ```
 
 The body is made by `TypeAdapter(author_create).validate_python(...)`, not built by keyword, so a name or email the model refuses stays the client's error, reported at the key the client sent.
