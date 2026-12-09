@@ -1,6 +1,71 @@
 # CHANGELOG
 
 
+## v0.31.0 (2026-12-09)
+
+### Bug Fixes
+
+- A column is named after its field and typed from what the field stores (#1056, #1062, #1071,
+  #1076, #1065) ([#1079](https://github.com/syn54x/ferro-orm/pull/1079),
+  [`0d8a714`](https://github.com/syn54x/ferro-orm/commit/0d8a7146e1b52fd85d907b8c03f324bdf4232675))
+
+- A rollback undoes a delivered settings value and Ferro never sends it again (savepoints, and
+  connection delivery) (#1091) ([#1093](https://github.com/syn54x/ferro-orm/pull/1093),
+  [`e6ff38c`](https://github.com/syn54x/ferro-orm/commit/e6ff38ca4cfd1ab4c97c1b9aa82eb714883177e2))
+
+- A row save() wrote reads back as the instance held it (#1058, #1064, #1067, #1077)
+  ([#1080](https://github.com/syn54x/ferro-orm/pull/1080),
+  [`85ebc83`](https://github.com/syn54x/ferro-orm/commit/85ebc837b26df19c4399942936f5c18d7a29de81))
+
+- A set_config whose delivery fails leaves the session's settings copy at the old value, and a
+  nested session inherits it (#1090) ([#1092](https://github.com/syn54x/ferro-orm/pull/1092),
+  [`4dfa86a`](https://github.com/syn54x/ferro-orm/commit/4dfa86a0d35df05483f7746bd43f98d99305db0e))
+
+- A strict field cannot be set from JSON: model_validate_json refuses what a plain Pydantic model
+  accepts (#1070) ([#1081](https://github.com/syn54x/ferro-orm/pull/1081),
+  [`67c1ab6`](https://github.com/syn54x/ferro-orm/commit/67c1ab64da86d85532e7ffb1b36702c80789582f))
+
+- Concurrent session.set_config on two keys can lose the last writes to one key on Postgres
+  (intermittent) (#837) ([#1088](https://github.com/syn54x/ferro-orm/pull/1088),
+  [`cecad7b`](https://github.com/syn54x/ferro-orm/commit/cecad7b9d362fa9ce6d917955ac4872a2b85e2d2))
+
+- The unloaded-instance serialization guard costs 2x on every dump (#925)
+  ([#1031](https://github.com/syn54x/ferro-orm/pull/1031),
+  [`264ec92`](https://github.com/syn54x/ferro-orm/commit/264ec9288391226c895a2a5d8f83b75187899564))
+
+### Continuous Integration
+
+- The packaging smoke check installs the wheel it built, not PyPI's
+  ([#1142](https://github.com/syn54x/ferro-orm/pull/1142),
+  [`73f95a5`](https://github.com/syn54x/ferro-orm/commit/73f95a5ba6b05bbb7d9fd4795cf9e8374b7d4f57))
+
+### Documentation
+
+- AGENTS.md calls order_by on the model class, which raises a bare AttributeError (#1075)
+  ([#1078](https://github.com/syn54x/ferro-orm/pull/1078),
+  [`0117730`](https://github.com/syn54x/ferro-orm/commit/0117730274dc27e9318293171b1e530074153eb1))
+
+- Design every public interface for the Ferro developer, from their wish code
+  ([#1114](https://github.com/syn54x/ferro-orm/pull/1114),
+  [`f620583`](https://github.com/syn54x/ferro-orm/commit/f6205833c0f6ecf0b675eb61b20853cd8491f84a))
+
+### Features
+
+- A typed primary-key accessor, so a saved instance's key type-checks (#906)
+  ([#1032](https://github.com/syn54x/ferro-orm/pull/1032),
+  [`61b41ae`](https://github.com/syn54x/ferro-orm/commit/61b41aee3382cf40dd527c0b71e5be5c3b26495b))
+
+- DTOs made in memory: model readers, ModelInput / ModelUpdate, and FastAPI and Litestar route
+  pieces (#1074) ([#1123](https://github.com/syn54x/ferro-orm/pull/1123),
+  [`41d67e8`](https://github.com/syn54x/ferro-orm/commit/41d67e823aa0a8b30421ad72aba7ef014a7ac37f))
+
+### Testing
+
+- Local Postgres runs stay fast: a test builds only its own module's models, and killed runs'
+  leftovers are swept (#1086, #1082) ([#1089](https://github.com/syn54x/ferro-orm/pull/1089),
+  [`ec8f284`](https://github.com/syn54x/ferro-orm/commit/ec8f284da8e357492e0da807c915ded6e2c5feb9))
+
+
 ## v0.30.0 (2026-12-01)
 
 ### Bug Fixes
