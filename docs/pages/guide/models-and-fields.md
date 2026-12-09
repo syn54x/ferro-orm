@@ -563,9 +563,7 @@ Before the first `save()` there is no row, so `direction` is `None`. `save()` as
 
 Neither statement lists `direction` among the columns it writes. A fetched instance carries the stored value, and `model_dump()` includes it. [`bulk_create()`](mutations.md) reads nothing back, so its instances keep `None`, as they keep `None` for an auto-assigned `id`.
 
-A generated column filters, orders and projects like any other column. The money that went out.
-
-The query compares the stored column, which `index=True` covers; on PostgreSQL only the placeholder differs:
+A generated column filters, orders and projects like any other column. This query finds the money that went out. Its statement, in the SQL tab, compares the stored column, which `index=True` covers; on PostgreSQL only the placeholder differs:
 
 === "Python"
 

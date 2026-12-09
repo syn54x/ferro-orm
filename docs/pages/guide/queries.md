@@ -8,7 +8,7 @@ This guide shows how to read rows with Ferro: filter them with a lambda, order a
 
 Here is a whole program. It connects, opens a session, and asks for every transaction of 100 or more going out, largest first.
 
-Awaiting `all()` sends the statement in the SQL tab; on PostgreSQL only the placeholders differ, `$1` where SQLite has `?`:
+Every example on this page shows the SQL it sends in a tab beside its code, captured from Ferro when the example runs. Here, awaiting `all()` sends the statement in the SQL tab; on PostgreSQL only the placeholders differ, `$1` where SQLite has `?`:
 
 === "Python"
 
@@ -35,8 +35,6 @@ To savings -500
 ```
 
 `where()` takes a lambda whose parameter stands for one row, and `order_by()` takes a lambda naming the column to sort by. Nothing reaches the database until you await `all()`. The values in a query are always sent as parameters, never pasted into the SQL. Every query on this page runs inside a session like this one; see [Sessions](connections.md#sessions) for why and how to open one.
-
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs.
 
 The query names every column of `transaction`, the filter compares `amount` with a placeholder, and `NULLS LAST` fixes where `NULL` values sort on both databases.
 
@@ -324,7 +322,7 @@ The `IS NULL` branch is what brings the uncleared rows back.
 
 [`Model.get(pk)`][ferro.models.Model.get] loads one row by its primary key and returns the model, never `None`. A missing row raises `ModelDoesNotExist`, a `LookupError` that carries `.model` and `.pk`, so an HTTP layer can turn it into a 404. When a missing row is normal, use [`get_or_none()`][ferro.models.Model.get_or_none].
 
-The three calls send one statement each, the same statement; on PostgreSQL only the placeholders differ:
+The three calls send one statement each, the same statement, in the SQL tab; on PostgreSQL only the placeholders differ:
 
 === "Python"
 
@@ -476,7 +474,7 @@ The second page starts with a condition on the order keys instead of an `OFFSET`
 
 `after(row)` reads the row's order-key values for you. [`position_of()`][ferro.query.builder.Query.position_of] returns those values as a tuple, which you can put in a cursor and pass back later.
 
-Paging after the tuple sends the same statement as paging after the row. PostgreSQL also casts the date parameters to `date`:
+Paging after the tuple sends the same statement as paging after the row, in the SQLite and PostgreSQL tabs. PostgreSQL also casts the date parameters to `date`:
 
 === "Python"
 
@@ -1741,7 +1739,7 @@ Neither later query names `market_run`; the session matched its row by primary k
 
 Every fetch refreshes the instances a session already holds. A refresh keeps a loaded relation only while the row's foreign key still points at it; if the foreign key changed, the loaded relation is dropped and the relation reads as the account the new key names.
 
-The three statements are the same on PostgreSQL, apart from the placeholders Ferro writes:
+The SQL tab shows the three statements; on PostgreSQL only the placeholders differ:
 
 === "Python"
 

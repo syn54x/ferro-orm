@@ -8,7 +8,7 @@ This guide shows how to total, count and average rows with the five aggregate me
 
 Here is a program that connects, opens a session, adds the four transactions of [the ledger](#the-ledger) and asks for their count, total, average, smallest and largest amount in one query.
 
-`first()` sends the statement in the SQL tab; on PostgreSQL only the placeholders differ, `$1` where SQLite has `?`:
+Every example on this page shows the SQL it sends in a tab beside its code, captured from Ferro when the example runs. Here, `first()` sends the statement in the SQL tab; on PostgreSQL only the placeholders differ, `$1` where SQLite has `?`:
 
 === "Python"
 
@@ -27,8 +27,6 @@ Here is a program that connects, opens a session, adds the four transactions of 
     ```
 
 The single record holds five numbers over the four rows: a count of 4, a total of 115, an average of 28.75, a smallest amount of 10 and a largest of 45. Every query on this page runs inside a session like this one; see [Sessions](connections.md#sessions) for why and how to open one.
-
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs.
 
 Each dict key names an aggregate with `AS`, and `first()` adds a `LIMIT` of 1.
 

@@ -8,7 +8,9 @@ This guide shows how to declare a model's DTOs, the columns that may cross your 
 
 Every call runs inside a session. Connect, open one, add two authors and four articles, and read one article back through a read DTO.
 
-The two creates, the four-row insert and the read send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
+Every example on this page that sends SQL shows it in a tab beside its code, captured from Ferro when the example runs. The route sections are the exception: they show the HTTP requests and responses, since their statements are the kinds the reading, creating and updating sections already show.
+
+Here, the two creates, the four-row insert and the read send the statements in the SQL tab; on PostgreSQL only the placeholders differ:
 
 === "Python"
 
@@ -45,8 +47,6 @@ id=1 title='Notes on the Analytical Engine' body='The engine weaves algebraic pa
 ```
 
 The row carries the three columns `ArticleRead` lists, and nothing else. The blocks below run inside this session; see [Sessions](connections.md#sessions).
-
-Every example on this page that sends SQL is followed by it, captured from Ferro when the example runs. The route sections are the exception: they show the HTTP requests and responses, since their statements are the kinds the reading, creating and updating sections already show.
 
 The read selects `id`, `title` and `body` only: the columns `summary`, `is_draft` and `author_id` never leave the database.
 

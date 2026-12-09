@@ -8,7 +8,7 @@ This guide shows how to link models with foreign keys: a player holds its team's
 
 Here is a whole program. It creates the tables, adds a team and a player, then reads the relation in both directions.
 
-The two creates and the roster read send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
+Every example on this page shows the SQL it sends in a tab beside its code, captured from Ferro when the example runs. Here, the two creates and the roster read send the statements in the SQLite and PostgreSQL tabs. Each single-row `INSERT` asks for the new `id` with `RETURNING`:
 
 === "Python"
 
@@ -59,8 +59,6 @@ Rustaceans ['Ferris']
 
 `ferris.team` is the `Team` this session already holds, so `await ferris.team.load()` returns it without a query. `rustaceans.players` is a query that runs when you call a terminal such as `.all()`. Every example on this page runs inside the session this program opens; see [Sessions](connections.md#sessions) for why and how to open one.
 
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs.
-
 `rustaceans.players.all()` is a `SELECT` on `player` filtered by `team_id`; reading `ferris.team` sent nothing.
 
 ## The roster
@@ -110,9 +108,7 @@ It sends the statement in the SQL tab; on PostgreSQL only the placeholders diffe
 
 `ferris.team_id` is already on the instance, and the count runs one query with no join.
 
-The `player` table shows its two foreign-key columns and their constraints.
-
-PostgreSQL declares `id` as `serial` and runs the statements under a lock timeout:
+The `player` table shows its two foreign-key columns and their constraints. The example prints the statements in the SQLite and PostgreSQL tabs, laid out one column per line. PostgreSQL declares `id` as `serial` and runs the statements under a lock timeout:
 
 === "Python"
 
@@ -153,8 +149,6 @@ PostgreSQL declares `id` as `serial` and runs the statements under a lock timeou
 
     CREATE INDEX IF NOT EXISTS "idx_player_team_id" ON "player" ("team_id");
     ```
-
-It prints these statements, laid out one column per line.
 
 Each foreign key becomes a constraint named `fk_<table>_<column>_<target table>`. `idx_player_team_id` comes from `index=True`; see [Indexing foreign keys](#indexing-foreign-keys).
 
@@ -486,7 +480,7 @@ The calls send the statements in the SQL tab; on PostgreSQL only the placeholder
 
 Ferro creates the join table itself, under the name `through=` gives it, here `player_tournaments`, with one `<table>_id` column for each side. The name comes from `through=` alone, so renaming the model or the attribute leaves the table as it is. Print its statements from the `create_tables()` report.
 
-It prints these statements, laid out one column per line. PostgreSQL runs them under a lock timeout:
+It prints the statements in the SQLite and PostgreSQL tabs, laid out one column per line. PostgreSQL runs them under a lock timeout:
 
 === "Python"
 

@@ -8,7 +8,7 @@ This guide shows how to insert, update and delete rows: `create()`, `save()`, ba
 
 Every call runs inside a session. Connect, open one, and create a customer.
 
-`create()` sends the one `INSERT` in the SQLite and PostgreSQL tabs, which asks for the new `id` back with `RETURNING`. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+Every example on this page shows the SQL it sends in a tab beside its code, captured from Ferro when the example runs. Here, `create()` sends one `INSERT`, which asks for the new `id` back with `RETURNING`. PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
 === "Python"
 
@@ -35,8 +35,6 @@ Every call runs inside a session. Connect, open one, and create a customer.
     ```
 
 `create()` returns the saved instance, with the primary key the database assigned and `plan` filled from its default. The blocks below run inside this session; see [Sessions](connections.md#sessions).
-
-Every example on this page is followed by the SQL it sends, captured from Ferro when the example runs.
 
 The examples use one model, a customer with a unique email:
 
@@ -829,7 +827,7 @@ The batch update changed the row but not the instance; `refresh()` brought the n
 
 Every database failure raises a typed exception under `FerroError`, so you never match on driver message text. Constraint violations are subclasses of `IntegrityError` and keep the driver's details as attributes.
 
-The refused statement is this `INSERT`. It asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
+The refused statement is the `INSERT` in the SQLite and PostgreSQL tabs. It asks for the new `id` with `RETURNING`, and PostgreSQL also casts the `datetime` parameter to `timestamptz`:
 
 === "Python"
 
