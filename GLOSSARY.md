@@ -537,3 +537,7 @@ _Avoid_: SQL expression, formula, computed expression
 **Value parity**:
 The rule that a value expression is admitted only when SQLite and PostgreSQL store the same value for it on every row. Where the two databases disagree (a `NULL` argument, a cast into the column's type, case mapping), the expression is refused when the model is defined.
 _Avoid_: Dialect equivalence, portable SQL
+
+**Row lock**:
+A lock a fetch takes on the rows it returns, held until its transaction ends, so another transaction that asks for the same rows waits for it to end and then reads what it stored. SQLite has none: there the write lock an immediate transaction takes at its start serves as the row lock.
+_Avoid_: select for update, pessimistic lock, locked read

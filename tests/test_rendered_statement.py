@@ -243,6 +243,51 @@ async def test_the_rendered_statement_is_the_logged_statement_of_the_call(
     assert "sk_live" not in repr(rendered.params)
 
 
+LOCKED: list[tuple[str, Terminal, str]] = [
+    (
+        "locked-first",
+        lambda ada: RsAccount.where(lambda account: account.id == 1).for_update().first,
+        "rsaccount",
+    ),
+    (
+        "locked-all",
+        lambda ada: (
+            RsAccount.where(lambda account: account.visits >= 1).for_update().all
+        ),
+        "rsaccount",
+    ),
+    ("locked-relation-all", lambda ada: ada.notes.for_update().all, "rsnote"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terminal", "root"),
+    [case[1:] for case in LOCKED],
+    ids=[case[0] for case in LOCKED],
+)
+async def test_a_locked_fetch_renders_the_logged_statement_with_its_lock(
+    db_url, db_backend, statement_records, terminal, root
+):
+    """A locked fetch holds the parity pin too: on Postgres its statement ends
+    in `FOR UPDATE OF` the queried table, on SQLite it carries no lock clause."""
+    ada = await _seeded(db_url)
+    async with engines.session():
+        async with ferro.transaction(immediate=True):
+            rendered = await terminal(ada).sql()
+            statement_records.clear()
+            await terminal(ada)()
+            (record,) = _sent(statement_records)
+
+    assert rendered.sql == record.sql
+    assert rendered.params == record.params
+    assert rendered.dialect == record.dialect == db_backend
+    if db_backend == "postgres":
+        assert rendered.sql.endswith(f' FOR UPDATE OF "{root}"')
+    else:
+        assert "FOR UPDATE" not in rendered.sql
+
+
 @pytest.mark.asyncio
 async def test_a_rendered_statement_prints_as_its_sql(db_url, db_backend):
     await _seeded(db_url)

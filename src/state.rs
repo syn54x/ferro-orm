@@ -525,6 +525,11 @@ pub struct TransactionHandle {
     /// version now and delivers the settings again when they moved (see
     /// [`crate::session_settings::redeliver_settings`]).
     pub settings_version: Option<u64>,
+    /// Whether the root of this block opened with SQLite's `BEGIN IMMEDIATE`,
+    /// holding the database write lock from its start; a savepoint copies its
+    /// parent's. A locked fetch on SQLite runs only where this is `true`,
+    /// since that write lock is SQLite's row lock.
+    pub immediate: bool,
 }
 
 /// One checked-out connection, and the tombstone that says it must never be
@@ -711,6 +716,7 @@ impl TransactionHandle {
             connection_name,
             pin_hold: None,
             settings_version: None,
+            immediate: false,
         }
     }
 
@@ -738,6 +744,7 @@ impl TransactionHandle {
             connection_name,
             pin_hold: Some(Arc::new(hold)),
             settings_version: None,
+            immediate: false,
         }
     }
 
@@ -761,6 +768,7 @@ impl TransactionHandle {
             // savepoint-scoped.
             pin_hold: None,
             settings_version: None,
+            immediate: false,
         }
     }
 }

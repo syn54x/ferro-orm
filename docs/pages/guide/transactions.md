@@ -85,6 +85,23 @@ A SQLite transaction that reads and then writes can fail with `SQLITE_BUSY` when
 
 The read and the write ran under one write lock, and savings now holds 85. Another writer waits on SQLite's busy timeout instead of failing. On PostgreSQL `immediate=True` is a plain `BEGIN`, and a nested transaction ignores it.
 
+## Locking a row: `for_update`
+
+Two requests that read a row, check it and write it can overlap: each checks the row it loaded, and together they store a row neither check allowed. `Account.get(pk, for_update=True)` locks the row it returns until the transaction ends, so the second request waits for the first to commit and then reads what it stored. Two withdrawals of 60 from an account holding 100, each checking the balance first:
+
+```python
+--8<-- "docs/examples/transactions.py:lock"
+```
+
+One withdrawal went through and the other saw a balance of 40 and refused, so the account holds 40, not -20. A query takes the same lock with `for_update()`, as in `await Account.where(lambda account: account.number == "JNT-001").for_update().first()`, and `get_or_none` takes `for_update=True` too.
+
+What each database does:
+
+- **PostgreSQL** ends the fetch in `FOR UPDATE OF "account"`, after any `LIMIT` and `OFFSET`. Only the queried model's rows are locked: rows `include()` loads and tables a `where()` or `join()` reaches stay unlocked, which also lets `include()` work over a nullable relation. A plain `transaction()` is enough.
+- **SQLite** has no row locks and adds no clause. The write lock `transaction(immediate=True)` takes at `BEGIN IMMEDIATE` makes the two requests run one after the other, so a locked fetch is accepted only inside a transaction opened with `immediate=True`, or a nested `transaction()` inside one.
+
+A locked fetch outside any transaction raises `RuntimeError` naming `async with transaction():`, because the lock would end with the statement. On SQLite, one in a transaction opened without `immediate=True` raises `RuntimeError` naming `transaction(immediate=True)`. A lock is refused with `TypeError` wherever no model instance comes back to save: on `count()`, `exists()`, `update()` and `delete()`, and on a `select(...)` projection, an aggregate or a model reader's query. Each refusal happens before any statement is sent. `.sql()` sends nothing, so it renders a locked fetch inside or outside a transaction.
+
 ## Short transactions
 
 A transaction holds a pooled connection, and the database's locks, until it ends. Do slow work such as HTTP calls, file I/O or heavy computation before the block, and keep only the writes inside it:

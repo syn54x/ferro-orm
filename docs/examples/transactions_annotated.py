@@ -112,6 +112,26 @@ async def main() -> None:
         assert savings.balance == 85
         # --8<-- [end:immediate]
 
+        # --8<-- [start:lock]
+        joint = await Account.create(number="JNT-001", owner="Gus", balance=100)
+
+        async def withdraw(account_id: int, amount: int) -> bool:
+            async with engines.session():  # one request
+                async with transaction(immediate=True):
+                    account = await Account.get(account_id, for_update=True)
+                    if account.balance < amount:
+                        return False  # checked against the other withdrawal's row
+                    account.balance -= amount
+                    await account.save(only={"balance"})
+            return True
+
+        both = await asyncio.gather(withdraw(joint.id, 60), withdraw(joint.id, 60))
+
+        assert sorted(both) == [False, True]  # only one withdrawal went through
+        await joint.refresh()
+        assert joint.balance == 40
+        # --8<-- [end:lock]
+
         # --8<-- [start:short]
         interest = await quote_interest(savings)  # slow work first
 

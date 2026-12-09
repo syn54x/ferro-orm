@@ -1075,11 +1075,20 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         return await Query(cls, using=using, session=session).all()
 
     @classmethod
-    async def get(cls, pk: Any, *, session: "Session | None" = None) -> Self:
+    async def get(
+        cls,
+        pk: Any,
+        *,
+        for_update: bool = False,
+        session: "Session | None" = None,
+    ) -> Self:
         """Fetch one record by primary key.
 
         Args:
             pk: The primary key value to look up.
+            for_update: Lock the row until the transaction ends, as
+                [`Query.for_update`][ferro.query.builder.Query.for_update]
+                does. Defaults to `False`.
             session: The session to run in. Defaults to `None`, the session
                 opened by the enclosing `async with engines.session():`.
 
@@ -1089,27 +1098,47 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         Raises:
             ModelDoesNotExist: No row has that key. Use
                 [`get_or_none`][ferro.Model.get_or_none] to get `None` instead.
-            RuntimeError: The model declares no primary key.
+            RuntimeError: The model declares no primary key, or `for_update`
+                is set outside a transaction, or on SQLite in a transaction
+                not opened with `transaction(immediate=True)`.
 
         Examples:
             ```python {test=run prelude=reference}
             author = await Author.get(1)
             assert author.name == "Ada Lovelace"
             ```
+
+            Lock the row to read, check and write it in one step:
+
+            ```python {test=run prelude=reference}
+            from ferro import transaction
+
+            async with transaction(immediate=True):
+                post = await Post.get(1, for_update=True)
+                post.views += 1
+                await post.save(only={"views"})
+            ```
         """
-        instance = await cls.get_or_none(pk, session=session)
+        instance = await cls.get_or_none(pk, for_update=for_update, session=session)
         if instance is None:
             raise ModelDoesNotExist(cls, pk)
         return instance
 
     @classmethod
     async def get_or_none(
-        cls, pk: Any, *, session: "Session | None" = None
+        cls,
+        pk: Any,
+        *,
+        for_update: bool = False,
+        session: "Session | None" = None,
     ) -> Self | None:
         """Fetch one record by primary key, or `None` when no row has it.
 
         Args:
             pk: The primary key value to look up.
+            for_update: Lock the row until the transaction ends, as
+                [`Query.for_update`][ferro.query.builder.Query.for_update]
+                does. Defaults to `False`.
             session: The session to run in. Defaults to `None`, the session
                 opened by the enclosing `async with engines.session():`.
 
@@ -1117,18 +1146,29 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
             The record whose primary key is `pk`, or `None`.
 
         Raises:
-            RuntimeError: The model declares no primary key.
+            RuntimeError: The model declares no primary key, or `for_update`
+                is set outside a transaction, or on SQLite in a transaction
+                not opened with `transaction(immediate=True)`.
 
         Examples:
             ```python {test=run prelude=reference}
             assert await Author.get_or_none(99) is None
+            ```
+
+            ```python {test=run prelude=reference}
+            from ferro import transaction
+
+            async with transaction(immediate=True):
+                post = await Post.get_or_none(2, for_update=True)
+                assert post is not None and post.views == 952
             ```
         """
         pk_field_name = cls.__ferro_pk__
         if pk_field_name is None:
             raise RuntimeError(f"Model {cls.__name__} does not define a primary key")
 
-        return await cls.where(_field_eq(pk_field_name, pk), session=session).first()
+        query = cls.where(_field_eq(pk_field_name, pk), session=session)
+        return await (query.for_update() if for_update else query).first()
 
     async def refresh(
         self, *, using: str | None = None, session: "Session | None" = None
@@ -1642,34 +1682,44 @@ class ModelConnection[M: Model]:
         """
         return self.select().where(predicate)
 
-    async def get(self, pk: Any) -> M:
+    async def get(self, pk: Any, *, for_update: bool = False) -> M:
         """Fetch one record by primary key on the connection.
 
         Args:
             pk: The primary key value to look up.
+            for_update: Lock the row until the transaction ends, as
+                [`Model.get`][ferro.Model.get] does. Defaults to `False`.
 
         Returns:
             The record whose primary key is `pk`.
 
         Raises:
             ModelDoesNotExist: No row has that key.
+            RuntimeError: `for_update` is set outside a transaction, or on
+                SQLite in a transaction not opened with
+                `transaction(immediate=True)`.
         """
-        instance = await self.get_or_none(pk)
+        instance = await self.get_or_none(pk, for_update=for_update)
         if instance is None:
             raise ModelDoesNotExist(self.model_cls, pk)
         return instance
 
-    async def get_or_none(self, pk: Any) -> M | None:
+    async def get_or_none(self, pk: Any, *, for_update: bool = False) -> M | None:
         """Fetch one record by primary key on the connection, or `None`.
 
         Args:
             pk: The primary key value to look up.
+            for_update: Lock the row until the transaction ends, as
+                [`Model.get_or_none`][ferro.Model.get_or_none] does. Defaults
+                to `False`.
 
         Returns:
             The record whose primary key is `pk`, or `None`.
 
         Raises:
-            RuntimeError: The model declares no primary key.
+            RuntimeError: The model declares no primary key, or `for_update`
+                is set outside a transaction, or on SQLite in a transaction
+                not opened with `transaction(immediate=True)`.
         """
         pk_field_name = self.model_cls.__ferro_pk__
         if pk_field_name is None:
@@ -1677,7 +1727,8 @@ class ModelConnection[M: Model]:
                 f"Model {self.model_cls.__name__} does not define a primary key"
             )
 
-        return await self.where(_field_eq(pk_field_name, pk)).first()
+        query = self.where(_field_eq(pk_field_name, pk))
+        return await (query.for_update() if for_update else query).first()
 
     async def bulk_create(self, instances: list[M]) -> int:
         """Insert many new records on the connection in one call.
