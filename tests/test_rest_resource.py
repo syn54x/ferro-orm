@@ -18,9 +18,9 @@ from uuid import UUID
 import pytest
 
 import ferro
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
-from ferro import Field, Model, ModelReader, Read
+from ferro import Field, Model, ModelReader, ModelUpdate, Read, Update
 from ferro.rest import Page, Problem, Resource
 from ferro.rest._page import decode_page_cursor, encode_page_cursor
 
@@ -40,11 +40,16 @@ class Article(Model):
     __ferro_dtos__ = {
         "ArticleRead": Read(lambda article: (article.id, article.title)),
         "ArticleTitle": Read(lambda article: (article.title,)),
+        "ArticleUpdate": Update(lambda article: (article.title,)),
+        "ArticleRetenant": Update(lambda article: (article.title, article.tenant_id)),
+        "ArticleReauthor": Update(lambda article: (article.title, article.author_id)),
     }
 
     id: int | None = Field(default=None, primary_key=True)
     title: str
     published_at: datetime
+    tenant_id: int | None = None
+    author_id: int | None = Field(default=None, foreign_key=Author)
 
 
 class ArticleCard(ModelReader[Article]):
@@ -345,3 +350,128 @@ async def test_page_refuses_a_filter_or_sort_it_does_not_take_before_any_fetch(
         ),
     }
     assert [r for r in statement_records if r.operation == "fetch"] == []
+
+
+# -- update ------------------------------------------------------------------------------
+
+
+class AuthorEdit(ModelUpdate[Author]):
+    name: str
+
+
+class ArticleReauthorDeclared(ModelUpdate[Article]):
+    title: str
+    author_id: int | None
+
+
+ARTICLE_UPDATE = Article.dtos()["ArticleUpdate"]
+
+
+@pytest.mark.parametrize(
+    ("options", "named", "fix"),
+    [
+        (
+            {"update": AuthorEdit},
+            ["AuthorEdit is an update DTO of Author"],
+            "Fix it: pass an update DTO of Article, one it declares (ArticleUpdate, "
+            "ArticleRetenant, ArticleReauthor) or a class declared on "
+            "ModelUpdate[Article].",
+        ),
+        (
+            {"update": Article.dtos()["ArticleRetenant"], "scope": {"tenant_id": "t"}},
+            ["ArticleRetenant lists tenant_id", "'t'"],
+            "Fix it: leave tenant_id out of ArticleRetenant, or out of "
+            "server_values= or scope=, whichever fills it.",
+        ),
+        (
+            {
+                "update": Article.dtos()["ArticleReauthor"],
+                "server_values": {"author_id": "user_id"},
+            },
+            ["ArticleReauthor lists author_id", "'user_id'"],
+            "Fix it: leave author_id out of ArticleReauthor, or out of "
+            "server_values= or scope=, whichever fills it.",
+        ),
+        (
+            {
+                "update": ArticleReauthorDeclared,
+                "server_values": {"author_id": "user_id"},
+            },
+            ["ArticleReauthorDeclared lists author_id", "'user_id'"],
+            "Fix it: leave author_id out of ArticleReauthorDeclared, or out of "
+            "server_values= or scope=, whichever fills it.",
+        ),
+        (
+            {"routes": ("page", "get", "update")},
+            ["'update'", "no update DTO"],
+            "Fix it: pass update=, a class declared on ModelUpdate[Article], or drop "
+            "'update' from routes=.",
+        ),
+    ],
+    ids=[
+        "another-models-update",
+        "scope-column",
+        "server-value-made",
+        "server-value-declared",
+        "route-without-update",
+    ],
+)
+def test_a_resource_refuses_an_update_it_cannot_serve_naming_the_fix(
+    options, named, fix
+):
+    with pytest.raises(TypeError) as refused:
+        Resource(Article, read=ArticleCard, **options)
+    message = str(refused.value)
+    for name in named:
+        assert name in message, message
+    assert message.endswith(fix), message
+
+
+def test_an_update_dto_turns_on_update_and_delete():
+    articles = Resource(Article, read=ArticleCard, update=ARTICLE_UPDATE)
+    assert articles.update_dto is ARTICLE_UPDATE
+    assert articles.routes == frozenset({"page", "get", "update", "delete"})
+    assert Resource(Article, read=ArticleCard).update_dto is None
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_a_key_its_dto_does_not_list_before_any_fetch(
+    db_url, statement_records
+):
+    await _three_articles(db_url)
+    articles = Resource(Article, read=ArticleCard, update=ARTICLE_UPDATE)
+    statement_records.clear()
+    async with ferro.engines.session():
+        with pytest.raises(ValidationError) as refused:
+            await articles.update({}, 1, {"author_id": 3})
+    [error] = refused.value.errors()
+    assert (error["type"], error["loc"]) == ("extra_forbidden", ("author_id",))
+    assert [r for r in statement_records if r.operation == "fetch"] == []
+
+
+@pytest.mark.asyncio
+async def test_update_takes_an_instance_and_refuses_a_change_the_where_would_hide(
+    db_url,
+):
+    await _three_articles(db_url)
+    kept = Resource(
+        Article,
+        read=ArticleCard,
+        update=ARTICLE_UPDATE,
+        where=lambda article: article.title != "Hidden",
+    )
+    async with ferro.engines.session():
+        card = await kept.update({}, 1, ARTICLE_UPDATE(title="Renamed"))
+        with pytest.raises(Problem) as outside:
+            await kept.update({}, 2, {"title": "Hidden"})
+        with pytest.raises(TypeError, match="update="):
+            await Resource(Article, read=ArticleCard).update({}, 1, {"title": "x"})
+        rows = await Article.select().order_by("id").all()
+    assert (type(card), card.id, card.title) == (ArticleCard, 1, "Renamed")
+    assert outside.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/invalid-value/",
+        "title": "Invalid value",
+        "status": 422,
+        "detail": "The changed Article is outside the rows this resource serves.",
+    }
+    assert [row.title for row in rows] == ["Renamed", "Second", "Third"]

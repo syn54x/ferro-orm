@@ -190,50 +190,63 @@ def _server_value_columns(
     return server_values
 
 
-def _is_write_input(create: Any, model: type[Any]) -> bool:
-    """Whether a value is a write model input class of the model, declared or made."""
+_INPUTS = {
+    "create": ("write", "ModelInput", "a write DTO, which builds a new row"),
+    "update": ("update", "ModelUpdate", "an update DTO, which changes a saved row"),
+}
+"""Per option: the model input kind it takes, the class to declare one on, and what one of the other kind is."""
+
+
+def _is_input(dto: Any, model: type[Any], kind: str) -> bool:
+    """Whether a value is a model input class of the model and kind, declared or made."""
     return (
-        isinstance(create, _ModelBodyMeta)
-        and "__ferro_dto__" in create.__dict__
-        and create.dto_kind == "write"
-        and create.dto_model is model
+        isinstance(dto, _ModelBodyMeta)
+        and "__ferro_dto__" in dto.__dict__
+        and dto.dto_kind == kind
+        and dto.dto_model is model
     )
 
 
-def _refuse_create(model: type[Any], create: Any) -> None:
-    """Refuse a `create=` that is not a write model input of the model, naming the fix."""
-    if create is None or _is_write_input(create, model):
+def _refuse_input(model: type[Any], option: str, dto: Any) -> None:
+    """Refuse a `create=` or `update=` that is not a model input of the model and kind, naming the fix."""
+    kind, form, _ = _INPUTS[option]
+    if dto is None or _is_input(dto, model, kind):
         return
-    name = getattr(create, "__name__", repr(create))
-    if isinstance(create, _ModelBodyMeta) and "__ferro_dto__" in create.__dict__:
+    name = getattr(dto, "__name__", repr(dto))
+    article = "an" if kind == "update" else "a"
+    if isinstance(dto, _ModelBodyMeta) and "__ferro_dto__" in dto.__dict__:
+        other = next(o for o, (k, _, _) in _INPUTS.items() if k == dto.dto_kind)
         what = (
-            f"{name} is an update DTO, which changes a saved row"
-            if create.dto_kind == "update"
-            else f"{name} is a write DTO of {create.dto_model.__name__}"
+            f"{name} is {_INPUTS[other][2]}"
+            if dto.dto_kind != kind
+            else f"{name} is {article} {kind} DTO of {dto.dto_model.__name__}"
         )
-    elif _is_read_dto(create):
+    elif _is_read_dto(dto):
         what = f"{name} is a read DTO, which answers rows"
     else:
         what = f"{name} is not a model input"
     names = [
         dto_name
-        for dto_name, dto in model.dtos().items()
-        if _is_write_input(dto, model)
+        for dto_name, declared in model.dtos().items()
+        if _is_input(declared, model, kind)
     ]
     listed = ", ".join(names) if names else "none"
     raise TypeError(
-        f"Resource({model.__name__}, create={name}): {what}. Fix it: pass a write "
-        f"DTO of {model.__name__}, one it declares ({listed}) or a class declared "
-        f"on ModelInput[{model.__name__}]."
+        f"Resource({model.__name__}, {option}={name}): {what}. Fix it: pass "
+        f"{article} {kind} DTO of {model.__name__}, one it declares ({listed}) or a "
+        f"class declared on {form}[{model.__name__}]."
     )
 
 
 def _chosen_routes(
-    model: type[Any], routes: Collection[str] | None, create: Any
+    model: type[Any], routes: Collection[str] | None, create: Any, update: Any
 ) -> frozenset[str]:
     """The routes a resource serves: those `routes=` names, or the DTOs' default."""
     if routes is None:
-        written = {"create", "delete"} if create is not None else set()
+        written = {
+            *(("create", "delete") if create is not None else ()),
+            *(("update", "delete") if update is not None else ()),
+        }
         return frozenset({"page", "get", *written})
     chosen = frozenset(routes)
     where = f"Resource({model.__name__}, routes=...)"
@@ -249,10 +262,11 @@ def _chosen_routes(
             f"a row from. Fix it: pass create=, a class declared on "
             f"ModelInput[{model.__name__}], or drop 'create' from routes=."
         )
-    if "update" in chosen:
+    if "update" in chosen and update is None:
         raise TypeError(
             f"{where} names 'update', and the resource has no update DTO to change "
-            f"a row with. Fix it: drop 'update' from routes=."
+            f"a row with. Fix it: pass update=, a class declared on "
+            f"ModelUpdate[{model.__name__}], or drop 'update' from routes=."
         )
     return chosen
 
@@ -316,7 +330,8 @@ class Resource(Generic[R]):
     [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], serves the routes
     `routes` names, and a route you write calls
     [`page`][ferro.rest.Resource.page], [`get`][ferro.rest.Resource.get],
-    [`create`][ferro.rest.Resource.create] and
+    [`create`][ferro.rest.Resource.create],
+    [`update`][ferro.rest.Resource.update] and
     [`delete`][ferro.rest.Resource.delete] the way the router does, and
     [`count`][ferro.rest.Resource.count]. Each reaches only the rows its
     `scope` and `where` reach. The
@@ -350,6 +365,8 @@ class Resource(Generic[R]):
     """The keys of the request context the resource reads: the scope's and the server values'."""
     create_dto: type[_ModelBody[Any]] | None
     """The write DTO a created row is built from, or `None` for a resource that creates none."""
+    update_dto: type[_ModelBody[Any]] | None
+    """The update DTO a row is changed with, or `None` for a resource that changes none."""
     server_values: Mapping[str, str]
     """Each column every created row is filled with, mapped to the context key holding its value; empty when none."""
     routes: frozenset[str]
@@ -361,6 +378,7 @@ class Resource(Generic[R]):
         *,
         read: type[R],
         create: type[_ModelBody[Any]] | None = None,
+        update: type[_ModelBody[Any]] | None = None,
         filters: Callable[[Any], tuple[Any, ...]] | None = None,
         sorts: Callable[[Any], tuple[Any, ...]] | None = None,
         scope: Mapping[str, str] | None = None,
@@ -380,6 +398,11 @@ class Resource(Generic[R]):
                 makes from a `Write`, that a created row is built from. It
                 may not list a column `scope` or `server_values` fills.
                 Defaults to `None`: the resource creates no row.
+            update: An update DTO of the model, a class declared on
+                `ModelUpdate[<model>]` or one the model's `__ferro_dtos__`
+                makes from an `Update`, that a row is changed with. It may
+                not list a column `scope` or `server_values` fills. Defaults
+                to `None`: the resource changes no row.
             filters: A lambda over the model, its parameter named after the
                 model, returning a tuple of the columns a list may be
                 filtered on by equality, as
@@ -405,8 +428,8 @@ class Resource(Generic[R]):
                 `None`.
             routes: The names of the routes a router serves, from `"page"`,
                 `"get"`, `"create"`, `"update"` and `"delete"`. Defaults to
-                `None`: `page` and `get`, and `create` and `delete` when
-                `create` is given.
+                `None`: `page` and `get`, `create` when `create` is given,
+                `update` when `update` is given, and `delete` when either is.
 
         Raises:
             TypeError: `read` is not a read DTO of `model`, naming the
@@ -417,21 +440,26 @@ class Resource(Generic[R]):
                 anything but a tuple of the model's columns; or `scope`
                 names a column the model does not have, naming its columns;
                 or `where` is not callable, naming the lambda form. Or
-                `create` is not a write DTO of `model`; `server_values` names
-                a column the model does not have, or one `scope` fills;
-                `create` lists a column `scope` or `server_values` fills;
-                `routes` names a route that is not one of the five, or
-                `"create"` without `create`, or `"update"`.
+                `create` is not a write DTO of `model`, or `update` not an
+                update DTO of it, naming the model's own; `server_values`
+                names a column the model does not have, or one `scope`
+                fills; `create` or `update` lists a column `scope` or
+                `server_values` fills; `routes` names a route that is not
+                one of the five, or `"create"` without `create`, or
+                `"update"` without `update`.
         """
         _refuse_read(model, read)
         self.scope = _scope_columns(model, scope)
         _refuse_where(model, where)
-        _refuse_create(model, create)
+        _refuse_input(model, "create", create)
+        _refuse_input(model, "update", update)
         self.server_values = _server_value_columns(model, server_values, self.scope)
-        if create is not None:
-            Resource._refuse_server_filled(create, {**self.scope, **self.server_values})
-        self.routes = _chosen_routes(model, routes, create)
+        for dto in (create, update):
+            if dto is not None:
+                Resource._refuse_server_filled(dto, {**self.scope, **self.server_values})
+        self.routes = _chosen_routes(model, routes, create, update)
         self.create_dto = create
+        self.update_dto = update
         self.where = where
         self.context_keys = frozenset(
             [*self.scope.values(), *self.server_values.values()]
@@ -800,13 +828,114 @@ class Resource(Generic[R]):
         except FerroError as error:
             if error is not written:
                 raise
-            field = None
-            if isinstance(error, ForeignKeyViolationError) and error.constraint is None:
-                field = await self._dangling_key(row)
-            problem = problem_for(error, model=self.model, field=field)
+            problem = await self._write_problem(error, row)
             if problem is None:
                 raise
             raise problem from error
+
+    async def update(
+        self,
+        context: Mapping[str, Any],
+        pk: Any,
+        sent: _ModelBody[Any] | Mapping[str, Any],
+    ) -> R:
+        """Change the row whose primary key is `pk` under a row lock, when the context may reach it.
+
+        In one `transaction(immediate=True)`, a savepoint inside one already
+        open, the row is fetched with a lock under the scope and the `where`,
+        changed with the body's `update_instance`, saved with only the
+        columns that changed, and read back through the read DTO. A second
+        update of the row waits for the first and is applied to the row the
+        first stored. An empty body saves nothing and answers the row. On
+        SQLite, a transaction your app opened around the call must be opened
+        with `transaction(immediate=True)`.
+
+        Args:
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource that reads none.
+            pk: The primary key of the row to change.
+            sent: An instance of the `update` DTO, or a mapping of what the
+                client sent, built into one first so its keys are checked.
+
+        Returns:
+            The changed row, read back through the read DTO.
+
+        Raises:
+            TypeError: The resource was built without `update`, or the
+                session runs on SQLite and the model, or one the read DTO
+                nests, declares row security the resource does not scope.
+            ValueError: `context` has no value, or `None`, for a key the
+                resource reads. Nothing is saved.
+            ValidationError: `sent` has a key the `update` DTO does not
+                list, raised before any statement, or the model refused a
+                value. Nothing is saved.
+            RuntimeError: On SQLite, the call runs inside a transaction that
+                was not opened with `transaction(immediate=True)`, naming
+                it. Nothing is read or saved.
+            Problem: The not-found problem (404), when no row has `pk`, or
+                the row is outside the scope or the `where`, as `get`
+                answers; the conflict problem (409), for a repeated unique
+                value or a foreign key to a row that does not exist; or the
+                invalid-value problem (422), for a value the database
+                refuses, or a change that moves the row outside the
+                `where`. Nothing is saved.
+
+        Examples:
+            ```python {test=compile reason="needs a resource built with update= and an open session"}
+            card = await articles.update({"tenant_id": 7}, 1, {"title": "Notes on the engine"})
+            assert card.title == "Notes on the engine"
+            ```
+        """
+        update = self.update_dto
+        if update is None:
+            raise TypeError(
+                f"Resource({self.model.__name__}) has no update DTO to change a row "
+                f"with. Fix it: pass update=, a class declared on "
+                f"ModelUpdate[{self.model.__name__}], when you build the resource."
+            )
+        reachable = self._reachable_rows(context)
+        accepted: _ModelBody[Any] = (
+            sent
+            if isinstance(sent, _ModelBody) and isinstance(sent, update)
+            else TypeAdapter(update).validate_python(sent)
+        )
+        written: FerroError | None = None
+        row: Any = None
+        try:
+            async with transaction(immediate=True):
+                locked = reachable.where(_field_eq(self._key, pk)).for_update()
+                row = await locked.first()
+                if row is None:
+                    raise not_found(ModelDoesNotExist(self.model, pk))
+                changed = accepted.update_instance(row)
+                if changed:
+                    try:
+                        await row.save(only=changed)
+                    except FerroError as error:
+                        written = error
+                        raise
+                query = self.read._query(source=reachable)
+                updated = await query.where(_field_eq(self._key, pk)).first()
+                if updated is None:
+                    raise invalid_value(
+                        f"The changed {self.model.__name__} is outside the rows this "
+                        "resource serves."
+                    )
+                return updated
+        except FerroError as error:
+            if error is not written:
+                raise
+            problem = await self._write_problem(error, row)
+            if problem is None:
+                raise
+            raise problem from error
+
+    async def _write_problem(self, error: FerroError, row: Any) -> Problem | None:
+        """The problem a save of `row` raised `error` answers as, its dangling key found on SQLite."""
+        field = None
+        if isinstance(error, ForeignKeyViolationError) and error.constraint is None:
+            field = await self._dangling_key(row)
+        return problem_for(error, model=self.model, field=field)
 
     async def _dangling_key(self, row: Any) -> str | None:
         """The first foreign-key field of `row` whose value no row has, when the database names none."""
