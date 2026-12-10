@@ -40,7 +40,7 @@ def _refuse_read(model: type, read: Any) -> None:
             else f"{getattr(read, '__name__', repr(read))} is not a read DTO"
         )
         raise TypeError(
-            f"Resource({model.__name__}, read={getattr(read, '__name__', read)!r}): "
+            f"Resource({model.__name__}, read={getattr(read, '__name__', read)}): "
             f"{what}. Pass a read DTO of {model.__name__}: one it declares "
             f"({listed}), or a class declared on ModelReader[{model.__name__}]."
         )
