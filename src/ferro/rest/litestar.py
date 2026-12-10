@@ -395,17 +395,32 @@ class LitestarRouter(_PlainRouter):  # type: ignore[no-redef]
         dependencies = dict(dependencies or {})
         if context is not None:
             dependencies["ferro_context"] = Provide(context)
-        sub_routes = [self._sub_route(name, child) for name, child in (children or {}).items()]
         super().__init__(resource, dependencies=dependencies, **kwargs)
-        for handler in sub_routes:
-            self.register(handler)
+        for name, child in (children or {}).items():
+            self.register(self._sub_route(name, child))
 
     def _sub_route(self, name: str, child: Any) -> Any:
-        @_get(
-            f"/{{pk:int}}/{name}",
-            dependencies={"ferro_child_context": Provide(child.context)},
-        )
-        async def sub_route(pk: int, ferro_context: dict, ferro_child_context: dict) -> dict:
-            return {"parent": ferro_context, "child": ferro_child_context}
+        # Litestar resolves guards and dependencies per ownership layer, and this
+        # handler is owned by the parent router, so the child router's own are
+        # copied onto it. Litestar refuses one provider under two keys, or an
+        # equal one twice under the same key, so a key the parent already
+        # provides with an equal provider is left to the parent (resolved once),
+        # and the child's context key is Ferro's, never copied.
+        mine = self.dependencies
+        copied = {
+            key: provider
+            for key, provider in child.dependencies.items()
+            if key != "ferro_context" and not (key in mine and mine[key] == provider)
+        }
+        clash = [key for key in copied if key in mine]
+        if clash:
+            raise TypeError(f"both routers provide {clash} with different providers")
+        shared = child.context is self.context
+        if not shared:
+            copied["ferro_child_context"] = Provide(child.context)
+
+        @_get(f"/{{pk:int}}/{name}", guards=list(child.guards), dependencies=copied)
+        async def sub_route(pk: int, ferro_context: dict, ferro_child_context: dict | None = None) -> dict:
+            return {"parent": ferro_context, "child": ferro_context if shared else ferro_child_context}
 
         return sub_route
