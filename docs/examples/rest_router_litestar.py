@@ -8,7 +8,16 @@ the app's own loop before the requests.
 
 import json
 
+from dataclasses import dataclass
+
+from litestar import Request, get
+from litestar.connection import ASGIConnection
+from litestar.di import NamedDependency, Provide
+from litestar.exceptions import NotAuthorizedException
+from litestar.handlers.base import BaseRouteHandler
 from litestar.testing import TestClient
+
+from ferro import engines
 
 # --8<-- [start:app]
 from litestar import Litestar
@@ -40,6 +49,75 @@ app = Litestar(
 # --8<-- [end:app]
 
 
+# The sections on request context, access checks and scope serve a second
+# app; `list_app` keeps the one above for the sections before them.
+list_app = app
+
+
+# --8<-- [start:context]
+@dataclass
+class User:
+    id: int
+
+
+async def current_user(request: Request) -> User:
+    """Your app's own authentication: here, the user's id from a header."""
+    return User(id=int(request.headers["x-user-id"]))
+
+
+async def context(current_user: NamedDependency[User]) -> dict:
+    return {"author_id": current_user.id}
+
+
+# --8<-- [end:context]
+
+
+# --8<-- [start:check]
+def require_login(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if "x-user-id" not in connection.headers:
+        raise NotAuthorizedException("Sign in first")
+
+
+# --8<-- [end:check]
+
+
+# --8<-- [start:scope]
+articles = Resource(
+    Article,
+    read=Article.dtos()["ArticleWithAuthor"],
+    scope={"author_id": "author_id"},
+    where=lambda article: article.is_draft == False,
+)
+# --8<-- [end:scope]
+
+
+# --8<-- [start:hand-written]
+@get("/my-articles", dependencies={"ctx": Provide(context)})
+async def my_articles(ctx: NamedDependency[dict]) -> dict:
+    async with engines.session():
+        page = await articles.page(ctx)
+        count = await articles.count(ctx)
+    return {"titles": [row.title for row in page.items], "count": count}
+
+
+# --8<-- [end:hand-written]
+
+
+# --8<-- [start:router]
+app = Litestar(
+    [
+        LitestarRouter(
+            articles, path="/articles", context=context, guards=[require_login]
+        ),
+        my_articles,
+    ],
+    dependencies={"current_user": Provide(current_user)},
+    on_startup=[connect_ferro],
+    plugins=[FerroPlugin()],
+)
+# --8<-- [end:router]
+
+
 async def add_articles() -> None:
     """The two authors and four articles of the DTOs guide."""
     from dtos import Author
@@ -51,21 +129,27 @@ async def add_articles() -> None:
         await Article.bulk_create(
             [
                 Article(
-                    title="Notes on the Analytical Engine", body="", author_id=ada.id
+                    title="Notes on the Analytical Engine",
+                    body="",
+                    is_draft=False,
+                    author_id=ada.id,
                 ),
                 Article(
-                    title="The Education of a Computer", body="", author_id=grace.id
+                    title="The Education of a Computer",
+                    body="",
+                    is_draft=False,
+                    author_id=grace.id,
                 ),
                 Article(
                     title="Sketch of a Difference Engine", body="", author_id=ada.id
                 ),
-                Article(title="An Unsigned Letter", body=""),
+                Article(title="An Unsigned Letter", body="", is_draft=False),
             ]
         )
 
 
 def main() -> None:
-    with TestClient(app=app) as client:
+    with TestClient(app=list_app) as client:
         client.blocking_portal.call(add_articles)
 
         # --8<-- [start:list]
@@ -116,6 +200,29 @@ def main() -> None:
         print(refused.status_code, refused.headers["content-type"])
         print(json.dumps(refused.json(), indent=2))
         # --8<-- [end:unknown-query-parameter]
+
+    # The second app connects in its own startup, as the first one did.
+    from ferro import reset_engine
+
+    reset_engine()
+    with TestClient(app=app) as client:
+        client.blocking_portal.call(add_articles)
+
+        # --8<-- [start:scoped]
+        ada = {"x-user-id": "1"}
+        print(json.dumps(client.get("/articles", headers=ada).json(), indent=2))
+        for path in ("/articles/1", "/articles/2", "/articles/3"):
+            print(path, client.get(path, headers=ada).status_code)
+        # --8<-- [end:scoped]
+
+        # --8<-- [start:hand-written-request]
+        print(client.get("/my-articles", headers={"x-user-id": "1"}).json())
+        # --8<-- [end:hand-written-request]
+
+        # --8<-- [start:check-request]
+        refused = client.get("/articles")
+        print(refused.status_code, refused.json())
+        # --8<-- [end:check-request]
 
 
 if __name__ == "__main__":

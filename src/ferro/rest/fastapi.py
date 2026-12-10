@@ -4,7 +4,7 @@ Install it with `pip install "ferro-orm[fastapi]"`, then call
 [`install`][ferro.rest.fastapi.install] once per app.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 import copy
 import threading
@@ -13,7 +13,7 @@ from typing import Annotated, Any, get_args
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 try:
-    from fastapi import APIRouter, FastAPI, Path, Query, Request
+    from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
     from fastapi.openapi.utils import (
@@ -47,7 +47,14 @@ from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
 from ferro.rest._signature import argument_names, with_parameters
-from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
+from ferro.rest.resource import (
+    CONTEXT_ARGUMENT,
+    LIST_PARAMETERS,
+    MAX_LIMIT,
+    Resource,
+    context_refusal,
+    query_filters,
+)
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -158,6 +165,29 @@ def _documented_routes(app: FastAPI) -> list[APIRoute]:
     ]
 
 
+def _api_routes(routes: Iterable[BaseRoute]) -> Iterator[APIRoute]:
+    """Every `APIRoute` among `routes`, an included router's included, nested ones too.
+
+    FastAPI 0.165 keeps an included router as one entry holding the router,
+    where 0.128 copied its routes into the app.
+    """
+    for route in routes:
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            yield from _api_routes(included.routes)
+        elif isinstance(route, APIRoute):
+            yield route
+
+
+def _served_routers(app: FastAPI) -> list["FastAPIRouter"]:
+    """The Ferro routers whose routes the app serves, each once."""
+    found = (
+        getattr(route.endpoint, "__ferro_router__", None)
+        for route in _api_routes(app.routes)
+    )
+    return list({id(router): router for router in found if router is not None}.values())
+
+
 def _app_class_named(app: FastAPI, name: str) -> type | None:
     """The class among the routes' response and body models that FastAPI names `name`."""
     seen: set[int] = set()
@@ -241,8 +271,12 @@ def install(app: FastAPI) -> None:
     Raises:
         TypeError: When the app starts, if a `ValidationError` handler was
             added after `install`, or two different schemas claim one
-            OpenAPI name. An app whose lifespan does not run Ferro's (a
-            mounted app, or one whose lifespan was set after `install`)
+            OpenAPI name; or, once the app's own lifespan has started, a
+            [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] the app
+            serves, included through other routers too, reads on SQLite a
+            model whose row security its resource does not scope, or that
+            its read DTO nests. An app whose lifespan does not run Ferro's
+            (a mounted app, or one whose lifespan was set after `install`)
             raises it on its first request instead. The same clash is
             raised from `app.openapi()`.
 
@@ -321,14 +355,35 @@ def install(app: FastAPI) -> None:
             openapi()
             checked.append(True)
 
+    served: list[bool] = []
+
+    def check_served() -> None:
+        """Refuse, once, a served resource SQLite would answer unfiltered.
+
+        It runs after the app's own startup, which is where the app connects.
+        """
+        if served:
+            return
+        with lock:
+            if served:
+                return
+            for router in _served_routers(app):
+                router.resource._refuse_unfiltered_on(router.using)
+            served.append(True)
+
+    def check_first_request() -> None:
+        check()
+        check_served()
+
     @asynccontextmanager
     async def lifespan(running: Any) -> AsyncIterator[Any]:
         check()
         async with inner(running) as state:
+            check_served()
             yield state
 
     app.router.lifespan_context = lifespan
-    app.add_middleware(_FirstRequestCheck, check=check)
+    app.add_middleware(_FirstRequestCheck, check=check_first_request)
 
 
 async def _answer_problem(request: Request, problem: Exception) -> JSONResponse:
@@ -422,6 +477,11 @@ class FastAPIRouter(APIRouter):
     or opens its own on the connection `using=` names when none is open, and
     opens no transaction.
 
+    `context=` is a function FastAPI resolves as a dependency, by its own
+    parameters (`Depends`, `Header`, `Request`), returning the dict each
+    route hands the resource, so a scoped resource reads the request's own
+    rows. Access checks are the router's own `dependencies=`.
+
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
     [`install`][ferro.rest.fastapi.install]; call it once on the app. The
@@ -445,6 +505,9 @@ class FastAPIRouter(APIRouter):
     resource: Resource[Any]
     """The resource the router serves."""
 
+    context: Callable[..., Any] | None
+    """The function whose dict each route hands the resource, or `None` for `{}`."""
+
     require_session: bool
     """Whether a request with no current session is refused."""
 
@@ -455,6 +518,7 @@ class FastAPIRouter(APIRouter):
         self,
         resource: Resource[Any],
         *,
+        context: Callable[..., Any] | None = None,
         require_session: bool = False,
         using: str | None = None,
         **kwargs: Any,
@@ -463,6 +527,11 @@ class FastAPIRouter(APIRouter):
 
         Args:
             resource: The resource to serve.
+            context: A function FastAPI resolves as a dependency of each
+                route, as it does `Depends(context)`, returning the dict of
+                request values the resource reads, as
+                `{"author_id": user.id}`. Defaults to `None`: each route
+                hands the resource `{}`.
             require_session: Refuse a request that reaches a route with no
                 current session. Defaults to `False`: the route opens its own.
             using: The connection a session the router opens runs on.
@@ -471,13 +540,30 @@ class FastAPIRouter(APIRouter):
             **kwargs: `APIRouter`'s own keywords, passed to it unchanged.
 
         Raises:
+            TypeError: The resource's scope reads request values and no
+                `context` is given; it names the keys to return. On a
+                request, the session runs on SQLite and the resource's model,
+                or one its read DTO nests, declares row security the
+                resource does not scope.
             RuntimeError: On a request, `require_session` is true and no
                 session is open; it names the per-request session recipe.
             ValueError: On a request, `using` names another connection than
-                the request's session.
+                the request's session, or the context has no value for a key
+                the scope reads.
         """
+        if context is None and resource.context_keys:
+            raise TypeError(
+                context_refusal(
+                    "FastAPIRouter",
+                    resource,
+                    "a function FastAPI resolves as a dependency, as `async def "
+                    "context(user: User = Depends(current_user)) -> dict: return "
+                    "{keys}`",
+                )
+            )
         super().__init__(**kwargs)
         self.resource = resource
+        self.context = context
         self.require_session = require_session
         self.using = using
         read = resource.read
@@ -486,7 +572,13 @@ class FastAPIRouter(APIRouter):
         # Each filter's argument reads its column's query parameter, and is
         # renamed where the handler's own arguments take the column's name.
         filter_arguments = argument_names(
-            resource.filter_columns, {"request", *LIST_PARAMETERS}
+            resource.filter_columns, {"request", CONTEXT_ARGUMENT, *LIST_PARAMETERS}
+        )
+        # The context is one more dependency of each route, resolved by FastAPI.
+        context_parameter = (
+            {}
+            if context is None
+            else {CONTEXT_ARGUMENT: Annotated[dict[str, Any], Depends(context)]}
         )
 
         async def page(**values: Any) -> Any:
@@ -499,7 +591,7 @@ class FastAPIRouter(APIRouter):
                 request,
                 self,
                 lambda: resource.page(
-                    {},
+                    values.get(CONTEXT_ARGUMENT, {}),
                     sort=values["sort"],
                     filters=filters,
                     limit=values["limit"],
@@ -512,6 +604,7 @@ class FastAPIRouter(APIRouter):
             page,
             {
                 "request": Request,
+                **context_parameter,
                 **{
                     arg: Annotated[
                         columns[column].annotation | None, Query(alias=column)
@@ -533,14 +626,25 @@ class FastAPIRouter(APIRouter):
 
         async def get(**values: Any) -> Any:
             return await _in_route(
-                values["request"], self, lambda: resource.get({}, values[key])
+                values["request"],
+                self,
+                lambda: resource.get(values.get(CONTEXT_ARGUMENT, {}), values[key]),
             )
 
         # The path parameter is named after the primary key, typed as the read DTO types it.
         key_type = read.model_fields[key].annotation
         with_parameters(
-            get, {"request": Request, key: Annotated[key_type, Path()]}, Any
+            get,
+            {
+                "request": Request,
+                **context_parameter,
+                key: Annotated[key_type, Path()],
+            },
+            Any,
         )
+        # The app's startup check finds the router, and its resource, from here.
+        page.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
+        get.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
         self.add_api_route(
             "",
             page,
