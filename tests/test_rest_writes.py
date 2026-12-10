@@ -329,7 +329,9 @@ async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databas
         await Crate.create(box_id=1)
         root = await Node.create(name="root")
         await Node.create(name="leaf", parent_id=root.id)
-        self_blocked = await _raised(Node.where(lambda node: node.id == root.id).delete())
+        self_blocked = await _raised(
+            Node.where(lambda node: node.id == root.id).delete()
+        )
         errors = {
             "unique": (Box, await _raised(Box.create(label="first", a=5, b=6))),
             "composite unique": (Box, await _raised(Box.create(label="x", a=1, b=2))),
