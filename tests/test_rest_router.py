@@ -671,3 +671,105 @@ async def test_a_list_sorts_filters_and_pages_alike_on_both_frameworks(db_url):
     assert filtered == [1, 4, 5]
     assert by_key_descending[:2] == (200, "application/json")
     assert [item["id"] for item in by_key_descending[2]["items"]] == [6, 5, 4, 3, 2, 1]
+
+
+INVALID_SORT = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/invalid-sort/",
+    "title": "Invalid sort",
+    "status": 422,
+    "detail": (
+        "The sort= column nope is not one this list sorts by; it sorts by likes, "
+        "published_at and id."
+    ),
+}
+UNKNOWN_QUERY_PARAMETER = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+    "title": "Unknown query parameter",
+    "status": 422,
+    "detail": (
+        "The query parameter stauts is not one this list reads; it reads status, "
+        "author_id, sort, limit and after."
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
+    db_url, framework, statement_records
+):
+    await _seed_ranked(db_url)
+    problem = "application/problem+json"
+    with _ranked_client(framework) as client:
+        by_likes = client.get("/articles", params={"sort": "-likes", "limit": 1})
+        by_key = client.get("/articles", params={"limit": 1})
+        statement_records.clear()
+        other_sort = [
+            client.get("/articles", params={"sort": sort, "after": cursor})
+            for sort, cursor in (
+                ("likes", by_likes.json()["next_cursor"]),
+                ("-likes", by_key.json()["next_cursor"]),
+            )
+        ]
+        nope = client.get("/articles", params={"sort": "nope"})
+        bad_sorts = [
+            client.get("/articles", params={"sort": sort})
+            for sort in ("likes,likes", "", "likes,")
+        ]
+        typo = client.get("/articles", params={"stauts": "published"})
+        wrong_type = client.get("/articles", params={"author_id": "abc"})
+        fetches = _fetches(statement_records)
+
+    assert [_answer(r) for r in other_sort] == [(422, problem, INVALID_CURSOR)] * 2
+    assert _answer(nope) == (422, problem, INVALID_SORT)
+    assert [
+        (r.status_code, r.headers["content-type"], r.json()["type"]) for r in bad_sorts
+    ] == [(422, problem, INVALID_SORT["type"])] * 3
+    assert _answer(typo) == (422, problem, UNKNOWN_QUERY_PARAMETER)
+    if framework == "fastapi":
+        assert wrong_type.status_code == 422
+        assert wrong_type.json()["detail"][0]["loc"] == ["query", "author_id"]
+    else:
+        assert wrong_type.status_code == 400
+        assert wrong_type.json()["extra"][0]["key"] == "author_id"
+    assert fetches == []
+
+
+@pytest.mark.asyncio
+async def test_a_filter_on_a_column_litestar_reserves_the_name_of_reads_its_parameter(
+    db_url,
+):
+    class Order(Model):
+        __ferro_table__ = "router_order"
+        __ferro_dtos__ = {"OrderCard": Read(lambda order: (order.id, order.state))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        state: str
+        request: str
+
+    orders = Resource(
+        Order,
+        read=Order.dtos()["OrderCard"],
+        filters=lambda order: (order.state, order.request),
+    )
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Order.create(state="open", request="a")
+        await Order.create(state="shipped", request="a")
+        await Order.create(state="open", request="b")
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(FastAPIRouter(orders, prefix="/orders"))
+    install(fastapi_app)
+    litestar_app = Litestar(
+        [LitestarRouter(orders, path="/orders")], plugins=[FerroPlugin()]
+    )
+    params = {"state": "open", "request": "a"}
+    with FastAPIClient(fastapi_app) as client:
+        on_fastapi = client.get("/orders", params=params).json()
+    with LitestarClient(app=litestar_app) as client:
+        on_litestar = client.get("/orders", params=params).json()
+    assert on_fastapi == on_litestar == {
+        "items": [{"id": 1, "state": "open"}],
+        "next_cursor": None,
+    }

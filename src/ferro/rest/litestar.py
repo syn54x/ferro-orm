@@ -19,6 +19,7 @@ from pydantic_core import ErrorDetails
 
 try:
     from litestar import Request, Response, Router, get
+    from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
     # answers as its 400 for a body (litestar/_signature/model.py,
@@ -65,8 +66,8 @@ from ferro.rest._openapi import clash_message, dto_components
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
-from ferro.rest._signature import with_parameters
-from ferro.rest.resource import MAX_LIMIT, Resource, query_filters
+from ferro.rest._signature import argument_names, with_parameters
+from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
 
 __all__ = ["FerroPlugin", "LitestarRouter"]
 
@@ -406,6 +407,15 @@ _PATH_TYPES: dict[type, str] = {
 """The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
 
 
+def _query_parameter(argument: str, name: str) -> KwargDefinition:
+    """Declare a handler argument that reads the query parameter `name`."""
+    if argument == name:
+        return Parameter()
+    if QueryParameter is not None:
+        return QueryParameter(name=name)
+    return Parameter(query=name)
+
+
 def _path_type(key_type: Any) -> str | None:
     """The Litestar path parameter type a primary key's type is or subclasses, or `None`.
 
@@ -481,13 +491,11 @@ class LitestarRouter(Router):
                 f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
             )
 
-        # Each filter's argument is named by Ferro and read from its column's
-        # query parameter, so no column name can clash with a name Litestar
-        # reserves, such as `state` or `query`.
-        filter_arguments = {
-            f"filter_{index}": column
-            for index, column in enumerate(resource.filter_columns)
-        }
+        # Each filter's argument reads its column's query parameter, and is
+        # renamed where Litestar reserves the column's name, as `state`.
+        filter_arguments = argument_names(
+            resource.filter_columns, {*RESERVED_KWARGS, *LIST_PARAMETERS}
+        )
 
         async def page(**values: Any) -> Any:
             request: Request[Any, Any, Any] = values["request"]
@@ -512,10 +520,7 @@ class LitestarRouter(Router):
                 "request": Request[Any, Any, Any],
                 **{
                     arg: Annotated[
-                        columns[column].annotation | None,
-                        QueryParameter(name=column)
-                        if QueryParameter is not None
-                        else Parameter(query=column),
+                        columns[column].annotation | None, _query_parameter(arg, column)
                     ]
                     for arg, column in filter_arguments.items()
                 },

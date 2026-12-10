@@ -46,8 +46,8 @@ from ferro.rest._openapi import (
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
-from ferro.rest._signature import with_parameters
-from ferro.rest.resource import MAX_LIMIT, Resource, query_filters
+from ferro.rest._signature import argument_names, with_parameters
+from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -451,12 +451,11 @@ class FastAPIRouter(APIRouter):
         read = resource.read
         key = resource.model.__ferro_pk__
 
-        # Each filter's argument is named by Ferro and read from its column's
-        # query parameter, so no column name can clash with another argument.
-        filter_arguments = {
-            f"filter_{index}": column
-            for index, column in enumerate(resource.filter_columns)
-        }
+        # Each filter's argument reads its column's query parameter, and is
+        # renamed where the handler's own arguments take the column's name.
+        filter_arguments = argument_names(
+            resource.filter_columns, {"request", *LIST_PARAMETERS}
+        )
 
         async def page(**values: Any) -> Any:
             request: Request = values["request"]
