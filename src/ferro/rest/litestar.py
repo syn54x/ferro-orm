@@ -52,7 +52,7 @@ from ferro.model_input import (
 from ferro.reader import ModelReader
 from ferro.rest._openapi import clash_message, dto_components
 
-__all__ = ["FerroPlugin"]
+__all__ = ["FerroPlugin", "LitestarRouter"]
 
 _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=False)
 """Set while a request runs under an app that lists `FerroPlugin`."""
@@ -333,3 +333,40 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
 
         app_config.on_startup = [*app_config.on_startup, check_document]
         return app_config
+
+
+from litestar import Router, get as _get
+from litestar.exceptions import NotFoundException
+
+from contextlib import nullcontext
+
+from ferro.rest._page import Page
+from ferro.session import current_session
+
+
+def _route_session() -> Any:
+    from ferro import engines
+
+    return nullcontext() if current_session() is not None else engines.session()
+
+
+class LitestarRouter(Router):
+    """Prototype (#1150): a Router that fills its own handlers from a resource."""
+
+    def __init__(self, resource: Any, **kwargs: Any) -> None:
+        read = resource.read
+
+        @_get("/")
+        async def page(limit: int = 50, cursor: str | None = None) -> Page[read]:
+            async with _route_session():
+                return await resource.page({}, limit=limit, cursor=cursor)
+
+        @_get("/{pk:int}")
+        async def one(pk: int) -> read:
+            async with _route_session():
+                row = await read.get_or_none(pk)
+            if row is None:
+                raise NotFoundException()
+            return row
+
+        super().__init__(route_handlers=[page, one], **kwargs)
