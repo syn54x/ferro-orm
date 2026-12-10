@@ -8,10 +8,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import copy
 import threading
-import weakref
 from typing import Annotated, Any, get_args
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 try:
     from fastapi import APIRouter, FastAPI, Path, Query, Request
@@ -22,7 +21,6 @@ try:
         validation_error_response_definition,
     )
     from fastapi.responses import JSONResponse
-    import fastapi.routing
     from fastapi.routing import APIRoute
     from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Receive, Scope, Send
@@ -160,23 +158,6 @@ def _documented_routes(app: FastAPI) -> list[APIRoute]:
     ]
 
 
-def _documented_operations(app: FastAPI) -> list[Any]:
-    """The routes FastAPI writes into the document, each at its path in the app.
-
-    FastAPI 0.165 keeps an included router's routes behind the router, and
-    `iter_route_contexts` reads each at the path its prefixes give it, as
-    FastAPI's own document does. An older FastAPI copies them into the app.
-    """
-    iterate = getattr(fastapi.routing, "iter_route_contexts", None)
-    routes: list[Any] = list(iterate(app.routes)) if iterate else list(app.routes)
-    return [
-        route
-        for route in routes
-        if isinstance(getattr(route, "original_route", route), APIRoute)
-        and route.include_in_schema
-    ]
-
-
 def _app_class_named(app: FastAPI, name: str) -> type | None:
     """The class among the routes' response and body models that FastAPI names `name`."""
     seen: set[int] = set()
@@ -289,7 +270,6 @@ def install(app: FastAPI) -> None:
     def openapi() -> dict[str, Any]:
         document = build()
         _document_input_bodies(app, document)
-        _document_validation_bodies(app, document)
         return document
 
     app.openapi = openapi  # ty: ignore[invalid-assignment]
@@ -365,54 +345,47 @@ def _problem_response(description: str) -> dict[str, Any]:
     return {"description": description, "content": {PROBLEM_JSON: {"schema": schema}}}
 
 
-_VALIDATED_BY_FASTAPI: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
-"""Endpoints whose 422 is a problem body or FastAPI's own validation body."""
+def _as_fastapi_writes(definition: dict[str, Any]) -> Callable[[dict[str, Any]], None]:
+    """Make a model's JSON schema the one FastAPI writes for itself."""
+
+    def replace(schema: dict[str, Any]) -> None:
+        schema.clear()
+        schema.update(copy.deepcopy(definition))
+
+    return replace
 
 
-def _validation_or_problem_response(
-    endpoint: Callable[..., Any], description: str
-) -> dict[str, Any]:
-    """Declare a route's 422 as a problem body that FastAPI may also answer with its own.
+class _FastAPIValidationBody:
+    """FastAPI's validation body as models, so FastAPI writes its components itself.
 
-    FastAPI documents its own 422 only on a route that declares none, so the
-    route's 422 gets FastAPI's validation body back beside the problem body
-    from `install`, which writes the reference and the components it names
-    in one place (`_document_validation_bodies`).
+    Each model takes FastAPI's own name and schema, so a document where
+    FastAPI also documents its own 422 holds one copy of each, under one name.
     """
-    _VALIDATED_BY_FASTAPI.add(endpoint)
-    return _problem_response(description)
+
+    class ValidationError(BaseModel):
+        model_config = ConfigDict(
+            json_schema_extra=_as_fastapi_writes(validation_error_definition)
+        )
+        loc: list[str | int]
+
+    class HTTPValidationError(BaseModel):
+        model_config = ConfigDict(
+            json_schema_extra=_as_fastapi_writes(validation_error_response_definition)
+        )
+        detail: list["_FastAPIValidationBody.ValidationError"]
 
 
-_FASTAPI_VALIDATION_COMPONENTS = {
-    "HTTPValidationError": validation_error_response_definition,
-    "ValidationError": validation_error_definition,
-}
-"""FastAPI's own components for its validation body, as FastAPI writes them."""
+def _validation_or_problem_response(description: str) -> dict[str, Any]:
+    """A 422 whose content is a problem body or FastAPI's own validation body.
 
-
-def _document_validation_bodies(app: FastAPI, document: dict[str, Any]) -> None:
-    """List FastAPI's validation body under each Ferro 422, and the components it names.
-
-    A component FastAPI already wrote is left as it is, so a document where
-    FastAPI documents its own 422 elsewhere reads as FastAPI's.
+    FastAPI documents its own 422 only on a route that declares none, so a
+    route whose 422 is also a problem body declares FastAPI's beside it, as a
+    model: FastAPI then writes its `$ref` and the components it names into
+    every document that holds the route, whatever else the app declares.
     """
-    paths = document.get("paths", {})
-    listed = False
-    for route in _documented_operations(app):
-        if route.endpoint not in _VALIDATED_BY_FASTAPI:
-            continue
-        for method in route.methods or ():
-            operation = paths.get(route.path_format, {}).get(method.lower(), {})
-            response = operation.get("responses", {}).get("422")
-            if response is not None:
-                response.setdefault("content", {})["application/json"] = {
-                    "schema": {"$ref": f"{REF_PREFIX}HTTPValidationError"}
-                }
-                listed = True
-    if listed:
-        schemas = document.setdefault("components", {}).setdefault("schemas", {})
-        for name, definition in _FASTAPI_VALIDATION_COMPONENTS.items():
-            schemas.setdefault(name, copy.deepcopy(definition))
+    response = _problem_response(description)
+    response["model"] = _FastAPIValidationBody.HTTPValidationError
+    return response
 
 
 async def _in_route(request: Request, answer: Callable[[], Awaitable[Any]]) -> Any:
@@ -504,7 +477,6 @@ class FastAPIRouter(APIRouter):
             response_model=Page[read],
             responses={
                 422: _validation_or_problem_response(
-                    page,
                     "Validation Error, or the page cursor is not one this list gave out",
                 )
             },

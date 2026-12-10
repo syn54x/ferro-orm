@@ -255,18 +255,31 @@ def _dangling_references(document: dict[str, Any]) -> list[str]:
     ],
     ids=["none", "4XX", "default", "422"],
 )
-def test_every_reference_in_a_fastapi_routers_document_resolves(responses):
-    unregistered = _fastapi(registered=False, responses=responses).openapi()
-    assert _dangling_references(unregistered) == []
-    document = _fastapi(responses=responses).openapi()
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["installed", "not-installed"]
+)
+def test_every_reference_in_a_fastapi_routers_document_resolves(responses, registered):
+    app = _fastapi(registered=registered, responses=responses)
+    document = app.openapi()
     assert _dangling_references(document) == []
     content = document["paths"]["/articles"]["get"]["responses"]["422"]["content"]
+    assert set(content) == {"application/problem+json", "application/json"}
     assert content["application/json"]["schema"] == {
         "$ref": "#/components/schemas/HTTPValidationError"
     }
+    with FastAPIClient(app, raise_server_exceptions=False) as client:
+        refused = client.get("/articles", params={"limit": 101})
+    assert (refused.status_code, refused.headers["content-type"]) == (
+        422,
+        "application/json",
+    )
+    assert set(refused.json()) == {"detail"}
 
 
-def test_a_fastapi_routers_validation_components_are_fastapis_own():
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["installed", "not-installed"]
+)
+def test_a_fastapi_routers_validation_components_are_fastapis_own(registered):
     control = FastAPI()
 
     @control.get("/control")
@@ -275,9 +288,15 @@ def test_a_fastapi_routers_validation_components_are_fastapis_own():
 
     own = control.openapi()["components"]["schemas"]
     for responses in ({}, {"4XX": {"description": "Client error"}}):
-        schemas = _fastapi(responses=responses).openapi()["components"]["schemas"]
+        app = _fastapi(registered=registered, responses=responses)
+        schemas = app.openapi()["components"]["schemas"]
         for name in ("HTTPValidationError", "ValidationError"):
             assert schemas[name] == own[name]
+        # Neither a second copy under another name nor a renamed one of FastAPI's.
+        assert sorted(n for n in schemas if "ValidationError" in n) == [
+            "HTTPValidationError",
+            "ValidationError",
+        ]
 
 
 def test_a_fastapi_router_passes_its_keywords_through_and_documents_its_problems():
