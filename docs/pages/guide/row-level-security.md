@@ -340,6 +340,10 @@ RowPolicy(
 
 Wrapped in `(SELECT ...)`, a `STABLE` function runs once per statement instead of once per row, because Postgres can evaluate the subquery once and reuse its result.
 
+## Nested reads
+
+A [read DTO that nests a relation](dtos.md#a-nested-reader) loads the related row in the same statement, and the related table's policy applies to that join as well. If a row's foreign key is set but the policy hides the row it points at, the fetch fails with a `DataError` that names the field and the fixes. Ferro never puts `None` in that field, because the field's type may not allow it. Give the related table a policy that lets the session see every related row it reads, or read through a DTO that does not nest that relation.
+
 ## See also
 
 - [Row-level security and session settings](../concepts/row-level-security.md): how settings reach the database, what each operation costs, connection delivery, and drift.

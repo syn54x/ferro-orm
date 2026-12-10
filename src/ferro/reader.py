@@ -128,7 +128,9 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     A reader made with `Read(..., nested=...)` carries each nested forward
     relation as a field after its columns, holding a row of the related
     model's reader, loaded in the same statement through a `LEFT JOIN`, or
-    `None` where the foreign key is `NULL`.
+    `None` where the foreign key is `NULL`. A key that is set but finds no
+    row this connection can see, deleted or hidden by row-level security,
+    fails the fetch with a `DataError` naming the fixes.
 
     A reader may not list a secret column, a column the model sends through
     a `@field_serializer` method, or any column of a model with a

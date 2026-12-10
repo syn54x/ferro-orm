@@ -217,7 +217,7 @@ The query sends the one statement in the SQL tab, with one `LEFT JOIN`; on Postg
 
     ```sql
     -- dtos.py:nested (sqlite)
-    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."author_id" IS NOT NULL AS "0.key", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
     FROM "article"
     LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
     WHERE "article"."is_draft" = ?;
@@ -232,7 +232,9 @@ id=2 title='The Education of a Computer' author=AuthorCard(id=2, name='Grace Hop
 id=4 title='An Unsigned Letter' author=None
 ```
 
-The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0"` says whether the article has an author row, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. Ferro asks whether the key `IS NOT NULL` rather than selecting it, so a nested reader that does not list the key never fetches it. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
+The unsigned letter has no author, so its row reads `author=None`. The nested row's columns come back under numbered names: `"0.key"` says whether the article's `author_id` is set, `"0"` says whether the join found an author row, and `"0.0"` and `"0.1"` are `AuthorCard`'s columns in order. Ferro asks whether each key `IS NOT NULL` rather than selecting it, so a reader that does not list a key never fetches it. `"0.key"` appears only because `Article.author_id` allows `None`; over a key that does not, `"0"` alone decides. PostgreSQL cuts a name at 63 bytes, so a name built from the relation and the column could be cut short; a numbered name never is. A reader nests forward relations only, one level deep.
+
+A nested field reads `None` only when the key itself is null. If the key is set but the connection finds no row for it, because the row was deleted or [row-level security](row-level-security.md#nested-reads) hides it, the whole fetch fails with a `DataError`. The message names the field and the fixes: restore the row, give the connection access to it, or stop nesting the relation.
 
 ### Paging
 
@@ -283,14 +285,14 @@ The two pages send the statements in the SQL tab; on PostgreSQL only the placeho
 
     ```sql
     -- dtos.py:nested-paging (sqlite)
-    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."author_id" IS NOT NULL AS "0.key", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
     FROM "article"
     LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
     WHERE "article"."is_draft" = ?
     ORDER BY "j1_author"."name" ASC NULLS LAST, "id" ASC NULLS LAST
     LIMIT ?;
 
-    SELECT "article"."id" AS "id", "article"."title" AS "title", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
+    SELECT "article"."id" AS "id", "article"."title" AS "title", "article"."author_id" IS NOT NULL AS "0.key", "j1_author"."id" IS NOT NULL AS "0", "j1_author"."id" AS "0.0", "j1_author"."name" AS "0.1"
     FROM "article"
     LEFT JOIN "author" AS "j1_author" ON "article"."author_id" = "j1_author"."id"
     WHERE "article"."is_draft" = ? AND ("j1_author"."name" > ? OR "j1_author"."name" IS NULL OR ("j1_author"."name" = ? AND ("article"."id" > ? OR "article"."id" IS NULL)))
