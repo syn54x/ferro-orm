@@ -254,6 +254,140 @@ It prints:
 
 A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
 
+## Request context
+
+A route often needs values from the request, such as the signed-in author whose articles it serves. The router takes them from `context=`, a function your framework resolves the way it resolves any dependency, returning a dict. The app in this section and the next two serves each author their own published articles, and its context function reads the author from the app's own `current_user` dependency:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:context"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:context"
+    ```
+
+On FastAPI the context function is resolved as `Depends(context)`, so its parameters may be `Depends`, `Header` or `Request` ones, and a header it reads is documented as a parameter of each route. On Litestar its parameters are Litestar dependencies, here the `current_user` the app registers. Pass the function to the router as `context=`:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:router"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:router"
+    ```
+
+Each request's dict goes to the resource's methods. Its keys are the ones the resource reads: the [scope](#scope) below reads `author_id`. A router over a resource that reads keys from the context, built without `context=`, is refused when it is built with a `TypeError` naming the keys to return. Without `context=`, a resource that reads none receives `{}`.
+
+A route you write declares the same dependency and calls the resource's `page`, `get` and `count` with the dict, as the router's routes do. It opens its own session around them, as the router does when no session is open:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:hand-written"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:hand-written"
+    ```
+
+Ask for Ada's articles, sending the header `current_user` reads:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:hand-written-request"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:hand-written-request -->
+```text
+{'titles': ['Notes on the Analytical Engine'], 'count': 1}
+```
+
+The route reads under the same scope as the router's own routes, so it lists only Ada's published article. `count` answers how many rows the context may reach; no route of the router serves it.
+
+## Access checks
+
+An access check is the framework router's own: `dependencies=` on FastAPI and `guards=` on Litestar, which the router passes to the framework unchanged. Ferro adds no guard type, so the check your other routes use works here as written. The app above checks that a request names a user:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:check"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:check"
+    ```
+
+The router takes it as `dependencies=[Depends(require_login)]` on FastAPI and `guards=[require_login]` on Litestar. Send a request without the header:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:check-request"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:check-request -->
+```text
+401 {'detail': 'Sign in first'}
+```
+
+The check refused the request before the route read a row. The answer is the framework's own, so Litestar's body is `{'status_code': 401, 'detail': 'Sign in first'}`.
+
+## Scope
+
+A resource's `scope=` and `where=` decide which rows it reads. The resource of the app above declares both:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:scope"
+```
+
+`scope` maps a column of the model to a key of the request context, so every row the resource reads has `author_id` equal to the context's `author_id`. The column need not be one the read DTO lists. `where` is a lambda predicate over the model that every row must meet too, joined with the scope by `AND`. Both bind the list, the get and `count`, ahead of the request's filters, and a page cursor followed under the scope stays under it. A scope column the model does not have, or a `where` that is not a lambda, is refused when the resource is built.
+
+Ada wrote article 1, published, and article 3, still a draft; Grace wrote article 2. Ask as Ada:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:scoped"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:scoped -->
+```text
+{
+  "items": [
+    {
+      "id": 1,
+      "title": "Notes on the Analytical Engine",
+      "author": {
+        "id": 1,
+        "name": "Ada Lovelace"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+/articles/1 200
+/articles/2 404
+/articles/3 404
+```
+
+Article 2 is outside the scope and article 3 outside the `where`, so each answers 404 with the not-found body of a row that does not exist. A client cannot probe for a row it may not read. A context with no value for `author_id`, or `None`, is refused with a `ValueError` before any statement is sent, since `None` would compare as `IS NULL` and serve the articles that have no author; it is a server error, not a problem body.
+
+A scope binds only the statements the resource sends, while a [row policy](row-level-security.md) binds every statement the database runs. SQLite applies no row policy, so a model with row security served on SQLite would answer every row. On SQLite, a resource over a model with row security and no `scope=` is refused with a `TypeError` naming its fixes: declare `scope=` on the resource, or serve on Postgres. So is a resource whose read DTO nests such a model, with or without a scope, and its fixes are to drop the nesting and serve that model through its own router, or to serve on Postgres. The refusal is raised when the app starts serving, once the app's own startup has connected, and again on every call of the resource's methods that reaches SQLite, so a route you write is refused too. On Postgres neither is refused, since row security filters the rows.
+
 ## Problem bodies
 
 Every error Ferro answers is an RFC 9457 problem body sent as `application/problem+json`: a `type` URL to the problem type's page, a `title` that is the same for every answer of that type, the `status`, and a `detail` sentence about this request. Each type has its page under [Problem types](../reference/problems/not-found.md).
