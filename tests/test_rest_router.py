@@ -34,6 +34,11 @@ from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
 import ferro.rest.litestar as litestar_piece
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
+from tests import test_rest_writes as writes
+
+# The writes' models, imported by name so the registry keeps them for this module.
+from tests.test_rest_writes import Article as WrittenArticle  # noqa: F401
+from tests.test_rest_writes import Author as WrittenAuthor  # noqa: F401
 
 pytestmark = pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality")
 
@@ -805,3 +810,51 @@ def test_each_apps_document_lists_the_lists_sort_and_filters_as_query_parameters
             for option in schema.get("anyOf", schema.get("oneOf", []))
         ]
         assert "integer" in types, (framework, schema)
+
+
+# -- writes: create and delete answer alike on both frameworks ---------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_write_request_table_answers_alike_on_both_frameworks(
+    db_url, framework
+):
+    """Each framework against the same expected table, so they answer alike."""
+    await writes._seed(db_url)
+    with writes._client(framework) as client:
+        created = client.post(
+            "/articles", json={"title": "Hello", "slug": "hello", "author_id": 1}
+        )
+        read_back = client.get("/articles/1")
+        taken = client.post(
+            "/articles", json={"title": "Again", "slug": "hello", "author_id": 1}
+        )
+        dangling = client.post(
+            "/articles", json={"title": "Hi", "slug": "hi", "author_id": 99}
+        )
+        deleted = client.delete("/articles/1")
+        gone = client.get("/articles/1")
+        deleted_again = client.delete("/articles/1")
+    card = {"id": 1, "title": "Hello", "slug": "hello", "tenant_id": 7, "owner_id": 3}
+    problem = "application/problem+json"
+    missing = {**NOT_FOUND, "detail": "No Article has the id 1."}
+    assert _answer(created) == (201, "application/json", card)
+    assert _answer(read_back) == (200, "application/json", card)
+    assert _answer(taken) == (
+        409,
+        problem,
+        writes._conflict("Another Article already has this slug.", "slug"),
+    )
+    assert _answer(dangling) == (
+        409,
+        problem,
+        writes._conflict(
+            "The author_id names an Author that does not exist.", "author_id"
+        ),
+    )
+    assert (deleted.status_code, deleted.content) == (204, b"")
+    assert _answer(gone) == (404, problem, missing)
+    assert _answer(deleted_again) == (404, problem, missing)
+    assert await writes._slugs() == []
