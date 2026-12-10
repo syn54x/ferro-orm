@@ -213,7 +213,9 @@ class Resource(Generic[R]):
     [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or
     [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], serves its routes,
     and a route you write calls [`page`][ferro.rest.Resource.page] and
-    [`get`][ferro.rest.Resource.get] the way the router does. The
+    [`get`][ferro.rest.Resource.get] the way the router does, and
+    [`count`][ferro.rest.Resource.count]. Each reads only the rows its
+    `scope` and `where` reach. The
     [REST router guide](../guide/rest-router.md) shows a whole app.
 
     Examples:

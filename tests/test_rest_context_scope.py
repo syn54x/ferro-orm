@@ -570,20 +570,33 @@ def _startup_refusal(info: pytest.ExceptionInfo[BaseException]) -> str:
     return str(error)
 
 
-def _assert_names_the_ledger_fix(message: str) -> None:
-    for named in ("Ledger", "row security", "scope="):
-        assert named in message, (named, message)
+async def _tenant_context() -> dict[str, Any]:
+    return {"tenant_id": 1}
+
+
+# Each served resource, the router keywords it needs, and what its refusal names.
+SERVED = {
+    "unscoped": (ledgers, {}, ("Ledger", "row security", "scope=")),
+    "nested": (
+        entries,
+        {"context": _tenant_context},
+        ("EntryWithLedger.ledger", "Ledger", "row security"),
+    ),
+}
 
 
 @pytest.mark.sqlite_only
-def test_a_fastapi_app_that_connects_to_sqlite_refuses_to_start(db_url):
+@pytest.mark.parametrize("served", list(SERVED))
+def test_a_fastapi_app_that_connects_to_sqlite_refuses_to_start(db_url, served):
+    resource, router, named = SERVED[served]
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await ferro.connect(db_url, auto_migrate=True)
         yield
 
     parent = APIRouter(prefix="/api")
-    parent.include_router(FastAPIRouter(ledgers, prefix="/ledgers"))
+    parent.include_router(FastAPIRouter(resource, prefix="/ledgers", **router))
     app = FastAPI(lifespan=lifespan)
     app.include_router(parent)
     install(app)
@@ -591,12 +604,17 @@ def test_a_fastapi_app_that_connects_to_sqlite_refuses_to_start(db_url):
     with pytest.raises(BaseException) as info:
         with FastAPIClient(app):
             pass
-    _assert_names_the_ledger_fix(_startup_refusal(info))
+    message = _startup_refusal(info)
+    for name in named:
+        assert name in message, (name, message)
 
 
 @pytest.mark.sqlite_only
+@pytest.mark.parametrize("served", list(SERVED))
 @pytest.mark.parametrize("style", ["on_startup", "lifespan"])
-def test_a_litestar_app_that_connects_to_sqlite_refuses_to_start(db_url, style):
+def test_a_litestar_app_that_connects_to_sqlite_refuses_to_start(db_url, style, served):
+    resource, router, named = SERVED[served]
+
     async def connect_ferro() -> None:
         await ferro.connect(db_url, auto_migrate=True)
 
@@ -611,10 +629,14 @@ def test_a_litestar_app_that_connects_to_sqlite_refuses_to_start(db_url, style):
         else {"lifespan": [lifespan]}
     )
     app = Litestar(
-        [LitestarRouter(ledgers, path="/ledgers")], plugins=[FerroPlugin()], **hooks
+        [LitestarRouter(resource, path="/ledgers", **router)],
+        plugins=[FerroPlugin()],
+        **hooks,
     )
 
     with pytest.raises(BaseException) as info:
         with LitestarClient(app=app):
             pass
-    _assert_names_the_ledger_fix(_startup_refusal(info))
+    message = _startup_refusal(info)
+    for name in named:
+        assert name in message, (name, message)
