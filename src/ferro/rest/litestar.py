@@ -19,6 +19,7 @@ from pydantic_core import ErrorDetails
 
 try:
     from litestar import Request, Response, Router, get
+    from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
     # answers as its 400 for a body (litestar/_signature/model.py,
@@ -46,6 +47,13 @@ except ImportError as missing:
         'ferro.rest.litestar needs Litestar. Install it with: pip install "ferro-orm[litestar]"'
     ) from missing
 
+try:
+    from litestar.params import QueryParameter
+except ImportError:
+    # Before Litestar 2.25 a query parameter's own name is `Parameter(query=)`,
+    # which 2.25 deprecates for `QueryParameter(name=)`.
+    QueryParameter = None
+
 from ferro.model_input import (
     _ModelBody,
     _ModelBodyMeta,
@@ -58,8 +66,8 @@ from ferro.rest._openapi import clash_message, dto_components
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
-from ferro.rest._signature import with_parameters
-from ferro.rest.resource import MAX_LIMIT, Resource
+from ferro.rest._signature import argument_names, with_parameters
+from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
 
 __all__ = ["FerroPlugin", "LitestarRouter"]
 
@@ -399,6 +407,15 @@ _PATH_TYPES: dict[type, str] = {
 """The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
 
 
+def _query_parameter(argument: str, name: str) -> KwargDefinition:
+    """Declare a handler argument that reads the query parameter `name`."""
+    if argument == name:
+        return Parameter()
+    if QueryParameter is not None:
+        return QueryParameter(name=name)
+    return Parameter(query=name)
+
+
 def _path_type(key_type: Any) -> str | None:
     """The Litestar path parameter type a primary key's type is or subclasses, or `None`.
 
@@ -420,15 +437,17 @@ class LitestarRouter(Router):
     rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
     Every keyword is `Router`'s own and means what Litestar documents: `path`
     and `guards` apply to both handlers, and Ferro derives no path or tag
-    from the model. The list takes `limit` (1 to 100, default 50) and
-    `after`, the page cursor a previous page gave. Each handler runs in the
-    request's current session, or opens its own when none is open, and opens
-    no transaction.
+    from the model. The list takes one query parameter per filter column of
+    the resource, typed as the model types it, `sort`, `limit` (1 to 100,
+    default 50) and `after`, the page cursor a previous page gave. Each
+    handler runs in the request's current session, or opens its own when
+    none is open, and opens no transaction.
 
-    A missing row and a cursor the list did not give out are answered as
-    problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list
-    it once in the app's plugins. The
-    [REST router guide](../guide/rest-router.md) shows a whole app.
+    A missing row, a sort or query parameter the list does not take and a
+    cursor it did not give out are answered as problem bodies by
+    [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list it once in the
+    app's plugins. The [REST router guide](../guide/rest-router.md) shows a
+    whole app.
 
     Examples:
         ```python {test=compile reason="needs a Litestar app and a connected model"}
@@ -474,11 +493,51 @@ class LitestarRouter(Router):
                 f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
             )
 
-        async def page(
-            limit: Annotated[int, Parameter(ge=1, le=MAX_LIMIT)] = 50,
-            after: Annotated[str | None, Parameter()] = None,
-        ) -> Page[read]:
-            return await _in_route(lambda: resource.page({}, limit=limit, after=after))
+        # Each filter's argument reads its column's query parameter, and is
+        # renamed where Litestar reserves the column's name, as `state`.
+        filter_arguments = argument_names(
+            resource.filter_columns, {*RESERVED_KWARGS, *LIST_PARAMETERS}
+        )
+
+        async def page(**values: Any) -> Any:
+            request: Request[Any, Any, Any] = values["request"]
+            parsed = {column: values[arg] for arg, column in filter_arguments.items()}
+            filters = query_filters(
+                resource.filter_columns, request.query_params, parsed
+            )
+            return await _in_route(
+                lambda: resource.page(
+                    {},
+                    sort=values["sort"],
+                    filters=filters,
+                    limit=values["limit"],
+                    after=values["after"],
+                )
+            )
+
+        columns = resource.model.model_fields
+        with_parameters(
+            page,
+            {
+                "request": Request[Any, Any, Any],
+                **{
+                    arg: Annotated[
+                        columns[column].annotation | None, _query_parameter(arg, column)
+                    ]
+                    for arg, column in filter_arguments.items()
+                },
+                "sort": Annotated[str | None, Parameter()],
+                "limit": Annotated[int, Parameter(ge=1, le=MAX_LIMIT)],
+                "after": Annotated[str | None, Parameter()],
+            },
+            Page[read],
+            defaults={
+                **dict.fromkeys(filter_arguments),
+                "sort": None,
+                "limit": 50,
+                "after": None,
+            },
+        )
 
         async def one(**path: Any) -> Any:
             return await _in_route(lambda: resource.get({}, path[key]))
@@ -491,7 +550,7 @@ class LitestarRouter(Router):
                     "/",
                     responses={
                         422: _problem_response(
-                            "The page cursor is not one this list gave out"
+                            "A sort, query parameter or page cursor this list does not take"
                         )
                     },
                 )(page),

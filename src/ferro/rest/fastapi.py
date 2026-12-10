@@ -46,8 +46,8 @@ from ferro.rest._openapi import (
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
-from ferro.rest._signature import with_parameters
-from ferro.rest.resource import MAX_LIMIT, Resource
+from ferro.rest._signature import argument_names, with_parameters
+from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -411,15 +411,16 @@ class FastAPIRouter(APIRouter):
     rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
     Every keyword is `APIRouter`'s own and means what FastAPI documents:
     `prefix`, `tags` and `dependencies` apply to both routes, and Ferro
-    derives no path or tag from the model. The list takes `limit` (1 to 100,
-    default 50) and `after`, the page cursor a previous page gave. Each route
-    runs in the request's current session, or opens its own when none is
-    open, and opens no transaction.
+    derives no path or tag from the model. The list takes one query
+    parameter per filter column of the resource, typed as the model types
+    it, `sort`, `limit` (1 to 100, default 50) and `after`, the page cursor
+    a previous page gave. Each route runs in the request's current session,
+    or opens its own when none is open, and opens no transaction.
 
-    A missing row and a cursor the list did not give out are answered as
-    problem bodies by [`install`][ferro.rest.fastapi.install]; call it once on
-    the app. The [REST router guide](../guide/rest-router.md) shows a whole
-    app.
+    A missing row, a sort or query parameter the list does not take and a
+    cursor it did not give out are answered as problem bodies by
+    [`install`][ferro.rest.fastapi.install]; call it once on the app. The
+    [REST router guide](../guide/rest-router.md) shows a whole app.
 
     Examples:
         ```python {test=compile reason="needs a FastAPI app and a connected model"}
@@ -451,14 +452,52 @@ class FastAPIRouter(APIRouter):
         read = resource.read
         key = resource.model.__ferro_pk__
 
-        async def page(
-            request: Request,
-            limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
-            after: Annotated[str | None, Query()] = None,
-        ) -> Any:
-            return await _in_route(
-                request, lambda: resource.page({}, limit=limit, after=after)
+        # Each filter's argument reads its column's query parameter, and is
+        # renamed where the handler's own arguments take the column's name.
+        filter_arguments = argument_names(
+            resource.filter_columns, {"request", *LIST_PARAMETERS}
+        )
+
+        async def page(**values: Any) -> Any:
+            request: Request = values["request"]
+            parsed = {column: values[arg] for arg, column in filter_arguments.items()}
+            filters = query_filters(
+                resource.filter_columns, request.query_params, parsed
             )
+            return await _in_route(
+                request,
+                lambda: resource.page(
+                    {},
+                    sort=values["sort"],
+                    filters=filters,
+                    limit=values["limit"],
+                    after=values["after"],
+                ),
+            )
+
+        columns = resource.model.model_fields
+        with_parameters(
+            page,
+            {
+                "request": Request,
+                **{
+                    arg: Annotated[
+                        columns[column].annotation | None, Query(alias=column)
+                    ]
+                    for arg, column in filter_arguments.items()
+                },
+                "sort": Annotated[str | None, Query()],
+                "limit": Annotated[int, Query(ge=1, le=MAX_LIMIT)],
+                "after": Annotated[str | None, Query()],
+            },
+            Any,
+            defaults={
+                **dict.fromkeys(filter_arguments),
+                "sort": None,
+                "limit": 50,
+                "after": None,
+            },
+        )
 
         async def get(**values: Any) -> Any:
             return await _in_route(
@@ -477,7 +516,8 @@ class FastAPIRouter(APIRouter):
             response_model=Page[read],
             responses={
                 422: _validation_or_problem_response(
-                    "Validation Error, or the page cursor is not one this list gave out",
+                    "Validation Error, or a sort, query parameter or page cursor "
+                    "this list does not take",
                 )
             },
         )

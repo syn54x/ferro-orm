@@ -557,3 +557,251 @@ def test_a_litestar_router_refuses_a_key_no_path_parameter_takes_naming_the_type
         "subclass of one: int, str, float, UUID, Decimal, datetime, date, time, "
         "timedelta."
     )
+
+
+class RankedArticle(Model):
+    __ferro_table__ = "router_ranked_article"
+    __ferro_dtos__ = {
+        "RankedCard": Read(
+            lambda ranked_article: (
+                ranked_article.id,
+                ranked_article.title,
+                ranked_article.likes,
+                ranked_article.published_at,
+            )
+        )
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    likes: int
+    published_at: datetime.date
+    status: str
+    author_id: int
+
+
+ranked = Resource(
+    RankedArticle,
+    read=RankedArticle.dtos()["RankedCard"],
+    filters=lambda ranked_article: (ranked_article.status, ranked_article.author_id),
+    sorts=lambda ranked_article: (ranked_article.likes, ranked_article.published_at),
+)
+
+# id: (likes, day of March, status, author_id)
+RANKED = {
+    1: (5, 3, "published", 1),
+    2: (9, 1, "draft", 1),
+    3: (5, 1, "published", 2),
+    4: (9, 2, "published", 1),
+    5: (2, 4, "published", 1),
+    6: (5, 3, "draft", 2),
+}
+
+
+async def _seed_ranked(db_url: str) -> None:
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await RankedArticle.bulk_create(
+            [
+                RankedArticle(
+                    id=pk,
+                    title=f"Ranked {pk}",
+                    likes=likes,
+                    published_at=datetime.date(2026, 3, day),
+                    status=status,
+                    author_id=author_id,
+                )
+                for pk, (likes, day, status, author_id) in RANKED.items()
+            ]
+        )
+
+
+@contextmanager
+def _ranked_client(framework: str) -> Iterator[Any]:
+    if framework == "fastapi":
+        app = FastAPI()
+        app.include_router(FastAPIRouter(ranked, prefix="/articles"))
+        install(app)
+        with FastAPIClient(app, raise_server_exceptions=False) as client:
+            yield client
+    else:
+        app = Litestar(
+            [LitestarRouter(ranked, path="/articles")], plugins=[FerroPlugin()]
+        )
+        with LitestarClient(app=app) as client:
+            yield client
+
+
+def _walk(client: Any, params: dict[str, Any]) -> list[int]:
+    """Every id a list answers, following `next_cursor` until it is `null`."""
+    ids: list[int] = []
+    after = None
+    while True:
+        page = client.get(
+            "/articles", params={**params, **({"after": after} if after else {})}
+        )
+        assert page.status_code == 200, page.text
+        ids += [item["id"] for item in page.json()["items"]]
+        after = page.json()["next_cursor"]
+        if after is None:
+            return ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_list_sorts_filters_and_pages_alike_on_both_frameworks(db_url):
+    await _seed_ranked(db_url)
+    answers: dict[str, list[Any]] = {}
+    for framework in FRAMEWORKS:
+        with _ranked_client(framework) as client:
+            answers[framework] = [
+                _answer(
+                    client.get("/articles", params={"sort": "-likes,published_at"})
+                ),
+                _walk(client, {"sort": "-likes,published_at", "limit": 2}),
+                _walk(client, {"status": "published", "author_id": 1, "limit": 1}),
+                _answer(client.get("/articles", params={"sort": "-id"})),
+            ]
+    assert answers["fastapi"] == answers["litestar"]
+    by_likes, walked, filtered, by_key_descending = answers["fastapi"]
+    assert by_likes[:2] == (200, "application/json")
+    assert [item["id"] for item in by_likes[2]["items"]] == [2, 4, 3, 1, 6, 5]
+    assert by_likes[2]["next_cursor"] is None
+    assert walked == [2, 4, 3, 1, 6, 5]
+    assert filtered == [1, 4, 5]
+    assert by_key_descending[:2] == (200, "application/json")
+    assert [item["id"] for item in by_key_descending[2]["items"]] == [6, 5, 4, 3, 2, 1]
+
+
+INVALID_SORT = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/invalid-sort/",
+    "title": "Invalid sort",
+    "status": 422,
+    "detail": (
+        "The sort= column nope is not one this list sorts by; it sorts by likes, "
+        "published_at and id."
+    ),
+}
+UNKNOWN_QUERY_PARAMETER = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+    "title": "Unknown query parameter",
+    "status": 422,
+    "detail": (
+        "The query parameter stauts is not one this list reads; it reads status, "
+        "author_id, sort, limit and after."
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
+    db_url, framework, statement_records
+):
+    await _seed_ranked(db_url)
+    problem = "application/problem+json"
+    with _ranked_client(framework) as client:
+        by_likes = client.get("/articles", params={"sort": "-likes", "limit": 1})
+        by_key = client.get("/articles", params={"limit": 1})
+        statement_records.clear()
+        other_sort = [
+            client.get("/articles", params={"sort": sort, "after": cursor})
+            for sort, cursor in (
+                ("likes", by_likes.json()["next_cursor"]),
+                ("-likes", by_key.json()["next_cursor"]),
+            )
+        ]
+        nope = client.get("/articles", params={"sort": "nope"})
+        bad_sorts = [
+            client.get("/articles", params={"sort": sort})
+            for sort in ("likes,likes", "", "likes,")
+        ]
+        typo = client.get("/articles", params={"stauts": "published"})
+        wrong_type = client.get("/articles", params={"author_id": "abc"})
+        fetches = _fetches(statement_records)
+
+    assert [_answer(r) for r in other_sort] == [(422, problem, INVALID_CURSOR)] * 2
+    assert _answer(nope) == (422, problem, INVALID_SORT)
+    assert [
+        (r.status_code, r.headers["content-type"], r.json()["type"]) for r in bad_sorts
+    ] == [(422, problem, INVALID_SORT["type"])] * 3
+    assert _answer(typo) == (422, problem, UNKNOWN_QUERY_PARAMETER)
+    if framework == "fastapi":
+        assert wrong_type.status_code == 422
+        assert wrong_type.json()["detail"][0]["loc"] == ["query", "author_id"]
+    else:
+        assert wrong_type.status_code == 400
+        assert wrong_type.json()["extra"][0]["key"] == "author_id"
+    assert fetches == []
+
+
+@pytest.mark.asyncio
+async def test_a_filter_on_a_column_litestar_reserves_the_name_of_reads_its_parameter(
+    db_url,
+):
+    class Order(Model):
+        __ferro_table__ = "router_order"
+        __ferro_dtos__ = {"OrderCard": Read(lambda order: (order.id, order.state))}
+
+        id: int | None = Field(default=None, primary_key=True)
+        state: str
+        request: str
+
+    orders = Resource(
+        Order,
+        read=Order.dtos()["OrderCard"],
+        filters=lambda order: (order.state, order.request),
+    )
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Order.create(state="open", request="a")
+        await Order.create(state="shipped", request="a")
+        await Order.create(state="open", request="b")
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(FastAPIRouter(orders, prefix="/orders"))
+    install(fastapi_app)
+    litestar_app = Litestar(
+        [LitestarRouter(orders, path="/orders")], plugins=[FerroPlugin()]
+    )
+    params = {"state": "open", "request": "a"}
+    with FastAPIClient(fastapi_app) as client:
+        on_fastapi = client.get("/orders", params=params).json()
+    with LitestarClient(app=litestar_app) as client:
+        on_litestar = client.get("/orders", params=params).json()
+    assert (
+        on_fastapi
+        == on_litestar
+        == {
+            "items": [{"id": 1, "state": "open"}],
+            "next_cursor": None,
+        }
+    )
+
+
+def test_each_apps_document_lists_the_lists_sort_and_filters_as_query_parameters():
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(FastAPIRouter(ranked, prefix="/articles"))
+    install(fastapi_app)
+    litestar_app = Litestar(
+        [LitestarRouter(ranked, path="/articles")], plugins=[FerroPlugin()]
+    )
+    documents = {
+        "fastapi": fastapi_app.openapi(),
+        "litestar": litestar_app.openapi_schema.to_schema(),
+    }
+    for framework, document in documents.items():
+        parameters = {
+            parameter["name"]: parameter
+            for parameter in document["paths"]["/articles"]["get"]["parameters"]
+        }
+        assert {"sort", "status", "author_id"} <= set(parameters), framework
+        for name in ("sort", "status", "author_id"):
+            assert parameters[name]["in"] == "query", framework
+            assert not parameters[name].get("required", False), framework
+        schema = parameters["author_id"]["schema"]
+        types = [schema.get("type")] + [
+            option.get("type")
+            for option in schema.get("anyOf", schema.get("oneOf", []))
+        ]
+        assert "integer" in types, (framework, schema)

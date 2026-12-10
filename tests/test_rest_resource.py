@@ -11,11 +11,15 @@ was made under and its last row's position, which reads back typed through
 the read DTO's own fields.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
 import ferro
+from pydantic import SecretStr
+
 from ferro import Field, Model, ModelReader, Read
 from ferro.rest import Page, Problem, Resource
 from ferro.rest._page import decode_page_cursor, encode_page_cursor
@@ -156,3 +160,188 @@ def test_a_problem_body_lists_field_only_when_set():
     assert "field" not in plain.body()
     assert with_field.body()["field"] == "title"
     assert ferro.rest.problem_for(ValueError("other")) is None
+
+
+class Measure(Model):
+    __ferro_table__ = "resource_measure"
+    __ferro_dtos__ = {
+        "MeasureCard": Read(
+            lambda measure: (
+                measure.id,
+                measure.quantity,
+                measure.label,
+                measure.price,
+                measure.token,
+                measure.day,
+                measure.at,
+                measure.seen_at,
+            )
+        )
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    quantity: int
+    label: str
+    price: Decimal
+    token: UUID
+    day: date
+    at: datetime
+    seen_at: datetime | None = None
+
+
+MEASURE_COLUMNS = ["quantity", "label", "price", "token", "day", "at", "seen_at"]
+measures = Resource(
+    Measure,
+    read=Measure.dtos()["MeasureCard"],
+    sorts=lambda measure: (
+        measure.quantity,
+        measure.label,
+        measure.price,
+        measure.token,
+        measure.day,
+        measure.at,
+        measure.seen_at,
+    ),
+)
+
+
+# The ids each sort answers, worked by hand from the rows below; `NULL` sorts last.
+EXPECTED = {
+    "quantity": [4, 2, 1, 3],
+    "label": [2, 1, 4, 3],
+    "price": [4, 2, 1, 3],
+    "token": [2, 3, 1, 4],
+    "day": [4, 2, 1, 3],
+    "at": [4, 2, 1, 3],
+    "seen_at": [4, 2, 1, 3],
+    "-seen_at": [2, 4, 1, 3],
+}
+
+
+def _at(month: int, day: int, hour: int, year: int = 2026) -> datetime:
+    return datetime(year, month, day, hour, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("descending", [False, True], ids=["asc", "desc"])
+@pytest.mark.parametrize("column", MEASURE_COLUMNS)
+async def test_a_cursor_resumes_a_sort_by_any_column_type(db_url, column, descending):
+    await ferro.connect(db_url, auto_migrate=True)
+    # Text order differs from value order: 9 before 10, 9.50 before 10.25.
+    rows = [
+        (10, "b", "10.25", 3, date(2026, 3, 10), _at(3, 10, 9), None),
+        (9, "a", "9.50", 1, date(2026, 3, 9), _at(3, 9, 10), _at(3, 2, 0)),
+        (100, "d", "100.00", 2, date(2026, 11, 1), _at(11, 1, 8), None),
+        (-1, "c", "-0.5", 4, date(2025, 12, 31), _at(12, 31, 23, 2025), _at(3, 1, 0)),
+    ]
+    sort = f"-{column}" if descending else column
+    async with ferro.engines.session():
+        for quantity, label, price, token, day, at, seen_at in rows:
+            await Measure.create(
+                quantity=quantity,
+                label=label,
+                price=Decimal(price),
+                token=UUID(int=token),
+                day=day,
+                at=at,
+                seen_at=seen_at,
+            )
+        whole = await measures.page({}, sort=sort, limit=100)
+        walked: list[int] = []
+        after = None
+        while True:
+            page = await measures.page({}, sort=sort, limit=1, after=after)
+            walked += [row.id for row in page.items]
+            after = page.next_cursor
+            if after is None:
+                break
+    expected = EXPECTED.get(sort, EXPECTED[column][::-1])
+    assert [row.id for row in whole.items] == expected
+    assert walked == expected
+
+
+def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
+    class Article(Model):
+        __ferro_table__ = "resource_refused_article"
+        __ferro_dtos__ = {
+            "ArticleCard": Read(
+                lambda article: (article.id, article.title, article.likes)
+            )
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        body: str
+        likes: int
+        limit: int
+        token: SecretStr
+
+    card = Article.dtos()["ArticleCard"]
+    refused = {}
+    for name, options in {
+        "unlisted sort": {"sorts": lambda article: (article.body,)},
+        "secret filter": {"filters": lambda article: (article.token,)},
+        "list parameter filter": {"filters": lambda article: (article.limit,)},
+        "bare sort": {"sorts": lambda article: article.likes},
+        "missing column": {"filters": lambda article: (article.liks,)},
+    }.items():
+        with pytest.raises(TypeError) as error:
+            Resource(Article, read=card, **options)
+        refused[name] = str(error.value)
+
+    assert "list article.body in ArticleCard's Read lambda" in refused["unlisted sort"]
+    assert "drop article.body from sorts=" in refused["unlisted sort"]
+    assert "a secret column" in refused["secret filter"]
+    assert "drop article.token from filters=" in refused["secret filter"]
+    assert "drop article.limit from filters=" in refused["list parameter filter"]
+    assert "return a tuple of columns" in refused["bare sort"]
+    assert "article.liks, which is not a column of Article" in refused["missing column"]
+    assert "list article.likes if you meant it" in refused["missing column"]
+    allowed = Resource(
+        Article,
+        read=card,
+        filters=lambda article: (article.body, article.likes),
+        sorts=lambda article: (article.likes,),
+    )
+    assert allowed.filter_columns == ("body", "likes")
+    assert allowed.sort_columns == ("likes",)
+    plain = Resource(Article, read=card)
+    assert (plain.filter_columns, plain.sort_columns) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_page_refuses_a_filter_or_sort_it_does_not_take_before_any_fetch(
+    db_url, statement_records
+):
+    await _three_articles(db_url)
+    articles = Resource(
+        Article,
+        read=ArticleCard,
+        filters=lambda article: (article.title,),
+        sorts=lambda article: (article.published_at,),
+    )
+    statement_records.clear()
+    async with ferro.engines.session():
+        with pytest.raises(Problem) as unknown:
+            await articles.page({}, filters={"nope": 1})
+        with pytest.raises(Problem) as unsorted:
+            await articles.page({}, sort="nope")
+    assert unknown.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+        "title": "Unknown query parameter",
+        "status": 422,
+        "detail": (
+            "The query parameter nope is not one this list reads; it reads title, "
+            "sort, limit and after."
+        ),
+    }
+    assert unsorted.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/invalid-sort/",
+        "title": "Invalid sort",
+        "status": 422,
+        "detail": (
+            "The sort= column nope is not one this list sorts by; it sorts by "
+            "published_at and id."
+        ),
+    }
+    assert [r for r in statement_records if r.operation == "fetch"] == []

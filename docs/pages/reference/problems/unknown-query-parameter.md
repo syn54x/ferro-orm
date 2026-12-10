@@ -1,0 +1,40 @@
+---
+description: "The problem body a REST router answers with status 422 when a list request sends a query parameter the list does not read."
+---
+
+# Unknown query parameter
+
+The unknown-query-parameter problem is the answer a REST router's list gives when the request sends a query parameter the list does not read. FastAPI and Litestar ignore such a parameter, so a misspelt filter would otherwise answer the whole list unfiltered. Here is the list route of the [REST router guide](../../guide/rest-router.md) sent `auther_id` for `author_id`:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:unknown-query-parameter"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:unknown-query-parameter -->
+```text
+422 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+  "title": "Unknown query parameter",
+  "status": 422,
+  "detail": "The query parameter auther_id is not one this list reads; it reads is_draft, author_id, sort, limit and after."
+}
+```
+
+The body is sent as `application/problem+json`, the same on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: the resource's filter columns, then `sort`, `limit` and `after`.
+
+| Member | Value |
+| --- | --- |
+| `type` | `https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/` |
+| `title` | `Unknown query parameter` |
+| `status` | `422` |
+| `detail` | The parameter the list does not read, and the parameters it reads. |
+
+## When Ferro answers it
+
+- `GET` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the request sends a query parameter other than the resource's filter columns, `sort`, `limit` and `after`.
+- [`Resource.page`][ferro.rest.Resource.page] raises it as a [`Problem`][ferro.rest.Problem] for a `filters` name the resource's `filters=` does not list, before any statement is sent, so a route you write that calls it answers the same body.
+
+Send only the parameters the `detail` lists. To filter on another column, add it to the resource's `filters=`, as the guide's [sorting and filtering](../../guide/rest-router.md#sorting-and-filtering) section shows.
