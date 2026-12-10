@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from fastapi import Depends, Header, HTTPException
 from fastapi.testclient import TestClient
 
-from ferro import engines
+from dtos import Author
+from ferro import ModelInput, engines
 
 # --8<-- [start:app]
 from contextlib import asynccontextmanager
@@ -118,11 +119,8 @@ install(app)
 # The writes section serves a third app; `scoped_app` keeps the one above.
 scoped_app = app
 
+
 # --8<-- [start:writes]
-from dtos import Author
-from ferro import ModelInput
-
-
 class ArticleDraft(ModelInput[Article]):
     title: str
     body: str

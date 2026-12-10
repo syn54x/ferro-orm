@@ -17,7 +17,8 @@ from litestar.exceptions import NotAuthorizedException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.testing import TestClient
 
-from ferro import engines
+from dtos import Author
+from ferro import ModelInput, engines
 
 # --8<-- [start:app]
 from litestar import Litestar
@@ -120,11 +121,8 @@ app = Litestar(
 # The writes section serves a third app; `scoped_app` keeps the one above.
 scoped_app = app
 
+
 # --8<-- [start:writes]
-from dtos import Author
-from ferro import ModelInput
-
-
 class ArticleDraft(ModelInput[Article]):
     title: str
     body: str
