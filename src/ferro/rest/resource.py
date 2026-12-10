@@ -9,6 +9,7 @@ from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import ModelDoesNotExist
 from ferro.models import _field_eq
+from ferro.query.builder import Query
 from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
@@ -346,18 +347,20 @@ class Resource(Generic[R]):
                     f"own router, or serve on Postgres."
                 )
 
-    def _reachable(self, context: Mapping[str, Any]) -> Predicate[Any] | None:
-        """The predicate of the rows a context may reach: the scope and the `where`.
+    def _reachable_rows(self, context: Mapping[str, Any]) -> Query[Any]:
+        """The query of the rows a context may reach, under the scope and the `where`.
 
-        Every method calls it before its first statement.
+        Every method starts its statements from it, chaining a condition or
+        a terminal (`all`, `first`, `count`, `exists`, `for_update`,
+        `delete`), or projecting it to the read DTO. A resource with no scope
+        and no `where` answers the model's whole query, with no condition.
 
         Args:
             context: The request's values.
 
         Returns:
-            The scope and the `where`, joined by `AND`, for `Model.where` or a
-                read DTO's `where`; `None` when the resource has neither, so
-                every row is reachable.
+            A query of the model's rows, filtered by the scope's columns and
+                the `where`; nothing runs until a terminal is awaited.
 
         Raises:
             ValueError: `context` has no value, or `None`, for a key the
@@ -365,7 +368,7 @@ class Resource(Generic[R]):
             TypeError: The current session runs on SQLite, which does not
                 apply the row security the model or a nested one declares.
         """
-        values: dict[str, Any] = {}
+        query = self.model.select()
         for column, key in self.scope.items():
             value = context.get(key)
             if value is None:
@@ -376,26 +379,12 @@ class Resource(Generic[R]):
                     f"return {key!r} from the router's context= function, with "
                     f"a value that is not None."
                 )
-            values[column] = value
+            query = query.where(_field_eq(column, value))
         session = current_session()
         self._refuse_unfiltered_on(None if session is None else session.connection_name)
-        where = self.where
-        if not values and where is None:
-            return None
-
-        def reachable(*row: Any) -> Any:
-            # `*row` so a refusal names the row after the model.
-            conditions = [
-                getattr(row[0], column) == value for column, value in values.items()
-            ]
-            if where is not None:
-                conditions.append(where(row[0]))
-            node = conditions[0]
-            for condition in conditions[1:]:
-                node = node & condition
-            return node
-
-        return reachable
+        if self.where is not None:
+            query = query.where(self.where)
+        return query
 
     def _invalid_sort(self, detail: str) -> Problem:
         """The invalid-sort problem, its detail naming what this list sorts by."""
@@ -484,7 +473,7 @@ class Resource(Generic[R]):
             assert rest.next_cursor is None
             ```
         """
-        reachable = self._reachable(context)
+        reachable = self._reachable_rows(context)
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(
                 f"limit must be from 1 to {MAX_LIMIT}, got {limit}: a page answers "
@@ -502,9 +491,7 @@ class Resource(Generic[R]):
                     f"reads {reads}.",
                 )
         order = self._order(sort)
-        query = self.read._query()
-        if reachable is not None:
-            query = query.where(reachable)
+        query = self.read._query(source=reachable)
         for name, value in filters.items():
             if value is not None:
                 query = query.where(_field_eq(name, value))
@@ -562,10 +549,7 @@ class Resource(Generic[R]):
                 raise AssertionError("expected Problem")
             ```
         """
-        query = self.read._query()
-        reachable = self._reachable(context)
-        if reachable is not None:
-            query = query.where(reachable)
+        query = self.read._query(source=self._reachable_rows(context))
         row = await query.where(_field_eq(self._key, pk)).first()
         if row is None:
             raise not_found(ModelDoesNotExist(self.model, pk))
@@ -600,8 +584,4 @@ class Resource(Generic[R]):
             assert await popular.count({}) == 1
             ```
         """
-        reachable = self._reachable(context)
-        query = self.model.select()
-        if reachable is not None:
-            query = query.where(reachable)
-        return await query.count()
+        return await self._reachable_rows(context).count()

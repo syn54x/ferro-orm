@@ -216,6 +216,38 @@ async def test_count_and_a_followed_page_cursor_stay_under_the_scope(four_articl
     assert rest.next_cursor is None
 
 
+@pytest.mark.asyncio
+async def test_the_reachable_rows_are_one_query_every_terminal_chains_on(
+    four_articles,
+):
+    async with engines.session():
+        scoped = articles._reachable_rows({"author_id": 1})
+        everything = unscoped._reachable_rows({})
+        hidden = await scoped.where(lambda article: article.id == 4).exists()
+        second = await scoped.where(lambda article: article.id == 2).first()
+        answers = (await scoped.count(), hidden, second, await everything.count())
+    assert answers == (2, False, Article(id=2, title="Article 2", author_id=1), 4)
+
+
+@pytest.mark.asyncio
+async def test_an_unscoped_resource_adds_no_condition_to_its_statements(
+    four_articles, statement_records
+):
+    async with engines.session():
+        statement_records.clear()
+        await unscoped.page({})
+        await unscoped.get({}, 1)
+        await unscoped.count({})
+        through_resource = [record.sql for record in statement_records]
+        statement_records.clear()
+        await ArticleRead._query().order_by("id").limit(51).all()
+        await ArticleRead.get(1)
+        await Article.select().count()
+        direct = [record.sql for record in statement_records]
+    assert len(direct) == 3, direct
+    assert through_resource == direct
+
+
 # -- a hand-written route --------------------------------------------------------------
 
 
@@ -436,11 +468,25 @@ def test_a_route_whose_context_lacks_a_scope_key_is_a_server_error(
     async def empty() -> dict[str, Any]:
         return {}
 
+    logged: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            logged.append(record)
+
+    keep = Keep(logging.ERROR)
+    logging.getLogger("ferro.rest").addHandler(keep)
     statement_records.clear()
-    with _client(framework, context=empty) as client:
-        response = client.get("/articles")
+    try:
+        with _client(framework, context=empty) as client:
+            response = client.get("/articles")
+    finally:
+        logging.getLogger("ferro.rest").removeHandler(keep)
     assert response.status_code == 500
     assert _fetches(statement_records) == []
+    if framework == "litestar":
+        # Litestar logs a 500 only in debug mode, so Ferro logs the refusal once.
+        assert ["'author_id'" in record.getMessage() for record in logged] == [True]
 
 
 # -- row security on SQLite -----------------------------------------------------------

@@ -11,7 +11,6 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from typing import Annotated, Any
 
@@ -410,43 +409,38 @@ def _problem_response(description: str) -> ResponseSpec:
 
 
 async def _in_route(
-    router: "LitestarRouter",
-    context: Mapping[str, Any],
-    answer: Callable[[], Awaitable[Any]],
+    router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
 ) -> Any:
     """Run a handler's answer in the router's session, refusing an unanswered problem.
 
-    Whatever entering the session or reading the context's rows raises is
-    the server's setup refusing the request (a `require_session` or `using=`
-    refusal, a context without a key the scope reads, or row security SQLite
-    does not apply), so it is logged.
+    Whatever else entering the session or the answer raises, other than an
+    HTTP exception, is the server's to fix (a `require_session` or `using=`
+    refusal, a context without a key the scope reads, row security SQLite
+    does not apply), and Litestar answers it as a bare 500, so it is logged.
     """
-    async with AsyncExitStack() as stack:
-        try:
-            await stack.enter_async_context(
-                route_session(
-                    using=router.using, require_session=router.require_session
-                )
-            )
-            router.resource._reachable(context)
-        except Exception as refusal:
-            _logged(refusal)
-            raise
-        try:
+    try:
+        async with route_session(
+            using=router.using, require_session=router.require_session
+        ):
             return await answer()
-        except Problem as problem:
-            if not _SERVED.get():
-                raise _logged(
-                    RuntimeError(
-                        f"A route answered a {problem.status} problem "
-                        f"({problem.detail}), and this Litestar app has no "
-                        "FerroPlugin to answer it. Fix it: "
-                        "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin "
-                        "imported from ferro.rest.litestar."
-                    ),
-                    problem,
-                )
-            raise
+    except Problem as problem:
+        if not _SERVED.get():
+            raise _logged(
+                RuntimeError(
+                    f"A route answered a {problem.status} problem "
+                    f"({problem.detail}), and this Litestar app has no "
+                    "FerroPlugin to answer it. Fix it: "
+                    "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin "
+                    "imported from ferro.rest.litestar."
+                ),
+                problem,
+            )
+        raise
+    except HTTPException:
+        raise
+    except Exception as refusal:
+        _logged(refusal)
+        raise
 
 
 async def _no_context() -> dict[str, Any]:
@@ -641,7 +635,6 @@ class LitestarRouter(Router):
             )
             return await _in_route(
                 self,
-                values[CONTEXT_ARGUMENT],
                 lambda: resource.page(
                     values[CONTEXT_ARGUMENT],
                     sort=values["sort"],
@@ -677,9 +670,8 @@ class LitestarRouter(Router):
         )
 
         async def one(**values: Any) -> Any:
-            context = values[CONTEXT_ARGUMENT]
             return await _in_route(
-                self, context, lambda: resource.get(context, values[key])
+                self, lambda: resource.get(values[CONTEXT_ARGUMENT], values[key])
             )
 
         # The path parameter is named after the primary key, typed as the read DTO types it.
