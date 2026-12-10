@@ -266,6 +266,85 @@ A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Prob
 
 A route reads in the request's current session when one is open, such as the per-request session the row-level security guide's [Web framework middleware](row-level-security.md#web-framework-middleware) opens. Inside that session's transaction, a route reads what the transaction wrote. With no session open, the route opens its own for the request. A read route opens no transaction.
 
+### Requiring the request's session
+
+If your app opens a session around every request, for its row security settings say, build the router with `require_session=True` so a route never runs outside it. The app below opens `engines.session()` around every request, in a `yield` dependency on FastAPI and a middleware on Litestar:
+
+=== "FastAPI"
+
+    ```python {test=compile reason="needs FastAPI and the models above"}
+    from fastapi import Depends, FastAPI
+
+    from ferro import engines
+    from ferro.rest.fastapi import FastAPIRouter, install
+
+
+    async def request_session():
+        async with engines.session():
+            yield
+
+
+    app = FastAPI(dependencies=[Depends(request_session)])
+    app.include_router(FastAPIRouter(articles, prefix="/articles", require_session=True))
+    install(app)
+    ```
+
+=== "Litestar"
+
+    ```python {test=compile reason="needs Litestar and the models above"}
+    from litestar import Litestar
+    from litestar.middleware import ASGIMiddleware
+
+    from ferro import engines
+    from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+
+    class RequestSession(ASGIMiddleware):
+        async def handle(self, scope, receive, send, next_app) -> None:
+            async with engines.session():
+                await next_app(scope, receive, send)
+
+
+    app = Litestar(
+        [LitestarRouter(articles, path="/articles", require_session=True)],
+        middleware=[RequestSession()],
+        plugins=[FerroPlugin()],
+    )
+    ```
+
+Every request to `/articles` now runs in the session the app opened. Drop the dependency or the middleware and each request is refused with a `RuntimeError` before any statement is sent, naming the [Web framework middleware](row-level-security.md#web-framework-middleware) recipe. The refusal is a setup mistake rather than a bad request, so it is a server error and not a problem body: FastAPI's `TestClient` raises it, both frameworks answer a deployed client with a 500, and Litestar, which logs a 500 only in debug mode, gets the refusal logged at `ERROR` on the `ferro.rest` logger.
+
+### Serving from another connection
+
+`using=` names the connection a router's own session runs on, such as a second connection registered with `ferro.connect(url, name="reports")`:
+
+=== "FastAPI"
+
+    ```python {test=compile reason="needs FastAPI and a connection named reports"}
+    from fastapi import FastAPI
+
+    from ferro.rest.fastapi import FastAPIRouter, install
+
+    app = FastAPI()
+    app.include_router(FastAPIRouter(articles, prefix="/articles", using="reports"))
+    install(app)
+    ```
+
+=== "Litestar"
+
+    ```python {test=compile reason="needs Litestar and a connection named reports"}
+    from litestar import Litestar
+
+    from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+    app = Litestar(
+        [LitestarRouter(articles, path="/articles", using="reports")],
+        plugins=[FerroPlugin()],
+    )
+    ```
+
+With no session open, each route opens `engines.session("reports")` and reads there. A route still joins the request's session when one is open, so `using=` only names the connection of a session the router opens itself. A request whose session is on `"reports"` is joined, its open transaction included. A request whose session is on another connection is refused with a `ValueError` naming both connections, because joining it would read from a connection the router does not name, and opening a second session inside it would be refused as soon as it has a transaction open. Fix it by opening the request's session on `"reports"` for these routes, or by dropping `using=` so they run in the request's session.
+
 The examples on this page show HTTP requests and their answers rather than SQL: each route sends one `SELECT` through the read DTO, the kind the [DTOs guide](dtos.md#reading-through-a-read-dto) shows.
 
 ## See also

@@ -388,10 +388,14 @@ def _validation_or_problem_response(description: str) -> dict[str, Any]:
     return response
 
 
-async def _in_route(request: Request, answer: Callable[[], Awaitable[Any]]) -> Any:
-    """Run a route's answer in the request's session, refusing an unanswered problem."""
+async def _in_route(
+    request: Request, router: "FastAPIRouter", answer: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Run a route's answer in the router's session, refusing an unanswered problem."""
     try:
-        async with route_session():
+        async with route_session(
+            using=router.using, require_session=router.require_session
+        ):
             return await answer()
     except Problem as problem:
         if Problem not in request.app.exception_handlers:
@@ -415,7 +419,8 @@ class FastAPIRouter(APIRouter):
     parameter per filter column of the resource, typed as the model types
     it, `sort`, `limit` (1 to 100, default 50) and `after`, the page cursor
     a previous page gave. Each route runs in the request's current session,
-    or opens its own when none is open, and opens no transaction.
+    or opens its own on the connection `using=` names when none is open, and
+    opens no transaction.
 
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
@@ -440,15 +445,41 @@ class FastAPIRouter(APIRouter):
     resource: Resource[Any]
     """The resource the router serves."""
 
-    def __init__(self, resource: Resource[Any], **kwargs: Any) -> None:
+    require_session: bool
+    """Whether a request with no current session is refused."""
+
+    using: str | None
+    """The connection of a session the router opens, or `None` for the default one."""
+
+    def __init__(
+        self,
+        resource: Resource[Any],
+        *,
+        require_session: bool = False,
+        using: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         """Build the router and its two routes.
 
         Args:
             resource: The resource to serve.
+            require_session: Refuse a request that reaches a route with no
+                current session. Defaults to `False`: the route opens its own.
+            using: The connection a session the router opens runs on.
+                Defaults to `None`, the default connection. A request whose
+                session is on another connection is refused.
             **kwargs: `APIRouter`'s own keywords, passed to it unchanged.
+
+        Raises:
+            RuntimeError: On a request, `require_session` is true and no
+                session is open; it names the per-request session recipe.
+            ValueError: On a request, `using` names another connection than
+                the request's session.
         """
         super().__init__(**kwargs)
         self.resource = resource
+        self.require_session = require_session
+        self.using = using
         read = resource.read
         key = resource.model.__ferro_pk__
 
@@ -466,6 +497,7 @@ class FastAPIRouter(APIRouter):
             )
             return await _in_route(
                 request,
+                self,
                 lambda: resource.page(
                     {},
                     sort=values["sort"],
@@ -501,7 +533,7 @@ class FastAPIRouter(APIRouter):
 
         async def get(**values: Any) -> Any:
             return await _in_route(
-                values["request"], lambda: resource.get({}, values[key])
+                values["request"], self, lambda: resource.get({}, values[key])
             )
 
         # The path parameter is named after the primary key, typed as the read DTO types it.

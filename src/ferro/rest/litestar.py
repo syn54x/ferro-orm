@@ -11,6 +11,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from typing import Annotated, Any
 
@@ -75,6 +76,19 @@ _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=Fal
 """Set while a request runs under an app that lists `FerroPlugin`."""
 
 _logger = logging.getLogger("ferro.rest")
+
+
+def _logged(refusal: Exception, cause: BaseException | None = None) -> Exception:
+    """Log a server-side refusal at `ERROR` on `ferro.rest`, and return it to raise or answer.
+
+    Litestar answers an unhandled error with `Internal Server Error` alone and
+    logs it only in debug mode, so every refusal a route raises for the
+    server's owner, not the client, goes through here or reaches nobody.
+    """
+    if cause is not None:
+        refusal.__cause__ = cause
+    _logger.error(str(refusal), exc_info=cause)
+    return refusal
 
 
 def _is_model_input(annotation: Any) -> bool:
@@ -330,9 +344,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                 # Not Ferro's: the answer the app gives without the plugin.
                 return _answer_as_litestar(request, error, handlers)
             if isinstance(refusal, ServerRefusal):
-                _logger.error(refusal.message, exc_info=error)
-                failed = RuntimeError(refusal.message)
-                failed.__cause__ = error
+                failed = _logged(RuntimeError(refusal.message), error)
                 return _answer_as_litestar(request, failed, handlers)
             path = URL.from_components(path=request.url.path, query=request.url.query)
             refused = ValidationException(
@@ -372,24 +384,39 @@ def _problem_response(description: str) -> ResponseSpec:
     )
 
 
-async def _in_route(answer: Callable[[], Awaitable[Any]]) -> Any:
-    """Run a handler's answer in the request's session, refusing an unanswered problem."""
-    try:
-        async with route_session():
-            return await answer()
-    except Problem as problem:
-        if not _SERVED.get():
-            message = (
-                f"A route answered a {problem.status} problem ({problem.detail}), "
-                "and this Litestar app has no FerroPlugin to answer it. Fix it: "
-                "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin imported "
-                "from ferro.rest.litestar."
+async def _in_route(
+    router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Run a handler's answer in the router's session, refusing an unanswered problem.
+
+    Whatever entering the session raises is the server's setup refusing the
+    request, a `require_session` or `using=` refusal, so it is logged.
+    """
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                route_session(
+                    using=router.using, require_session=router.require_session
+                )
             )
-            # Litestar answers a 500 with `Internal Server Error` alone and logs
-            # it only in debug mode.
-            _logger.error(message)
-            raise RuntimeError(message) from problem
-        raise
+        except Exception as refusal:
+            _logged(refusal)
+            raise
+        try:
+            return await answer()
+        except Problem as problem:
+            if not _SERVED.get():
+                raise _logged(
+                    RuntimeError(
+                        f"A route answered a {problem.status} problem "
+                        f"({problem.detail}), and this Litestar app has no "
+                        "FerroPlugin to answer it. Fix it: "
+                        "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin "
+                        "imported from ferro.rest.litestar."
+                    ),
+                    problem,
+                )
+            raise
 
 
 _PATH_TYPES: dict[type, str] = {
@@ -440,8 +467,8 @@ class LitestarRouter(Router):
     from the model. The list takes one query parameter per filter column of
     the resource, typed as the model types it, `sort`, `limit` (1 to 100,
     default 50) and `after`, the page cursor a previous page gave. Each
-    handler runs in the request's current session, or opens its own when
-    none is open, and opens no transaction.
+    handler runs in the request's current session, or opens its own on the
+    connection `using=` names when none is open, and opens no transaction.
 
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
@@ -465,11 +492,29 @@ class LitestarRouter(Router):
     resource: Resource[Any]
     """The resource the router serves."""
 
-    def __init__(self, resource: Resource[Any], **kwargs: Any) -> None:
+    require_session: bool
+    """Whether a request with no current session is refused."""
+
+    using: str | None
+    """The connection of a session the router opens, or `None` for the default one."""
+
+    def __init__(
+        self,
+        resource: Resource[Any],
+        *,
+        require_session: bool = False,
+        using: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         """Build the router and its two handlers.
 
         Args:
             resource: The resource to serve.
+            require_session: Refuse a request that reaches a handler with no
+                current session. Defaults to `False`: the handler opens its own.
+            using: The connection a session the router opens runs on.
+                Defaults to `None`, the default connection. A request whose
+                session is on another connection is refused.
             **kwargs: `Router`'s own keywords, `path` among them, passed to it
                 unchanged.
 
@@ -477,8 +522,15 @@ class LitestarRouter(Router):
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
                 it takes.
+            RuntimeError: On a request, `require_session` is true and no
+                session is open; it names the per-request session recipe.
+                Litestar answers it as a 500.
+            ValueError: On a request, `using` names another connection than
+                the request's session. Litestar answers it as a 500.
         """
         self.resource = resource
+        self.require_session = require_session
+        self.using = using
         read = resource.read
         key = resource.model.__ferro_pk__
         key_type = read.model_fields[key].annotation
@@ -506,13 +558,14 @@ class LitestarRouter(Router):
                 resource.filter_columns, request.query_params, parsed
             )
             return await _in_route(
+                self,
                 lambda: resource.page(
                     {},
                     sort=values["sort"],
                     filters=filters,
                     limit=values["limit"],
                     after=values["after"],
-                )
+                ),
             )
 
         columns = resource.model.model_fields
@@ -540,7 +593,7 @@ class LitestarRouter(Router):
         )
 
         async def one(**path: Any) -> Any:
-            return await _in_route(lambda: resource.get({}, path[key]))
+            return await _in_route(self, lambda: resource.get({}, path[key]))
 
         # The path parameter is named after the primary key, typed as the read DTO types it.
         with_parameters(one, {key: Annotated[key_type, Parameter()]}, read)
