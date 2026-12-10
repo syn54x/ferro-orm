@@ -370,3 +370,42 @@ class LitestarRouter(Router):
             return row
 
         super().__init__(route_handlers=[page, one], **kwargs)
+
+
+# Scaffolding for the #1156 proof: context= and a children= that registers a
+# sub-route in the parent router, carrying nothing of the child router yet.
+from litestar.di import Provide
+
+_PlainRouter = LitestarRouter
+
+
+class LitestarRouter(_PlainRouter):  # type: ignore[no-redef]
+    """Prototype (#1156): context= and children= on top of the #1150 router."""
+
+    def __init__(
+        self,
+        resource: Any,
+        *,
+        context: Any = None,
+        children: dict[str, Any] | None = None,
+        dependencies: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.resource, self.context = resource, context
+        dependencies = dict(dependencies or {})
+        if context is not None:
+            dependencies["ferro_context"] = Provide(context)
+        sub_routes = [self._sub_route(name, child) for name, child in (children or {}).items()]
+        super().__init__(resource, dependencies=dependencies, **kwargs)
+        for handler in sub_routes:
+            self.register(handler)
+
+    def _sub_route(self, name: str, child: Any) -> Any:
+        @_get(
+            f"/{{pk:int}}/{name}",
+            dependencies={"ferro_child_context": Provide(child.context)},
+        )
+        async def sub_route(pk: int, ferro_context: dict, ferro_child_context: dict) -> dict:
+            return {"parent": ferro_context, "child": ferro_child_context}
+
+        return sub_route
