@@ -575,7 +575,7 @@ class LitestarRouter(Router):
         Raises:
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
-                it takes. Or the resource's scope reads request values and
+                it takes. Or the resource reads request values and
                 no `context` is given; it names the keys to return. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
@@ -585,7 +585,7 @@ class LitestarRouter(Router):
                 Litestar answers it as a 500.
             ValueError: On a request, `using` names another connection than
                 the request's session, or the context has no value for a key
-                the scope reads. Litestar answers it as a 500.
+                the resource reads. Litestar answers it as a 500.
         """
         if context is None and resource.context_keys:
             raise TypeError(

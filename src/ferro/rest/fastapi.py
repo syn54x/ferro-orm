@@ -546,7 +546,7 @@ class FastAPIRouter(APIRouter):
             **kwargs: `APIRouter`'s own keywords, passed to it unchanged.
 
         Raises:
-            TypeError: The resource's scope reads request values and no
+            TypeError: The resource reads request values and no
                 `context` is given; it names the keys to return. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
@@ -555,7 +555,7 @@ class FastAPIRouter(APIRouter):
                 session is open; it names the per-request session recipe.
             ValueError: On a request, `using` names another connection than
                 the request's session, or the context has no value for a key
-                the scope reads.
+                the resource reads.
         """
         if context is None and resource.context_keys:
             raise TypeError(

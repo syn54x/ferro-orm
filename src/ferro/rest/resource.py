@@ -616,7 +616,7 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `limit` is not from 1 to 100, or `context` has no
-                value, or `None`, for a key the scope reads.
+                value, or `None`, for a key the resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
@@ -697,7 +697,7 @@ class Resource(Generic[R]):
                 the row is outside the scope or the `where`: a client cannot
                 tell the two apart.
             ValueError: `context` has no value, or `None`, for a key the
-                scope reads.
+                resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
@@ -873,7 +873,7 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `context` has no value, or `None`, for a key the
-                scope reads.
+                resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
