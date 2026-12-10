@@ -557,3 +557,117 @@ def test_a_litestar_router_refuses_a_key_no_path_parameter_takes_naming_the_type
         "subclass of one: int, str, float, UUID, Decimal, datetime, date, time, "
         "timedelta."
     )
+
+
+class RankedArticle(Model):
+    __ferro_table__ = "router_ranked_article"
+    __ferro_dtos__ = {
+        "RankedCard": Read(
+            lambda ranked_article: (
+                ranked_article.id,
+                ranked_article.title,
+                ranked_article.likes,
+                ranked_article.published_at,
+            )
+        )
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    likes: int
+    published_at: datetime.date
+    status: str
+    author_id: int
+
+
+ranked = Resource(
+    RankedArticle,
+    read=RankedArticle.dtos()["RankedCard"],
+    filters=lambda ranked_article: (ranked_article.status, ranked_article.author_id),
+    sorts=lambda ranked_article: (ranked_article.likes, ranked_article.published_at),
+)
+
+# id: (likes, day of March, status, author_id)
+RANKED = {
+    1: (5, 3, "published", 1),
+    2: (9, 1, "draft", 1),
+    3: (5, 1, "published", 2),
+    4: (9, 2, "published", 1),
+    5: (2, 4, "published", 1),
+    6: (5, 3, "draft", 2),
+}
+
+
+async def _seed_ranked(db_url: str) -> None:
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await RankedArticle.bulk_create(
+            [
+                RankedArticle(
+                    id=pk,
+                    title=f"Ranked {pk}",
+                    likes=likes,
+                    published_at=datetime.date(2026, 3, day),
+                    status=status,
+                    author_id=author_id,
+                )
+                for pk, (likes, day, status, author_id) in RANKED.items()
+            ]
+        )
+
+
+@contextmanager
+def _ranked_client(framework: str) -> Iterator[Any]:
+    if framework == "fastapi":
+        app = FastAPI()
+        app.include_router(FastAPIRouter(ranked, prefix="/articles"))
+        install(app)
+        with FastAPIClient(app, raise_server_exceptions=False) as client:
+            yield client
+    else:
+        app = Litestar(
+            [LitestarRouter(ranked, path="/articles")], plugins=[FerroPlugin()]
+        )
+        with LitestarClient(app=app) as client:
+            yield client
+
+
+def _walk(client: Any, params: dict[str, Any]) -> list[int]:
+    """Every id a list answers, following `next_cursor` until it is `null`."""
+    ids: list[int] = []
+    after = None
+    while True:
+        page = client.get(
+            "/articles", params={**params, **({"after": after} if after else {})}
+        )
+        assert page.status_code == 200, page.text
+        ids += [item["id"] for item in page.json()["items"]]
+        after = page.json()["next_cursor"]
+        if after is None:
+            return ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_list_sorts_filters_and_pages_alike_on_both_frameworks(db_url):
+    await _seed_ranked(db_url)
+    answers: dict[str, list[Any]] = {}
+    for framework in FRAMEWORKS:
+        with _ranked_client(framework) as client:
+            answers[framework] = [
+                _answer(
+                    client.get("/articles", params={"sort": "-likes,published_at"})
+                ),
+                _walk(client, {"sort": "-likes,published_at", "limit": 2}),
+                _walk(client, {"status": "published", "author_id": 1, "limit": 1}),
+                _answer(client.get("/articles", params={"sort": "-id"})),
+            ]
+    assert answers["fastapi"] == answers["litestar"]
+    by_likes, walked, filtered, by_key_descending = answers["fastapi"]
+    assert by_likes[:2] == (200, "application/json")
+    assert [item["id"] for item in by_likes[2]["items"]] == [2, 4, 3, 1, 6, 5]
+    assert by_likes[2]["next_cursor"] is None
+    assert walked == [2, 4, 3, 1, 6, 5]
+    assert filtered == [1, 4, 5]
+    assert by_key_descending[:2] == (200, "application/json")
+    assert [item["id"] for item in by_key_descending[2]["items"]] == [6, 5, 4, 3, 2, 1]

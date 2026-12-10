@@ -1,18 +1,122 @@
 """How one model is served over HTTP, with no web framework in it."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+import difflib
 from typing import Any, Generic, TypeVar
 
+from ferro.columns import secret_class_from_annotation
+from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import ModelDoesNotExist
-from ferro.query.nodes import _snake
+from ferro.models import _field_eq
+from ferro.query.nodes import _row_name, _snake
 from ferro.reader import ModelReader
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
-from ferro.rest._problems import not_found
+from ferro.rest._problems import Problem, not_found
 
 R = TypeVar("R", bound=ModelReader[Any])
 
 MAX_LIMIT = 100
 """The most rows one page answers."""
+
+LIST_PARAMETERS = ("sort", "limit", "after")
+"""The query parameters a list route reads itself, besides its filters."""
+
+INVALID_SORT = "https://ferro-orm.x54.sh/reference/problems/invalid-sort/"
+"""The type of the problem a `sort=` the list does not sort by answers."""
+
+UNKNOWN_QUERY_PARAMETER = (
+    "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/"
+)
+"""The type of the problem a query parameter the list does not read answers."""
+
+
+def _joined(names: Sequence[str]) -> str:
+    """The names as a sentence lists them: `likes, published_at and id`."""
+    if len(names) == 1:
+        return names[0]
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def query_filters(
+    filter_columns: Sequence[str], query: Mapping[str, str], parsed: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The `filters` a list request hands `page`: every query parameter but the list's own.
+
+    A filter column's value is the one the framework parsed, in `parsed`;
+    any other name keeps its raw text, so `page` refuses it.
+    """
+    return {
+        name: parsed[name] if name in filter_columns else query[name]
+        for name in dict.fromkeys(query)
+        if name not in LIST_PARAMETERS
+    }
+
+
+def _listed_columns(model: type[Any], option: str, columns: Any) -> tuple[str, ...]:
+    """The model columns an option's lambda lists, refusing anything else with the fix."""
+    if columns is None:
+        return ()
+    if not callable(columns):
+        row = _snake(model.__name__)
+        raise TypeError(
+            f"Resource({model.__name__}, {option}={columns!r}) needs a lambda that "
+            f"lists columns: pass one, as {option}=lambda {row}: ({row}.id,)"
+        )
+    row = _row_name(columns, model)
+    where = f"Resource({model.__name__}, {option}=...)"
+    names = _listed_names(where, Read(columns), row)
+    for name in names:
+        if name in model.model_fields:
+            continue
+        relation = getattr(model, "__ferro_relations__", {}).get(name)
+        foreign_key = getattr(relation, "fk_column", None)
+        close = difflib.get_close_matches(name, list(model.model_fields), n=1)
+        if foreign_key:
+            fix = f"list its foreign-key column {row}.{foreign_key} instead"
+        elif close:
+            fix = f"list {row}.{close[0]} if you meant it, or drop {row}.{name}"
+        else:
+            fix = f"drop {row}.{name}"
+        raise TypeError(
+            f"{where} lists {row}.{name}, which is not a column of "
+            f"{model.__name__}: {fix} from {option}=."
+        )
+    return tuple(names)
+
+
+def _sort_columns(model: type[Any], read: type[Any], sorts: Any) -> tuple[str, ...]:
+    """The columns `sorts=` lists, refusing one the read DTO does not list, naming the line to add."""
+    row = _row_name(sorts, model)
+    names = _listed_columns(model, "sorts", sorts)
+    for name in names:
+        if name not in read.dto_columns:
+            raise TypeError(
+                f"Resource({model.__name__}, sorts=...) lists {row}.{name}, which "
+                f"{read.__name__} does not list, and a page cursor reads its "
+                f"position from the columns {read.__name__} fetches. Fix it: "
+                f"{add_column_fix(read, name)}, or drop {row}.{name} from sorts=."
+            )
+    return names
+
+
+def _filter_columns(model: type[Any], filters: Any) -> tuple[str, ...]:
+    """The columns `filters=` lists, refusing a secret one or one a list parameter names."""
+    row = _row_name(filters, model)
+    where = f"Resource({model.__name__}, filters=...)"
+    names = _listed_columns(model, "filters", filters)
+    for name in names:
+        if secret_class_from_annotation(model.model_fields[name].annotation):
+            raise TypeError(
+                f"{where} lists {row}.{name}, a secret column, whose value a "
+                f"client could find one request at a time by filtering on it: "
+                f"drop {row}.{name} from filters=."
+            )
+        if name in LIST_PARAMETERS:
+            raise TypeError(
+                f"{where} lists {row}.{name}, but the list route reads the "
+                f"query parameter {name}= itself: drop {row}.{name} from filters=."
+            )
+    return names
 
 
 def _is_read_dto(read: Any) -> bool:
@@ -81,8 +185,19 @@ class Resource(Generic[R]):
     """The model whose rows the resource serves."""
     read: type[R]
     """The read DTO every answer is made of."""
+    filter_columns: tuple[str, ...]
+    """The columns a list may be filtered on by equality, as `filters=` lists them."""
+    sort_columns: tuple[str, ...]
+    """The columns a list may be sorted by, as `sorts=` lists them; the primary key is always allowed too."""
 
-    def __init__(self, model: type[Any], *, read: type[R]) -> None:
+    def __init__(
+        self,
+        model: type[Any],
+        *,
+        read: type[R],
+        filters: Callable[[Any], tuple[Any, ...]] | None = None,
+        sorts: Callable[[Any], tuple[Any, ...]] | None = None,
+    ) -> None:
         """Describe how a model is served.
 
         Args:
@@ -90,32 +205,90 @@ class Resource(Generic[R]):
             read: One of the model's read DTOs, which every answer is made
                 of. It lists the primary key, since a page resumes from its
                 last row's key.
+            filters: A lambda over the model, its parameter named after the
+                model, returning a tuple of the columns a list may be
+                filtered on by equality, as
+                `lambda article: (article.status, article.author_id)`.
+                Defaults to `None`, no filter.
+            sorts: A lambda over the model, as `filters`, returning a tuple
+                of the columns a list may be sorted by, each one `read`
+                lists. Defaults to `None`, the primary key alone.
 
         Raises:
             TypeError: `read` is not a read DTO of `model`, naming the
-                model's read DTOs, or it does not list the primary key,
-                naming the column to add.
+                model's read DTOs, or it does not list the primary key or a
+                column `sorts` lists, naming the column to add; or `filters`
+                lists a secret column or one named `sort`, `limit` or
+                `after`, naming the column to drop; or either lambda lists
+                anything but a tuple of the model's columns.
         """
         _refuse_read(model, read)
         self.model = model
         self.read = read
         self._key: str = model.__ferro_pk__
-        self._sort: tuple[str, ...] = (self._key,)
+        self.filter_columns = _filter_columns(model, filters)
+        self.sort_columns = _sort_columns(model, read, sorts)
+        self._sortable = (
+            self.sort_columns
+            if self._key in self.sort_columns
+            else (*self.sort_columns, self._key)
+        )
+
+    def _invalid_sort(self, detail: str) -> Problem:
+        """The invalid-sort problem, its detail naming what this list sorts by."""
+        return Problem(
+            INVALID_SORT,
+            "Invalid sort",
+            422,
+            f"{detail}; it sorts by {_joined(self._sortable)}.",
+        )
+
+    def _order(self, sort: str | None) -> tuple[str, ...]:
+        """The sort a `sort=` text asks for, the primary key last, or the invalid-sort problem."""
+        if sort is None:
+            return (self._key,)
+        order: list[str] = []
+        for item in sort.split(","):
+            name = item.removeprefix("-")
+            if not name:
+                raise self._invalid_sort("The sort= text has an empty column")
+            if name not in self._sortable:
+                raise self._invalid_sort(
+                    f"The sort= column {name} is not one this list sorts by"
+                )
+            if any(named.removeprefix("-") == name for named in order):
+                raise self._invalid_sort(
+                    f"The sort= column {name} is named more than once"
+                )
+            order.append(item)
+        if not any(named.removeprefix("-") == self._key for named in order):
+            order.append(self._key)
+        return tuple(order)
 
     async def page(
         self,
         context: Mapping[str, Any],
         *,
+        sort: str | None = None,
+        filters: Mapping[str, Any] | None = None,
         limit: int = 50,
         after: str | None = None,
     ) -> Page[R]:
-        """Answer one page of rows, ordered by the primary key.
+        """Answer one page of rows, in the order `sort` asks for.
 
         Args:
             context: The request's values. Send `{}`.
+            sort: The `sort=` text: comma-separated column names, each one
+                `sorts=` lists or the primary key, a leading `-` for
+                descending, as `-likes,published_at`. The primary key is
+                appended unless named. Defaults to `None`, the primary key
+                ascending.
+            filters: A mapping from each column `filters=` lists to the
+                value it must equal. An entry whose value is `None` is
+                skipped. Defaults to `None`, no filter.
             limit: The most rows to answer, from 1 to 100. Defaults to 50.
-            after: The page cursor a previous page gave as `next_cursor`.
-                Defaults to `None`, the first page.
+            after: The page cursor a previous page gave as `next_cursor`,
+                under the same `sort`. Defaults to `None`, the first page.
 
         Returns:
             The page's rows, and the cursor of the next page, or `None` on
@@ -123,8 +296,12 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `limit` is not from 1 to 100.
-            Problem: The invalid-cursor problem (422), for an `after` this
-                list did not give out.
+            Problem: The unknown-query-parameter problem (422), for a
+                `filters` name `filters=` does not list; the invalid-sort
+                problem (422), for a `sort` this list does not sort by; or
+                the invalid-cursor problem (422), for an `after` this list
+                did not give out under `sort`. Each is raised before any
+                statement is sent.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -132,10 +309,10 @@ class Resource(Generic[R]):
             from ferro.rest import Resource
 
             PostCard = create_dto("PostCard", Post, Read(lambda post: (post.id, post.title)))
-            posts = Resource(Post, read=PostCard)
-            first = await posts.page({}, limit=1)
-            rest = await posts.page({}, limit=1, after=first.next_cursor)
-            assert [card.id for card in first.items + rest.items] == [1, 2]
+            posts = Resource(Post, read=PostCard, sorts=lambda post: (post.title,))
+            first = await posts.page({}, sort="-title", limit=1)
+            rest = await posts.page({}, sort="-title", limit=1, after=first.next_cursor)
+            assert [card.id for card in first.items + rest.items] == [2, 1]
             assert rest.next_cursor is None
             ```
         """
@@ -144,16 +321,32 @@ class Resource(Generic[R]):
                 f"limit must be from 1 to {MAX_LIMIT}, got {limit}: a page answers "
                 f"at least one row and at most {MAX_LIMIT}"
             )
-        query = self.read._query().order_by(self._key)
+        filters = filters or {}
+        for name in filters:
+            if name not in self.filter_columns:
+                reads = _joined([*self.filter_columns, *LIST_PARAMETERS])
+                raise Problem(
+                    UNKNOWN_QUERY_PARAMETER,
+                    "Unknown query parameter",
+                    422,
+                    f"The query parameter {name} is not one this list reads; it "
+                    f"reads {reads}.",
+                )
+        order = self._order(sort)
+        query = self.read._query()
+        for name, value in filters.items():
+            if value is not None:
+                query = query.where(_field_eq(name, value))
+        for item in order:
+            descending = item.startswith("-")
+            query = query.order_by(item.removeprefix("-"), "desc" if descending else "asc")
         if after is not None:
-            query = query.after(
-                decode_page_cursor(after, sort=self._sort, reader=self.read)
-            )
+            query = query.after(decode_page_cursor(after, sort=order, reader=self.read))
         # One row past the page says whether a next page exists.
         rows = await query.limit(limit + 1).all()
         items = rows[:limit]
         next_cursor = (
-            encode_page_cursor(self._sort, query.position_of(items[-1]))
+            encode_page_cursor(order, query.position_of(items[-1]))
             if len(rows) > limit
             else None
         )

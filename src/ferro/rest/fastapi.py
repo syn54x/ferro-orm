@@ -47,7 +47,7 @@ from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
 from ferro.rest._signature import with_parameters
-from ferro.rest.resource import MAX_LIMIT, Resource
+from ferro.rest.resource import MAX_LIMIT, Resource, query_filters
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -451,14 +451,53 @@ class FastAPIRouter(APIRouter):
         read = resource.read
         key = resource.model.__ferro_pk__
 
-        async def page(
-            request: Request,
-            limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
-            after: Annotated[str | None, Query()] = None,
-        ) -> Any:
-            return await _in_route(
-                request, lambda: resource.page({}, limit=limit, after=after)
+        # Each filter's argument is named by Ferro and read from its column's
+        # query parameter, so no column name can clash with another argument.
+        filter_arguments = {
+            f"filter_{index}": column
+            for index, column in enumerate(resource.filter_columns)
+        }
+
+        async def page(**values: Any) -> Any:
+            request: Request = values["request"]
+            parsed = {column: values[arg] for arg, column in filter_arguments.items()}
+            filters = query_filters(
+                resource.filter_columns, request.query_params, parsed
             )
+            return await _in_route(
+                request,
+                lambda: resource.page(
+                    {},
+                    sort=values["sort"],
+                    filters=filters,
+                    limit=values["limit"],
+                    after=values["after"],
+                ),
+            )
+
+        columns = resource.model.model_fields
+        with_parameters(
+            page,
+            {
+                "request": Request,
+                **{
+                    arg: Annotated[
+                        columns[column].annotation | None, Query(alias=column)
+                    ]
+                    for arg, column in filter_arguments.items()
+                },
+                "sort": Annotated[str | None, Query()],
+                "limit": Annotated[int, Query(ge=1, le=MAX_LIMIT)],
+                "after": Annotated[str | None, Query()],
+            },
+            Any,
+            defaults={
+                **dict.fromkeys(filter_arguments),
+                "sort": None,
+                "limit": 50,
+                "after": None,
+            },
+        )
 
         async def get(**values: Any) -> Any:
             return await _in_route(
@@ -477,7 +516,8 @@ class FastAPIRouter(APIRouter):
             response_model=Page[read],
             responses={
                 422: _validation_or_problem_response(
-                    "Validation Error, or the page cursor is not one this list gave out",
+                    "Validation Error, or a sort, query parameter or page cursor "
+                    "this list does not take",
                 )
             },
         )
