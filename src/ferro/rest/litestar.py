@@ -384,18 +384,33 @@ async def _in_route(answer: Callable[[], Awaitable[Any]]) -> Any:
         raise
 
 
-_PATH_TYPES: dict[Any, str] = {
+_PATH_TYPES: dict[type, str] = {
     int: "int",
     str: "str",
     float: "float",
     uuid.UUID: "uuid",
     decimal.Decimal: "decimal",
-    datetime.date: "date",
+    # Before `date`, which `datetime` subclasses.
     datetime.datetime: "datetime",
+    datetime.date: "date",
     datetime.time: "time",
     datetime.timedelta: "timedelta",
 }
-"""The Litestar path parameter type of each primary-key type."""
+"""The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
+
+
+def _path_type(key_type: Any) -> str | None:
+    """The Litestar path parameter type a primary key's type is or subclasses, or `None`.
+
+    A subclass, such as a `StrEnum` key, is parsed as its base and converted
+    to the key's own type by the handler's annotation.
+    """
+    if not isinstance(key_type, type):
+        return None
+    return next(
+        (name for kind, name in _PATH_TYPES.items() if issubclass(key_type, kind)),
+        None,
+    )
 
 
 class LitestarRouter(Router):
@@ -441,19 +456,22 @@ class LitestarRouter(Router):
 
         Raises:
             TypeError: The primary key's type is not one a Litestar path
-                parameter takes.
+                parameter takes, nor a subclass of one; it names the types
+                it takes.
         """
         self.resource = resource
         read = resource.read
         key = resource.model.__ferro_pk__
         key_type = read.model_fields[key].annotation
-        path_type = _PATH_TYPES.get(key_type)
+        path_type = _path_type(key_type)
         if path_type is None:
+            model = resource.model.__name__
             raise TypeError(
-                f"LitestarRouter cannot serve {resource.model.__name__}: its primary "
-                f"key {key} is typed {key_type!r}, which no Litestar path parameter "
-                "takes. Type it as one of: "
-                f"{', '.join(sorted(kind.__name__ for kind in _PATH_TYPES))}."
+                f"LitestarRouter cannot serve {model}: its primary key {model}.{key} "
+                f"is typed {getattr(key_type, '__name__', key_type)}, which no "
+                "Litestar path parameter takes. Type the key as one of these or a "
+                "subclass of one: "
+                f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
             )
 
         async def page(

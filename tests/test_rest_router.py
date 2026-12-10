@@ -10,6 +10,8 @@ Each request runs against both apps, and every status, content type and body
 is compared between them as well as with what the request should answer.
 """
 
+import datetime
+import enum
 import logging
 import warnings
 from collections.abc import Iterator
@@ -30,6 +32,7 @@ import ferro
 from ferro import Field, Forward, Model, Read, Relation, engines, transaction
 from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
+import ferro.rest.litestar as litestar_piece
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
 
 pytestmark = pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality")
@@ -233,9 +236,24 @@ def test_a_fastapi_router_passes_its_keywords_through_and_documents_its_problems
     assert set(paths) == {"/articles", "/articles/{id}"}
     assert paths["/articles"]["get"]["tags"] == ["articles"]
     assert paths["/articles/{id}"]["get"]["tags"] == ["articles"]
-    for path, status in (("/articles", "422"), ("/articles/{id}", "404")):
-        content = paths[path]["get"]["responses"][status]["content"]
-        assert list(content) == ["application/problem+json"]
+    got = paths["/articles/{id}"]["get"]["responses"]["404"]["content"]
+    assert list(got) == ["application/problem+json"]
+    # The list's 422 is the invalid-cursor problem or FastAPI's own validation
+    # body, documented as FastAPI documents it on a route that declares no 422.
+    control = FastAPI()
+
+    @control.get("/control")
+    async def with_a_query(limit: int = 50) -> None:
+        return None
+
+    own = control.openapi()["paths"]["/control"]["get"]["responses"]["422"]
+    content = paths["/articles"]["get"]["responses"]["422"]["content"]
+    assert list(content) == ["application/problem+json", "application/json"]
+    assert content["application/json"] == own["content"]["application/json"]
+    assert own["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HTTPValidationError"
+    }
+    assert "HTTPValidationError" in document["components"]["schemas"]
 
 
 @pytest.mark.asyncio
@@ -397,3 +415,70 @@ async def test_without_the_registration_a_missing_row_is_a_500_naming_it(db_url)
 def test_each_router_keeps_its_resource():
     assert FastAPIRouter(articles, prefix="/articles").resource is articles
     assert LitestarRouter(articles, path="/articles").resource is articles
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+@pytest.mark.asyncio
+async def test_a_litestar_router_serves_a_key_typed_as_a_subclass_of_a_path_type(
+    db_url,
+):
+    class Paint(Model):
+        __ferro_table__ = "router_paint"
+        __ferro_dtos__ = {"PaintCard": Read(lambda paint: (paint.color, paint.name))}
+
+        color: Color = Field(primary_key=True)
+        name: str
+
+    paints = Resource(Paint, read=Paint.dtos()["PaintCard"])
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Paint.create(color=Color.RED, name="Signal red")
+    app = Litestar([LitestarRouter(paints, path="/paints")], plugins=[FerroPlugin()])
+    with LitestarClient(app=app) as client:
+        found = client.get("/paints/red")
+        unknown = client.get("/paints/green")
+    assert (found.status_code, found.json()) == (
+        200,
+        {"color": "red", "name": "Signal red"},
+    )
+    assert unknown.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("key_type", "path_type"),
+    [
+        (datetime.datetime, "datetime"),
+        (datetime.date, "date"),
+        (Color, "str"),
+        (enum.IntEnum("Rank", {"FIRST": 1}), "int"),
+        (bytes, None),
+        (int | str, None),
+    ],
+    ids=["datetime-not-date", "date", "str-enum", "int-enum", "bytes", "union"],
+)
+def test_a_key_type_is_matched_to_the_first_path_type_it_is_or_subclasses(
+    key_type, path_type
+):
+    assert litestar_piece._path_type(key_type) == path_type
+
+
+def test_a_litestar_router_refuses_a_key_no_path_parameter_takes_naming_the_types():
+    class Blob(Model):
+        __ferro_table__ = "router_blob"
+        __ferro_dtos__ = {"BlobCard": Read(lambda blob: (blob.key, blob.label))}
+
+        key: bytes = Field(primary_key=True)
+        label: str
+
+    with pytest.raises(TypeError) as refused:
+        LitestarRouter(Resource(Blob, read=Blob.dtos()["BlobCard"]), path="/blobs")
+    assert str(refused.value) == (
+        "LitestarRouter cannot serve Blob: its primary key Blob.key is typed bytes, "
+        "which no Litestar path parameter takes. Type the key as one of these or a "
+        "subclass of one: int, str, float, UUID, Decimal, datetime, date, time, "
+        "timedelta."
+    )
