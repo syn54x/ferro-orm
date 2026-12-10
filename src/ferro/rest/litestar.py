@@ -437,13 +437,14 @@ class LitestarRouter(Router):
     rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
     Every keyword is `Router`'s own and means what Litestar documents: `path`
     and `guards` apply to both handlers, and Ferro derives no path or tag
-    from the model. The list takes `limit` (1 to 100, default 50) and
-    `after`, the page cursor a previous page gave. Each handler runs in the
-    request's current session, or opens its own when none is open, and opens
-    no transaction.
+    from the model. The list takes one query parameter per filter column of
+    the resource, typed as the model types it, `sort`, `limit` (1 to 100,
+    default 50) and `after`, the page cursor a previous page gave. Each
+    handler runs in the request's current session, or opens its own when
+    none is open, and opens no transaction.
 
-    A missing row and a cursor the list did not give out are answered as
-    problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list
+    A missing row, a sort or query parameter the list does not take and a
+    cursor it did not give out are answered as problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list
     it once in the app's plugins. The
     [REST router guide](../guide/rest-router.md) shows a whole app.
 

@@ -20,7 +20,14 @@ from ferro import connect
 from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
 
-articles = Resource(Article, read=Article.dtos()["ArticleWithAuthor"])
+# --8<-- [start:resource]
+articles = Resource(
+    Article,
+    read=Article.dtos()["ArticleWithAuthor"],
+    filters=lambda article: (article.is_draft, article.author_id),
+    sorts=lambda article: (article.title,),
+)
+# --8<-- [end:resource]
 
 
 @asynccontextmanager
@@ -88,6 +95,29 @@ def main() -> None:
         print(refused.status_code, refused.headers["content-type"])
         print(json.dumps(refused.json(), indent=2))
         # --8<-- [end:invalid-cursor]
+
+        # --8<-- [start:sorted]
+        params = {"author_id": 1, "sort": "-title", "limit": 1}
+        first = client.get("/articles", params=params).json()
+        print(json.dumps(first, indent=2))
+
+        rest = client.get(
+            "/articles", params={**params, "after": first["next_cursor"]}
+        ).json()
+        print(json.dumps(rest, indent=2))
+        # --8<-- [end:sorted]
+
+        # --8<-- [start:invalid-sort]
+        refused = client.get("/articles", params={"sort": "body"})
+        print(refused.status_code, refused.headers["content-type"])
+        print(json.dumps(refused.json(), indent=2))
+        # --8<-- [end:invalid-sort]
+
+        # --8<-- [start:unknown-query-parameter]
+        refused = client.get("/articles", params={"auther_id": 1})
+        print(refused.status_code, refused.headers["content-type"])
+        print(json.dumps(refused.json(), indent=2))
+        # --8<-- [end:unknown-query-parameter]
 
 
 if __name__ == "__main__":

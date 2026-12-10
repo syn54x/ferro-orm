@@ -1,5 +1,5 @@
 ---
-description: "Serve a model's list and get over FastAPI or Litestar from one Resource, with a page cursor and problem bodies for errors."
+description: "Serve a model's list and get over FastAPI or Litestar from one Resource, with sorting, filtering, a page cursor and problem bodies for errors."
 ---
 
 # REST router
@@ -52,7 +52,7 @@ A `Resource` takes the model and one of its read DTOs, and holds no web framewor
 
 ## The list
 
-`GET /articles` answers a page of rows ordered by primary key, as `{"items": [...], "next_cursor": ...}`. The requests below go through each framework's `TestClient`, used with `with` so the app's own startup connects Ferro. Ask for two rows, then send the page's `next_cursor` back as `after=`:
+`GET /articles` answers a page of rows ordered by primary key unless the request asks for [another order](#sorting-and-filtering), as `{"items": [...], "next_cursor": ...}`. The requests below go through each framework's `TestClient`, used with `with` so the app's own startup connects Ferro. Ask for two rows, then send the page's `next_cursor` back as `after=`:
 
 ```python
 --8<-- "docs/examples/rest_router_fastapi.py:list"
@@ -164,6 +164,96 @@ It prints:
 
 The key's value comes back as the read DTO types it, so a `datetime`, `UUID` or `Decimal` key resumes the page exactly where it stopped.
 
+## Sorting and filtering
+
+A resource lists the columns a client may filter and sort on, each as a lambda over the model, the way a DTO lists its columns. The resource in [The app](#the-app) is declared with both:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:resource"
+```
+
+`filters=` makes each column a query parameter of the list, typed as the model types it, and a row is listed only when it equals every value the request sends. Filters compare by equality only. `sorts=` names the columns `sort=` may order by. Each sort column must be one the read DTO lists, because the page cursor reads its position from the rows the DTO fetches; a resource whose sort column the DTO does not list is refused when it is built, naming the line to add.
+
+`sort=` takes comma-separated column names, each with a leading `-` for descending. The primary key is always allowed and is appended last unless `sort=` names it, so rows that tie on every sort column still come in one fixed order. Ask for Ada's articles by title, descending, one at a time, and send the first page's `next_cursor` back with the same filter and sort:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:sorted"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:sorted -->
+```text
+{
+  "items": [
+    {
+      "id": 3,
+      "title": "Sketch of a Difference Engine",
+      "author": {
+        "id": 1,
+        "name": "Ada Lovelace"
+      }
+    }
+  ],
+  "next_cursor": "eyJzb3J0IjpbIi10aXRsZSIsImlkIl0sInBvc2l0aW9uIjpbIlNrZXRjaCBvZiBhIERpZmZlcmVuY2UgRW5naW5lIiwzXX0"
+}
+{
+  "items": [
+    {
+      "id": 1,
+      "title": "Notes on the Analytical Engine",
+      "author": {
+        "id": 1,
+        "name": "Ada Lovelace"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+The second page continues after "Sketch of a Difference Engine" in the same order and stays within Ada's articles. The cursor carries the sort it was made under, so a cursor sent with a different `sort=` answers the invalid-cursor problem rather than a page from the wrong order.
+
+A `sort=` column the list does not sort by answers 422 with the invalid-sort problem body. So does a column named twice or an empty one, such as `sort=title,`:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:invalid-sort"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:invalid-sort -->
+```text
+422 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/invalid-sort/",
+  "title": "Invalid sort",
+  "status": 422,
+  "detail": "The sort= column body is not one this list sorts by; it sorts by title and id."
+}
+```
+
+FastAPI and Litestar ignore a query parameter a route does not declare, so a misspelt filter would answer the whole list unfiltered. A Ferro list route refuses it instead, with the unknown-query-parameter problem body naming the parameters it reads:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:unknown-query-parameter"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:unknown-query-parameter -->
+```text
+422 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+  "title": "Unknown query parameter",
+  "status": 422,
+  "detail": "The query parameter auther_id is not one this list reads; it reads is_draft, author_id, sort, limit and after."
+}
+```
+
+A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
+
 ## Problem bodies
 
 Every error Ferro answers is an RFC 9457 problem body sent as `application/problem+json`: a `type` URL to the problem type's page, a `title` that is the same for every answer of that type, the `status`, and a `detail` sentence about this request. Each type has its page under [Problem types](../reference/problems/not-found.md).
@@ -181,4 +271,4 @@ The examples on this page show HTTP requests and their answers rather than SQL: 
 ## See also
 
 - [API reference](../api/rest.md) for `Resource`, `Page`, `Problem`, `FastAPIRouter` and `LitestarRouter`.
-- [Not found](../reference/problems/not-found.md) and [Invalid cursor](../reference/problems/invalid-cursor.md), the problem types these routes answer.
+- [Not found](../reference/problems/not-found.md), [Invalid cursor](../reference/problems/invalid-cursor.md), [Invalid sort](../reference/problems/invalid-sort.md) and [Unknown query parameter](../reference/problems/unknown-query-parameter.md), the problem types these routes answer.
