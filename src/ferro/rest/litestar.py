@@ -1,21 +1,24 @@
-"""Register Ferro on a Litestar app whose hand-written handlers take model inputs.
+"""Serve a resource over Litestar, and register Ferro on an app whose handlers take model inputs.
 
 Install it with `pip install "ferro-orm[litestar]"`, then list
 [`FerroPlugin`][ferro.rest.litestar.FerroPlugin] once in the app's plugins.
 """
 
 import copy
+import datetime
+import decimal
 import functools
 import logging
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails
 
 try:
-    from litestar import Request, Response
+    from litestar import Request, Response, Router, get
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
     # answers as its 400 for a body (litestar/_signature/model.py,
@@ -32,8 +35,9 @@ try:
         create_debug_response,
         create_exception_response,
     )
+    from litestar.openapi.datastructures import ResponseSpec
     from litestar.openapi.spec import Reference, Schema
-    from litestar.params import KwargDefinition
+    from litestar.params import KwargDefinition, Parameter
     from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
     from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
@@ -51,8 +55,13 @@ from ferro.model_input import (
 )
 from ferro.reader import ModelReader
 from ferro.rest._openapi import clash_message, dto_components
+from ferro.rest._page import Page
+from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
+from ferro.rest._session import route_session
+from ferro.rest._signature import with_parameters
+from ferro.rest.resource import MAX_LIMIT, Resource
 
-__all__ = ["FerroPlugin"]
+__all__ = ["FerroPlugin", "LitestarRouter"]
 
 _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=False)
 """Set while a request runs under an app that lists `FerroPlugin`."""
@@ -229,6 +238,10 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
     plugin, a request to a handler taking a model input is refused with a
     500 naming it.
 
+    The plugin also answers every [`Problem`][ferro.rest.Problem] a handler
+    raises, a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter]'s or
+    your own, as its status and its body, as `application/problem+json`.
+
     Examples:
         ```python {test=compile reason="needs a Litestar app and a connected model"}
         from litestar import Litestar, post
@@ -323,6 +336,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
         app_config.exception_handlers = {  # ty: ignore[invalid-assignment]
             **app_config.exception_handlers,
             ValidationError: answer,
+            Problem: _answer_problem,
         }
         app_config.middleware = [_served, *app_config.middleware]
 
@@ -333,3 +347,158 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
 
         app_config.on_startup = [*app_config.on_startup, check_document]
         return app_config
+
+
+def _answer_problem(request: Request[Any, Any, Any], problem: Problem) -> Response[Any]:
+    """Answer a problem as its status and its body."""
+    return Response(problem.body(), status_code=problem.status, media_type=PROBLEM_JSON)
+
+
+def _problem_response(description: str) -> ResponseSpec:
+    """An OpenAPI response whose content is a problem body alone."""
+    return ResponseSpec(
+        data_container=ProblemBody,
+        description=description,
+        media_type=PROBLEM_JSON,
+        generate_examples=False,
+    )
+
+
+async def _in_route(answer: Callable[[], Awaitable[Any]]) -> Any:
+    """Run a handler's answer in the request's session, refusing an unanswered problem."""
+    try:
+        async with route_session():
+            return await answer()
+    except Problem as problem:
+        if not _SERVED.get():
+            message = (
+                f"A route answered a {problem.status} problem ({problem.detail}), "
+                "and this Litestar app has no FerroPlugin to answer it. Fix it: "
+                "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin imported "
+                "from ferro.rest.litestar."
+            )
+            # Litestar answers a 500 with `Internal Server Error` alone and logs
+            # it only in debug mode.
+            _logger.error(message)
+            raise RuntimeError(message) from problem
+        raise
+
+
+_PATH_TYPES: dict[type, str] = {
+    int: "int",
+    str: "str",
+    float: "float",
+    uuid.UUID: "uuid",
+    decimal.Decimal: "decimal",
+    # Before `date`, which `datetime` subclasses.
+    datetime.datetime: "datetime",
+    datetime.date: "date",
+    datetime.time: "time",
+    datetime.timedelta: "timedelta",
+}
+"""The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
+
+
+def _path_type(key_type: Any) -> str | None:
+    """The Litestar path parameter type a primary key's type is or subclasses, or `None`.
+
+    A subclass, such as a `StrEnum` key, is parsed as its base and converted
+    to the key's own type by the handler's annotation.
+    """
+    if not isinstance(key_type, type):
+        return None
+    return next(
+        (name for kind, name in _PATH_TYPES.items() if issubclass(key_type, kind)),
+        None,
+    )
+
+
+class LitestarRouter(Router):
+    """A Litestar `Router` that serves a resource's list and get.
+
+    It serves `GET` at the router's path, a page of the resource's read DTO
+    rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
+    Every keyword is `Router`'s own and means what Litestar documents: `path`
+    and `guards` apply to both handlers, and Ferro derives no path or tag
+    from the model. The list takes `limit` (1 to 100, default 50) and
+    `after`, the page cursor a previous page gave. Each handler runs in the
+    request's current session, or opens its own when none is open, and opens
+    no transaction.
+
+    A missing row and a cursor the list did not give out are answered as
+    problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list
+    it once in the app's plugins. The
+    [REST router guide](../guide/rest-router.md) shows a whole app.
+
+    Examples:
+        ```python {test=compile reason="needs a Litestar app and a connected model"}
+        from litestar import Litestar
+
+        from ferro.rest import Resource
+        from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+        articles = Resource(Article, read=ArticleCard)
+
+        app = Litestar([LitestarRouter(articles, path="/articles")], plugins=[FerroPlugin()])
+        ```
+    """
+
+    resource: Resource[Any]
+    """The resource the router serves."""
+
+    def __init__(self, resource: Resource[Any], **kwargs: Any) -> None:
+        """Build the router and its two handlers.
+
+        Args:
+            resource: The resource to serve.
+            **kwargs: `Router`'s own keywords, `path` among them, passed to it
+                unchanged.
+
+        Raises:
+            TypeError: The primary key's type is not one a Litestar path
+                parameter takes, nor a subclass of one; it names the types
+                it takes.
+        """
+        self.resource = resource
+        read = resource.read
+        key = resource.model.__ferro_pk__
+        key_type = read.model_fields[key].annotation
+        path_type = _path_type(key_type)
+        if path_type is None:
+            model = resource.model.__name__
+            raise TypeError(
+                f"LitestarRouter cannot serve {model}: its primary key {model}.{key} "
+                f"is typed {getattr(key_type, '__name__', key_type)}, which no "
+                "Litestar path parameter takes. Type the key as one of these or a "
+                "subclass of one: "
+                f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
+            )
+
+        async def page(
+            limit: Annotated[int, Parameter(ge=1, le=MAX_LIMIT)] = 50,
+            after: Annotated[str | None, Parameter()] = None,
+        ) -> Page[read]:
+            return await _in_route(lambda: resource.page({}, limit=limit, after=after))
+
+        async def one(**path: Any) -> Any:
+            return await _in_route(lambda: resource.get({}, path[key]))
+
+        # The path parameter is named after the primary key, typed as the read DTO types it.
+        with_parameters(one, {key: Annotated[key_type, Parameter()]}, read)
+        super().__init__(
+            route_handlers=[
+                get(
+                    "/",
+                    responses={
+                        422: _problem_response(
+                            "The page cursor is not one this list gave out"
+                        )
+                    },
+                )(page),
+                get(
+                    f"/{{{key}:{path_type}}}",
+                    responses={404: _problem_response("No row has this key")},
+                )(one),
+            ],
+            **kwargs,
+        )

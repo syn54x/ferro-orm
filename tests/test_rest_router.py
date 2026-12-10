@@ -1,0 +1,559 @@
+"""One resource served by a FastAPI router and a Litestar router, answering alike.
+
+```python
+articles = Resource(Article, read=ArticleWithAuthor)
+app.include_router(FastAPIRouter(articles, prefix="/articles"))  # then install(app)
+app = Litestar([LitestarRouter(articles, path="/articles")], plugins=[FerroPlugin()])
+```
+
+Each request runs against both apps, and every status, content type and body
+is compared between them as well as with what the request should answer.
+"""
+
+import datetime
+import enum
+import logging
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import pytest
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient as FastAPIClient
+from litestar import Litestar
+from litestar.connection import ASGIConnection
+from litestar.exceptions import NotAuthorizedException
+from litestar.handlers.base import BaseRouteHandler
+from litestar.middleware import ASGIMiddleware
+from litestar.testing import TestClient as LitestarClient
+
+import ferro
+from ferro import Field, Forward, Model, Read, Relation, engines, transaction
+from ferro.rest import Resource
+from ferro.rest.fastapi import FastAPIRouter, install
+import ferro.rest.litestar as litestar_piece
+from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+pytestmark = pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality")
+
+FRAMEWORKS = ["fastapi", "litestar"]
+
+
+class Author(Model):
+    __ferro_table__ = "router_author"
+    __ferro_dtos__ = {"AuthorCard": Read(lambda author: (author.id, author.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+
+
+class Article(Model):
+    __ferro_table__ = "router_article"
+    __ferro_dtos__ = {
+        "ArticleWithAuthor": Read(
+            lambda article: (article.id, article.title), nested={"author": "AuthorCard"}
+        )
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    author_id: int | None = Field(default=None, foreign_key=Author)
+
+    author: Relation[Author | None] = Forward("author_id")
+
+
+articles = Resource(Article, read=Article.dtos()["ArticleWithAuthor"])
+
+ADA = {"id": 1, "name": "Ada Lovelace"}
+GRACE = {"id": 2, "name": "Grace Hopper"}
+NOT_FOUND = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+    "title": "Not found",
+    "status": 404,
+    "detail": "No Article has the id 99.",
+}
+INVALID_CURSOR = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
+    "title": "Invalid cursor",
+    "status": 422,
+    "detail": "The after= cursor is not one this list gave out.",
+}
+
+
+def _article(pk: int, author: dict[str, Any] | None) -> dict[str, Any]:
+    return {"id": pk, "title": f"Article {pk}", "author": author}
+
+
+def no_robots_dependency(x_robot: str | None = Header(default=None)) -> None:
+    if x_robot == "yes":
+        raise HTTPException(403, "no robots")
+
+
+def no_robots_guard(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if connection.headers.get("x-robot") == "yes":
+        raise NotAuthorizedException("no robots")
+
+
+def _fastapi(*, registered: bool = True, session: Any = None, **router: Any) -> FastAPI:
+    app = FastAPI(dependencies=[Depends(session)] if session else [])
+    app.include_router(FastAPIRouter(articles, prefix="/articles", **router))
+    if registered:
+        install(app)
+    return app
+
+
+def _litestar(
+    *, registered: bool = True, middleware: Any = None, **router: Any
+) -> Litestar:
+    return Litestar(
+        [LitestarRouter(articles, path="/articles", **router)],
+        plugins=[FerroPlugin()] if registered else [],
+        middleware=[middleware] if middleware else [],
+    )
+
+
+@contextmanager
+def _client(framework: str, **app: Any) -> Iterator[Any]:
+    if framework == "fastapi":
+        with FastAPIClient(_fastapi(**app), raise_server_exceptions=False) as client:
+            yield client
+    else:
+        with LitestarClient(app=_litestar(**app)) as client:
+            yield client
+
+
+async def _seed(db_url: str, count: int = 4) -> None:
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Author.create(name=ADA["name"])
+        await Author.create(name=GRACE["name"])
+        await Article.bulk_create(
+            [
+                Article(title=f"Article {pk}", author_id={1: 1, 2: 2}.get(pk))
+                for pk in range(1, count + 1)
+            ]
+        )
+
+
+def _answer(response: Any) -> tuple[int, str, Any]:
+    return (
+        response.status_code,
+        response.headers["content-type"].split(";")[0],
+        response.json(),
+    )
+
+
+def _fetches(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [record for record in records if record.operation == "fetch"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_one_request_table_answers_alike_on_both_frameworks(db_url):
+    await _seed(db_url)
+    answers: dict[str, list[tuple[int, str, Any]]] = {}
+    for framework in FRAMEWORKS:
+        with _client(framework) as client:
+            every = client.get("/articles")
+            first = client.get("/articles", params={"limit": 2})
+            cursor = first.json()["next_cursor"]
+            rest = client.get("/articles", params={"limit": 2, "after": cursor})
+            one = client.get("/articles/1")
+            missing = client.get("/articles/99")
+            bad_cursor = client.get("/articles", params={"after": "not-a-cursor"})
+        answers[framework] = [
+            _answer(r) for r in (every, first, rest, one, missing, bad_cursor)
+        ]
+
+    assert answers["fastapi"] == answers["litestar"]
+    every, first, rest, one, missing, bad_cursor = answers["fastapi"]
+    json = "application/json"
+    problem = "application/problem+json"
+    assert every == (
+        200,
+        json,
+        {
+            "items": [
+                _article(1, ADA),
+                _article(2, GRACE),
+                _article(3, None),
+                _article(4, None),
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert first[:2] == (200, json)
+    assert first[2]["items"] == [_article(1, ADA), _article(2, GRACE)]
+    assert isinstance(first[2]["next_cursor"], str)
+    assert rest == (
+        200,
+        json,
+        {"items": [_article(3, None), _article(4, None)], "next_cursor": None},
+    )
+    assert one == (200, json, _article(1, ADA))
+    assert missing == (404, problem, NOT_FOUND)
+    assert bad_cursor == (422, problem, INVALID_CURSOR)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_list_answers_50_rows_by_default(db_url, framework):
+    await _seed(db_url, count=51)
+    with _client(framework) as client:
+        page = client.get("/articles").json()
+    assert [item["id"] for item in page["items"]] == list(range(1, 51))
+    assert isinstance(page["next_cursor"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+@pytest.mark.parametrize("limit", [101, 0])
+async def test_a_limit_out_of_range_is_the_frameworks_own_answer_and_reads_nothing(
+    db_url, framework, limit, statement_records
+):
+    await _seed(db_url)
+    statement_records.clear()
+    with _client(framework) as client:
+        response = client.get("/articles", params={"limit": limit})
+    if framework == "fastapi":
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["query", "limit"]
+    else:
+        assert response.status_code == 400
+        assert response.json()["extra"][0]["key"] == "limit"
+    assert _fetches(statement_records) == []
+
+
+def _dangling_references(document: dict[str, Any]) -> list[str]:
+    """Each `$ref` anywhere in the document that names no component schema."""
+    schemas = document.get("components", {}).get("schemas", {})
+    dangling: list[str] = []
+    stack: list[Any] = [document]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if (
+                isinstance(ref, str)
+                and ref.removeprefix("#/components/schemas/") not in schemas
+            ):
+                dangling.append(ref)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return dangling
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        {},
+        {"4XX": {"description": "Client error"}},
+        {"default": {"description": "Any"}},
+        {422: {"description": "Refused"}},
+    ],
+    ids=["none", "4XX", "default", "422"],
+)
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["installed", "not-installed"]
+)
+def test_every_reference_in_a_fastapi_routers_document_resolves(responses, registered):
+    app = _fastapi(registered=registered, responses=responses)
+    document = app.openapi()
+    assert _dangling_references(document) == []
+    content = document["paths"]["/articles"]["get"]["responses"]["422"]["content"]
+    assert set(content) == {"application/problem+json", "application/json"}
+    assert content["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HTTPValidationError"
+    }
+    with FastAPIClient(app, raise_server_exceptions=False) as client:
+        refused = client.get("/articles", params={"limit": 101})
+    assert (refused.status_code, refused.headers["content-type"]) == (
+        422,
+        "application/json",
+    )
+    assert set(refused.json()) == {"detail"}
+
+
+@pytest.mark.parametrize(
+    "registered", [True, False], ids=["installed", "not-installed"]
+)
+def test_a_fastapi_routers_validation_components_are_fastapis_own(registered):
+    control = FastAPI()
+
+    @control.get("/control")
+    async def with_a_query(limit: int = 50) -> None:
+        return None
+
+    own = control.openapi()["components"]["schemas"]
+    for responses in ({}, {"4XX": {"description": "Client error"}}):
+        app = _fastapi(registered=registered, responses=responses)
+        schemas = app.openapi()["components"]["schemas"]
+        for name in ("HTTPValidationError", "ValidationError"):
+            assert schemas[name] == own[name]
+        # Neither a second copy under another name nor a renamed one of FastAPI's.
+        assert sorted(n for n in schemas if "ValidationError" in n) == [
+            "HTTPValidationError",
+            "ValidationError",
+        ]
+
+
+def test_a_fastapi_router_passes_its_keywords_through_and_documents_its_problems():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Litestar warns this on its own first import under Python 3.14.
+        warnings.filterwarnings("ignore", "Core Pydantic V1 functionality")
+        app = _fastapi(tags=["articles"], dependencies=[Depends(no_robots_dependency)])
+        document = app.openapi()
+    paths = document["paths"]
+    assert set(paths) == {"/articles", "/articles/{id}"}
+    assert paths["/articles"]["get"]["tags"] == ["articles"]
+    assert paths["/articles/{id}"]["get"]["tags"] == ["articles"]
+    got = paths["/articles/{id}"]["get"]["responses"]["404"]["content"]
+    assert list(got) == ["application/problem+json"]
+    # The list's 422 is the invalid-cursor problem or FastAPI's own validation
+    # body, documented as FastAPI documents it on a route that declares no 422.
+    control = FastAPI()
+
+    @control.get("/control")
+    async def with_a_query(limit: int = 50) -> None:
+        return None
+
+    own = control.openapi()["paths"]["/control"]["get"]["responses"]["422"]
+    content = paths["/articles"]["get"]["responses"]["422"]["content"]
+    assert list(content) == ["application/problem+json", "application/json"]
+    assert content["application/json"] == own["content"]["application/json"]
+    assert own["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HTTPValidationError"
+    }
+    assert "HTTPValidationError" in document["components"]["schemas"]
+
+
+@pytest.mark.asyncio
+async def test_a_fastapi_routers_dependency_refuses_a_request_before_it_reads(
+    db_url, statement_records
+):
+    await _seed(db_url)
+    statement_records.clear()
+    app = _fastapi(dependencies=[Depends(no_robots_dependency)])
+    with FastAPIClient(app) as client:
+        refused = [
+            client.get(path, headers={"x-robot": "yes"})
+            for path in ("/articles", "/articles/1")
+        ]
+    assert [(r.status_code, r.json()) for r in refused] == [
+        (403, {"detail": "no robots"})
+    ] * 2
+    assert _fetches(statement_records) == []
+
+
+def test_a_litestar_router_passes_its_keywords_through_and_documents_its_problems():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Litestar warns this on its own first import under Python 3.14.
+        warnings.filterwarnings("ignore", "Core Pydantic V1 functionality")
+        router = LitestarRouter(articles, path="/articles", guards=[no_robots_guard])
+        app = Litestar([router], plugins=[FerroPlugin()])
+        document = app.openapi_schema.to_schema()
+    assert router.path == "/articles"
+    assert router.resource is articles
+    paths = document["paths"]
+    assert set(paths) == {"/articles", "/articles/{id}"}
+    for path, status in (("/articles", "422"), ("/articles/{id}", "404")):
+        content = paths[path]["get"]["responses"][status]["content"]
+        assert list(content) == ["application/problem+json"]
+
+
+@pytest.mark.asyncio
+async def test_a_litestar_routers_guard_refuses_a_request_before_it_reads(
+    db_url, statement_records
+):
+    await _seed(db_url)
+    statement_records.clear()
+    with _client("litestar", guards=[no_robots_guard]) as client:
+        refused = [
+            client.get(path, headers={"x-robot": "yes"})
+            for path in ("/articles", "/articles/1")
+        ]
+    assert [r.status_code for r in refused] == [401, 401]
+    assert _fetches(statement_records) == []
+
+
+class _RolledBack(Exception):
+    """Ends a request's transaction without committing it."""
+
+
+@contextmanager
+def _session_app(framework: str) -> Iterator[Any]:
+    """An app whose own per-request session saves article 5 in a transaction it never commits."""
+
+    async def unsaved() -> None:
+        await Article.create(id=5, title="Article 5")
+
+    if framework == "fastapi":
+
+        async def session():
+            async with engines.session():
+                try:
+                    async with transaction():
+                        await unsaved()
+                        yield
+                        raise _RolledBack
+                except _RolledBack:
+                    pass
+
+        with _client(framework, session=session) as client:
+            yield client
+    else:
+
+        class Session(ASGIMiddleware):
+            async def handle(self, scope, receive, send, next_app) -> None:
+                async with engines.session():
+                    try:
+                        async with transaction():
+                            await unsaved()
+                            await next_app(scope, receive, send)
+                            raise _RolledBack
+                    except _RolledBack:
+                        pass
+
+        with _client(framework, middleware=Session()) as client:
+            yield client
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_route_reads_in_the_apps_own_session(db_url, framework):
+    await _seed(db_url)
+    with _session_app(framework) as client:
+        listed = client.get("/articles")
+        one = client.get("/articles/5")
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["items"]] == [1, 2, 3, 4, 5]
+    assert one.status_code == 200, one.text
+    assert one.json() == _article(5, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_route_without_a_session_opens_its_own_and_no_transaction(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    statement_records.clear()
+    with _client(framework) as client:
+        statuses = [
+            client.get(path).status_code for path in ("/articles", "/articles/1")
+        ]
+    assert statuses == [200, 200]
+    operations = [record.operation for record in statement_records]
+    assert "fetch" in operations
+    assert "transaction" not in operations
+
+
+@contextmanager
+def _logged() -> Iterator[list[logging.LogRecord]]:
+    """The records `ferro.rest` logs at ERROR; Litestar resets the root handlers at startup."""
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("ferro.rest")
+    keep = Keep(logging.ERROR)
+    logger.addHandler(keep)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(keep)
+
+
+@pytest.mark.asyncio
+async def test_without_the_registration_a_missing_row_is_a_500_naming_it(db_url):
+    await _seed(db_url)
+    with FastAPIClient(_fastapi(registered=False)) as client:
+        with pytest.raises(RuntimeError, match=r"ferro\.rest\.fastapi\.install\(app\)"):
+            client.get("/articles/99")
+    with _logged() as records, _client("litestar", registered=False) as client:
+        response = client.get("/articles/99")
+    assert response.status_code == 500
+    [record] = records
+    assert record.levelno == logging.ERROR
+    assert "Litestar(..., plugins=[FerroPlugin()])" in record.getMessage()
+
+
+def test_each_router_keeps_its_resource():
+    assert FastAPIRouter(articles, prefix="/articles").resource is articles
+    assert LitestarRouter(articles, path="/articles").resource is articles
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+@pytest.mark.backend_matrix
+@pytest.mark.asyncio
+async def test_a_litestar_router_serves_a_key_typed_as_a_subclass_of_a_path_type(
+    db_url,
+):
+    class Paint(Model):
+        __ferro_table__ = "router_paint"
+        __ferro_dtos__ = {"PaintCard": Read(lambda paint: (paint.color, paint.name))}
+
+        color: Color = Field(primary_key=True)
+        name: str
+
+    paints = Resource(Paint, read=Paint.dtos()["PaintCard"])
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Paint.create(color=Color.RED, name="Signal red")
+    app = Litestar([LitestarRouter(paints, path="/paints")], plugins=[FerroPlugin()])
+    with LitestarClient(app=app) as client:
+        found = client.get("/paints/red")
+        unknown = client.get("/paints/green")
+    assert (found.status_code, found.json()) == (
+        200,
+        {"color": "red", "name": "Signal red"},
+    )
+    assert unknown.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("key_type", "path_type"),
+    [
+        (datetime.datetime, "datetime"),
+        (datetime.date, "date"),
+        (Color, "str"),
+        (enum.IntEnum("Rank", {"FIRST": 1}), "int"),
+        (bytes, None),
+        (int | str, None),
+    ],
+    ids=["datetime-not-date", "date", "str-enum", "int-enum", "bytes", "union"],
+)
+def test_a_key_type_is_matched_to_the_first_path_type_it_is_or_subclasses(
+    key_type, path_type
+):
+    assert litestar_piece._path_type(key_type) == path_type
+
+
+def test_a_litestar_router_refuses_a_key_no_path_parameter_takes_naming_the_types():
+    class Blob(Model):
+        __ferro_table__ = "router_blob"
+        __ferro_dtos__ = {"BlobCard": Read(lambda blob: (blob.key, blob.label))}
+
+        key: bytes = Field(primary_key=True)
+        label: str
+
+    with pytest.raises(TypeError) as refused:
+        LitestarRouter(Resource(Blob, read=Blob.dtos()["BlobCard"]), path="/blobs")
+    assert str(refused.value) == (
+        "LitestarRouter cannot serve Blob: its primary key Blob.key is typed bytes, "
+        "which no Litestar path parameter takes. Type the key as one of these or a "
+        "subclass of one: int, str, float, UUID, Decimal, datetime, date, time, "
+        "timedelta."
+    )

@@ -334,12 +334,14 @@ def test_ci_docs_job_runs_the_lint() -> None:
 
 RETURNED_TYPES = (
     "ferro.EngineManager.session",
+    "ferro.rest.fastapi.FastAPIRouter",
     "ferro.rest.fastapi.install",
     "ferro.rest.litestar.FerroPlugin",
+    "ferro.rest.litestar.LitestarRouter",
 )
 """Paths no ``__all__`` lists that the reference must still document:
-``engines.session()``, a method of an exported class, and the two framework
-pieces, each the one name its optional module offers."""
+``engines.session()``, a method of an exported class, and the framework
+pieces, the names each optional module offers."""
 
 _DOC_HEADING_ID = re.compile(r'id="([\w.]+)" class="doc doc-heading"')
 
@@ -350,8 +352,10 @@ def _public_paths() -> set[str]:
     import ferro.migrations
     import ferro.migrations.testing
     import ferro.query
+    import ferro.rest
 
     paths = {f"ferro.{name}" for name in ferro.__all__}
+    paths |= {f"ferro.rest.{name}" for name in ferro.rest.__all__}
     paths |= {
         f"ferro.query.{name}"
         for name in ferro.query.__all__

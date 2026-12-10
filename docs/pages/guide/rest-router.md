@@ -1,0 +1,184 @@
+---
+description: "Serve a model's list and get over FastAPI or Litestar from one Resource, with a page cursor and problem bodies for errors."
+---
+
+# REST router
+
+A REST router serves one model's list and get routes from a `Resource`, the description of how that model is served, on FastAPI or Litestar. You write three lines and the router writes the routes:
+
+```python {test=compile reason="needs the models below and a FastAPI or Litestar app"}
+articles = Resource(Article, read=ArticleWithAuthor)
+app.include_router(FastAPIRouter(articles, prefix="/articles", tags=["articles"]))  # FastAPI
+app = Litestar([LitestarRouter(articles, path="/articles")], plugins=[FerroPlugin()])  # Litestar
+```
+
+Both apps answer `GET /articles` with a page of rows and `GET /articles/{id}` with one row, the same answer on each framework.
+
+## The models
+
+This page serves the articles of the [DTOs guide](dtos.md). Each article has an optional author, and the read DTO `ArticleWithAuthor` lists the article's `id` and `title` and nests the author's `AuthorCard`:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/dtos.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/dtos_annotated.py:models"
+    ```
+
+The read DTO decides what every answer holds: its columns, and the nested author loaded in the same statement. It must list the primary key, since a page resumes from its last row's key.
+
+## The app
+
+A `Resource` takes the model and one of its read DTOs, and holds no web framework. Each framework's router takes the resource and the router's own keywords:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:app"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:app"
+    ```
+
+`FastAPIRouter` is an `APIRouter` and `LitestarRouter` a Litestar `Router`, so `prefix`, `tags` and `dependencies` on FastAPI, and `path` and `guards` on Litestar, mean what the framework documents. Ferro derives no path or tag from the model. `install(app)` on FastAPI and `FerroPlugin()` on Litestar register the [problem bodies](#problem-bodies) once per app.
+
+## The list
+
+`GET /articles` answers a page of rows ordered by primary key, as `{"items": [...], "next_cursor": ...}`. The requests below go through each framework's `TestClient`, used with `with` so the app's own startup connects Ferro. Ask for two rows, then send the page's `next_cursor` back as `after=`:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:list"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:list -->
+```text
+{
+  "items": [
+    {
+      "id": 1,
+      "title": "Notes on the Analytical Engine",
+      "author": {
+        "id": 1,
+        "name": "Ada Lovelace"
+      }
+    },
+    {
+      "id": 2,
+      "title": "The Education of a Computer",
+      "author": {
+        "id": 2,
+        "name": "Grace Hopper"
+      }
+    }
+  ],
+  "next_cursor": "eyJzb3J0IjpbImlkIl0sInBvc2l0aW9uIjpbMl19"
+}
+{
+  "items": [
+    {
+      "id": 3,
+      "title": "Sketch of a Difference Engine",
+      "author": {
+        "id": 1,
+        "name": "Ada Lovelace"
+      }
+    },
+    {
+      "id": 4,
+      "title": "An Unsigned Letter",
+      "author": null
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Each item carries its nested author, or `null` for the unsigned letter. The second page is the last, so its `next_cursor` is `null`. A list answers 50 rows when the request sends no `limit`, and at most 100. A `limit` outside 1 to 100 gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. The Litestar app answers each request on this page with the same status, content type and body.
+
+## The get
+
+`GET /articles/{id}` answers one row, the same read DTO the list's items are. The path parameter is named after the primary key and typed as the model types it:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:get"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:get -->
+```text
+{'id': 1, 'title': 'Notes on the Analytical Engine', 'author': {'id': 1, 'name': 'Ada Lovelace'}}
+```
+
+A key no row has answers 404 with the not-found problem body:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:not-found"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:not-found -->
+```text
+404 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+  "title": "Not found",
+  "status": 404,
+  "detail": "No Article has the id 99."
+}
+```
+
+A key the path cannot parse, such as `/articles/abc`, keeps the framework's own answer: 422 on FastAPI and 404 on Litestar.
+
+## The page cursor
+
+A page cursor is an opaque token. It holds the sort the page was made under and its last row's position, so a client sends it back as it came and never reads inside it. Rows added or deleted between two requests do not shift the next page, since it starts after a position rather than at an offset. A cursor the list did not give out answers 422 with the invalid-cursor problem body:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:invalid-cursor"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:invalid-cursor -->
+```text
+422 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
+  "title": "Invalid cursor",
+  "status": 422,
+  "detail": "The after= cursor is not one this list gave out."
+}
+```
+
+The key's value comes back as the read DTO types it, so a `datetime`, `UUID` or `Decimal` key resumes the page exactly where it stopped.
+
+## Problem bodies
+
+Every error Ferro answers is an RFC 9457 problem body sent as `application/problem+json`: a `type` URL to the problem type's page, a `title` that is the same for every answer of that type, the `status`, and a `detail` sentence about this request. Each type has its page under [Problem types](../reference/problems/not-found.md).
+
+The problem bodies need `install(app)` on FastAPI or `FerroPlugin()` on Litestar. Without the registration, a missing row is a 500: FastAPI raises an error naming `ferro.rest.fastapi.install(app)`, and Litestar logs one at `ERROR` on the `ferro.rest` logger naming `Litestar(..., plugins=[FerroPlugin()])`.
+
+A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Problem], or call the resource's `page` and `get` methods, which the routers call too.
+
+## Sessions
+
+A route reads in the request's current session when one is open, such as the per-request session the row-level security guide's [Web framework middleware](row-level-security.md#web-framework-middleware) opens. Inside that session's transaction, a route reads what the transaction wrote. With no session open, the route opens its own for the request. A read route opens no transaction.
+
+The examples on this page show HTTP requests and their answers rather than SQL: each route sends one `SELECT` through the read DTO, the kind the [DTOs guide](dtos.md#reading-through-a-read-dto) shows.
+
+## See also
+
+- [API reference](../api/rest.md) for `Resource`, `Page`, `Problem`, `FastAPIRouter` and `LitestarRouter`.
+- [Not found](../reference/problems/not-found.md) and [Invalid cursor](../reference/problems/invalid-cursor.md), the problem types these routes answer.
