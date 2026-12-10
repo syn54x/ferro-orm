@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails
 
 try:
-    from litestar import Request, Response, Router, get
+    from litestar import Request, Response, Router, delete, get, post
     from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
@@ -39,7 +39,7 @@ try:
     )
     from litestar.openapi.datastructures import ResponseSpec
     from litestar.openapi.spec import Reference, Schema
-    from litestar.params import KwargDefinition, Parameter
+    from litestar.params import Body, KwargDefinition, Parameter
     from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
     from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
@@ -414,9 +414,12 @@ async def _in_route(
     """Run a handler's answer in the router's session, refusing an unanswered problem.
 
     Whatever else entering the session or the answer raises, other than an
-    HTTP exception, is the server's to fix (a `require_session` or `using=`
-    refusal, a context without a key the scope reads, row security SQLite
-    does not apply), and Litestar answers it as a bare 500, so it is logged.
+    HTTP exception or a body the model refused, is the server's to fix (a
+    `require_session` or `using=` refusal, a context without a key the
+    resource reads, row security SQLite does not apply), and Litestar answers
+    it as a bare 500, so it is logged. A problem and a refused body are the
+    client's, answered by `FerroPlugin`, which logs a refusal of a value the
+    client did not send itself.
     """
     try:
         async with route_session(
@@ -436,7 +439,7 @@ async def _in_route(
                 problem,
             )
         raise
-    except HTTPException:
+    except (HTTPException, ValidationError):
         raise
     except Exception as refusal:
         _logged(refusal)
@@ -487,28 +490,34 @@ def _path_type(key_type: Any) -> str | None:
 
 
 class LitestarRouter(Router):
-    """A Litestar `Router` that serves a resource's list and get.
+    """A Litestar `Router` that serves a resource's routes.
 
-    It serves `GET` at the router's path, a page of the resource's read DTO
-    rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
-    Every keyword is `Router`'s own and means what Litestar documents: `path`
-    and `guards` apply to both handlers, and Ferro derives no path or tag
-    from the model. The list takes one query parameter per filter column of
-    the resource, typed as the model types it, `sort`, `limit` (1 to 100,
-    default 50) and `after`, the page cursor a previous page gave. Each
-    handler runs in the request's current session, or opens its own on the
-    connection `using=` names when none is open, and opens no transaction.
+    It serves the routes the resource's `routes` names: `GET` at the
+    router's path (`page`), a page of the resource's read DTO rows as
+    [`Page`][ferro.rest.Page]; `GET /{<primary key>}` (`get`), one row;
+    `POST` at the path (`create`), its body the resource's `create` DTO,
+    answering 201 with the new row; and `DELETE /{<primary key>}`
+    (`delete`), answering 204. A method the resource does not serve is
+    Litestar's own 405. Every keyword is `Router`'s own and means what
+    Litestar documents: `path` and `guards` apply to every handler, and
+    Ferro derives no path or tag from the model. The list takes one query
+    parameter per filter column of the resource, typed as the model types
+    it, `sort`, `limit` (1 to 100, default 50) and `after`, the page cursor
+    a previous page gave. Each handler runs in the request's current
+    session, or opens its own on the connection `using=` names when none is
+    open. A read handler opens no transaction; a write handler runs in one.
 
     `context=` is a function Litestar resolves as a dependency, by its own
     parameters, returning the dict each handler hands the resource, so a
     scoped resource reads the request's own rows. Access checks are the
     router's own `guards=`.
 
-    A missing row, a sort or query parameter the list does not take and a
-    cursor it did not give out are answered as problem bodies by
-    [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list it once in the
-    app's plugins. The [REST router guide](../guide/rest-router.md) shows a
-    whole app.
+    A missing row, a sort or query parameter the list does not take, a
+    cursor it did not give out and a write's conflict are answered as
+    problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin], and a
+    body the model refuses as Litestar's own 400; list it once in the app's
+    plugins. The [REST router guide](../guide/rest-router.md) shows a whole
+    app.
 
     Examples:
         ```python {test=compile reason="needs a Litestar app and a connected model"}
@@ -544,7 +553,7 @@ class LitestarRouter(Router):
         using: str | None = None,
         **kwargs: Any,
     ) -> None:
-        """Build the router and its two handlers.
+        """Build the router and the handlers its resource serves.
 
         Args:
             resource: The resource to serve.
@@ -566,7 +575,7 @@ class LitestarRouter(Router):
         Raises:
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
-                it takes. Or the resource's scope reads request values and
+                it takes. Or the resource reads request values and
                 no `context` is given; it names the keys to return. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
@@ -576,7 +585,7 @@ class LitestarRouter(Router):
                 Litestar answers it as a 500.
             ValueError: On a request, `using` names another connection than
                 the request's session, or the context has no value for a key
-                the scope reads. Litestar answers it as a 500.
+                the resource reads. Litestar answers it as a 500.
         """
         if context is None and resource.context_keys:
             raise TypeError(
@@ -678,23 +687,69 @@ class LitestarRouter(Router):
         with_parameters(
             one, {**context_parameter, key: Annotated[key_type, Parameter()]}, read
         )
+
+        async def create(**values: Any) -> Any:
+            return await _in_route(
+                self, lambda: resource.create(values[CONTEXT_ARGUMENT], values["data"])
+            )
+
+        # A bare `data: <class>` warns that the body has no marker on Litestar 2.25.
+        with_parameters(
+            create,
+            {
+                **context_parameter,
+                "data": Annotated[resource.create_dto, Body()],  # ty: ignore[invalid-type-form]
+            },
+            read,
+        )
+
+        async def remove(**values: Any) -> None:
+            await _in_route(
+                self, lambda: resource.delete(values[CONTEXT_ARGUMENT], values[key])
+            )
+
+        with_parameters(
+            remove, {**context_parameter, key: Annotated[key_type, Parameter()]}, None
+        )
         # The app's startup check finds the router, and its resource, from here.
-        page.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
-        one.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
+        for handler in (page, one, create, remove):
+            setattr(handler, "__ferro_router__", self)
+        item = f"/{{{key}:{path_type}}}"
+        served = {
+            "page": lambda: get(
+                "/",
+                responses={
+                    422: _problem_response(
+                        "A sort, query parameter or page cursor this list does not take"
+                    )
+                },
+            )(page),
+            "create": lambda: post(
+                "/",
+                status_code=201,
+                responses={
+                    409: _problem_response(
+                        "Another row has a unique value, or a key names a row "
+                        "that does not exist"
+                    ),
+                    422: _problem_response("A value the database refuses"),
+                },
+            )(create),
+            "get": lambda: get(
+                item, responses={404: _problem_response("No row has this key")}
+            )(one),
+            "delete": lambda: delete(
+                item,
+                status_code=204,
+                responses={
+                    404: _problem_response("No row has this key"),
+                    409: _problem_response("Another row's key names this row"),
+                },
+            )(remove),
+        }
         super().__init__(
             route_handlers=[
-                get(
-                    "/",
-                    responses={
-                        422: _problem_response(
-                            "A sort, query parameter or page cursor this list does not take"
-                        )
-                    },
-                )(page),
-                get(
-                    f"/{{{key}:{path_type}}}",
-                    responses={404: _problem_response("No row has this key")},
-                )(one),
+                handler() for name, handler in served.items() if name in resource.routes
             ],
             **kwargs,
         )

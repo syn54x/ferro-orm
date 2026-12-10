@@ -394,7 +394,7 @@ Every error Ferro answers is an RFC 9457 problem body sent as `application/probl
 
 The problem bodies need `install(app)` on FastAPI or `FerroPlugin()` on Litestar. Without the registration, a missing row is a 500: FastAPI raises an error naming `ferro.rest.fastapi.install(app)`, and Litestar logs one at `ERROR` on the `ferro.rest` logger naming `Litestar(..., plugins=[FerroPlugin()])`.
 
-A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Problem], or call the resource's `page` and `get` methods, which the routers call too.
+A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Problem], or call the resource's `page`, `get`, `create` and `delete` methods, which the routers call too. [`problem_for`][ferro.rest.problem_for] turns an error your own write raised into the same body; pass it `from_delete=True` for an error your own delete raised.
 
 ## Sessions
 
@@ -479,9 +479,153 @@ Every request to `/articles` now runs in the session the app opened. Drop the de
 
 With no session open, each route opens `engines.session("reports")` and reads there. A route still joins the request's session when one is open, so `using=` only names the connection of a session the router opens itself. A request whose session is on `"reports"` is joined, its open transaction included. A request whose session is on another connection is refused with a `ValueError` naming both connections, because joining it would read from a connection the router does not name, and opening a second session inside it would be refused as soon as it has a transaction open. Fix it by opening the request's session on `"reports"` for these routes, or by dropping `using=` so they run in the request's session.
 
-The examples on this page show HTTP requests and their answers rather than SQL: each route sends one `SELECT` through the read DTO, the kind the [DTOs guide](dtos.md#reading-through-a-read-dto) shows.
+The examples on this page show HTTP requests and their answers rather than SQL: each read route sends one `SELECT` through the read DTO, the kind the [DTOs guide](dtos.md#reading-through-a-read-dto) shows.
+
+## Writes
+
+A resource given a write DTO as `create=` also serves `POST` at the router's root, which creates a row, and `DELETE /{id}`, which deletes one. The app in this section lets each author write their own published articles. Its write DTO lists the columns a client may send, and the resource fills `author_id` from the request context:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:writes"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:writes"
+    ```
+
+`ArticleDraft` is a model input of `Article`, as the [DTOs guide](dtos.md) declares them, and it does not list `author_id`. The scope maps `author_id` to the context's `author_id`, so a created article gets the requester's id, and every read and delete stays within the requester's own articles. A write DTO that lists a column `scope=` or `server_values=` fills is refused when the resource is built, so a client can never set one.
+
+### Creating a row
+
+Post a draft as Ada, sending the header her `current_user` reads:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:create"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:create -->
+```text
+201 {'id': 5, 'title': 'On the Bernoulli Numbers', 'author': {'id': 1, 'name': 'Ada Lovelace'}}
+```
+
+The answer is 201 with the new row read back through the read DTO, nested author included, in the same transaction that saved it. So it is exactly what a later `GET /articles/5` answers. The route builds the row with the body's `create_instance`, fills the scope's columns from the context, saves it and reads it back in one `transaction()`. Inside a transaction your app already opened, that is a savepoint, so a refused create leaves your app's earlier writes in place.
+
+`server_values=` fills a column from the context the same way, without restricting which rows the resource reads. Use it for a column the server sets on every new row and never filters by, such as the user who created it:
+
+```python {test=compile reason="needs the models above"}
+articles = Resource(
+    Article,
+    read=Article.dtos()["ArticleWithAuthor"],
+    create=ArticleDraft,
+    server_values={"author_id": "author_id"},
+)
+```
+
+This resource reads every author's articles, while each article it creates gets the requester's `author_id`. Its context keys join the scope's, so a router over it needs `context=` too. A column may be in `scope=` or in `server_values=`, not both.
+
+### Deleting a row
+
+`DELETE /articles/{id}` answers 204 with no body:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:delete"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:delete -->
+```text
+204 ''
+404
+```
+
+The delete goes through the same scope and `where` as the get, so a row the requester cannot read answers 404 with the not-found body and stays in the database. A client cannot delete, or probe for, a row outside its scope.
+
+### Conflicts
+
+A write that repeats a unique value, or that names a row that does not exist through a foreign key, answers 409 with the conflict problem body. The app also serves authors, whose `email` is unique. Post an author whose email is taken:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:conflict"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:conflict -->
+```text
+409 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/conflict/",
+  "title": "Conflict",
+  "status": 409,
+  "detail": "Another Author already has this email.",
+  "field": "email"
+}
+```
+
+`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
+
+A value the database refuses, such as a check that fails, answers 422 with the invalid-value problem body. So does a create whose new row the resource's own `where` would hide, since the client's values put the row outside what the resource serves:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:outside"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:outside -->
+```text
+422 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/invalid-value/",
+  "title": "Invalid value",
+  "status": 422,
+  "detail": "The new Article is outside the rows this resource serves."
+}
+```
+
+The transaction rolled back, so the draft was not saved.
+
+### A body the model refuses
+
+A body the model refuses keeps the framework's own answer, as on a route you write that takes a model input. `Article.title` holds at most 120 characters:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:refused-body"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:refused-body -->
+```text
+422 [['body', 'title']]
+```
+
+That is FastAPI's own 422 with the error at the field. Litestar answers its own 400 with the error under `title` in `extra`. A key the write DTO does not list, such as `author_id`, is refused the same way, before the model runs.
+
+### Choosing the routes
+
+Without `routes=`, a resource serves `page` and `get`, and `create` and `delete` too when it has `create=`. A resource with no write DTO is read-only and serves no `DELETE`. `routes=` names the routes to serve, from `"page"`, `"get"`, `"create"` and `"delete"`. The authors resource above names `("page", "get", "create")`, so it serves no `DELETE`, and a `DELETE /authors/1` answers the framework's own 405. `"delete"` may be named without `create=`. A name that is not a route, or `"create"` without `create=`, is refused when the resource is built.
+
+A route you write calls `create` and `delete` with the context, inside a session, as it calls `page` and `get`:
+
+```python {test=compile reason="needs the app above"}
+@app.post("/drafts")
+async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
+    async with engines.session():
+        card = await articles.create(ctx, body)
+    return card.model_dump()
+```
+
+`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked.
 
 ## See also
 
 - [API reference](../api/rest.md) for `Resource`, `Page`, `Problem`, `FastAPIRouter` and `LitestarRouter`.
-- [Not found](../reference/problems/not-found.md), [Invalid cursor](../reference/problems/invalid-cursor.md), [Invalid sort](../reference/problems/invalid-sort.md) and [Unknown query parameter](../reference/problems/unknown-query-parameter.md), the problem types these routes answer.
+- [Not found](../reference/problems/not-found.md), [Invalid cursor](../reference/problems/invalid-cursor.md), [Invalid sort](../reference/problems/invalid-sort.md), [Unknown query parameter](../reference/problems/unknown-query-parameter.md), [Conflict](../reference/problems/conflict.md) and [Invalid value](../reference/problems/invalid-value.md), the problem types these routes answer.

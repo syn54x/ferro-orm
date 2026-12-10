@@ -17,7 +17,8 @@ from litestar.exceptions import NotAuthorizedException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.testing import TestClient
 
-from ferro import engines
+from dtos import Author
+from ferro import ModelInput, engines
 
 # --8<-- [start:app]
 from litestar import Litestar
@@ -117,6 +118,42 @@ app = Litestar(
 )
 # --8<-- [end:router]
 
+# The writes section serves a third app; `scoped_app` keeps the one above.
+scoped_app = app
+
+
+# --8<-- [start:writes]
+class ArticleDraft(ModelInput[Article]):
+    title: str
+    body: str
+    is_draft: bool
+
+
+articles = Resource(
+    Article,
+    read=Article.dtos()["ArticleWithAuthor"],
+    create=ArticleDraft,
+    scope={"author_id": "author_id"},
+    where=lambda article: article.is_draft == False,
+)
+authors = Resource(
+    Author,
+    read=Author.dtos()["AuthorCard"],
+    create=Author.dtos()["AuthorCreate"],
+    routes=("page", "get", "create"),
+)
+
+app = Litestar(
+    [
+        LitestarRouter(articles, path="/articles", context=context),
+        LitestarRouter(authors, path="/authors"),
+    ],
+    dependencies={"current_user": Provide(current_user)},
+    on_startup=[connect_ferro],
+    plugins=[FerroPlugin()],
+)
+# --8<-- [end:writes]
+
 
 async def add_articles() -> None:
     """The two authors and four articles of the DTOs guide."""
@@ -205,7 +242,7 @@ def main() -> None:
     from ferro import reset_engine
 
     reset_engine()
-    with TestClient(app=app) as client:
+    with TestClient(app=scoped_app) as client:
         client.blocking_portal.call(add_articles)
 
         # --8<-- [start:scoped]
@@ -223,6 +260,53 @@ def main() -> None:
         refused = client.get("/articles")
         print(refused.status_code, refused.json())
         # --8<-- [end:check-request]
+
+    reset_engine()
+    with TestClient(app=app) as client:
+        client.blocking_portal.call(add_articles)
+
+        # --8<-- [start:create]
+        ada = {"x-user-id": "1"}
+        created = client.post(
+            "/articles",
+            json={"title": "On the Bernoulli Numbers", "body": "", "is_draft": False},
+            headers=ada,
+        )
+        print(created.status_code, created.json())
+        # --8<-- [end:create]
+
+        # --8<-- [start:delete]
+        deleted = client.delete("/articles/5", headers=ada)
+        print(deleted.status_code, repr(deleted.text))
+        print(client.get("/articles/5", headers=ada).status_code)
+        # --8<-- [end:delete]
+
+        # --8<-- [start:conflict]
+        taken = client.post(
+            "/authors", json={"name": "Ada King", "email": "ada@example.com"}
+        )
+        print(taken.status_code, taken.headers["content-type"])
+        print(json.dumps(taken.json(), indent=2))
+        # --8<-- [end:conflict]
+
+        # --8<-- [start:outside]
+        draft = client.post(
+            "/articles",
+            json={"title": "Unfinished", "body": "", "is_draft": True},
+            headers=ada,
+        )
+        print(draft.status_code, draft.headers["content-type"])
+        print(json.dumps(draft.json(), indent=2))
+        # --8<-- [end:outside]
+
+        # --8<-- [start:refused-body]
+        refused = client.post(
+            "/articles",
+            json={"title": "x" * 121, "body": "", "is_draft": False},
+            headers=ada,
+        )
+        print(refused.status_code, [error["key"] for error in refused.json()["extra"]])
+        # --8<-- [end:refused-body]
 
 
 if __name__ == "__main__":

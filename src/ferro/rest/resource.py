@@ -1,19 +1,28 @@
 """How one model is served over HTTP, with no web framework in it."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import difflib
 from typing import Any, Generic, TypeVar
+
+from pydantic import TypeAdapter
 
 from ferro._core import connection_backend
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
-from ferro.exceptions import ModelDoesNotExist
-from ferro.models import _field_eq
+from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotExist
+from ferro.model_input import _ModelBody, _ModelBodyMeta
+from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
 from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
-from ferro.rest._problems import Problem, not_found
+from ferro.rest._problems import (
+    Problem,
+    _key_target,
+    invalid_value,
+    not_found,
+    problem_for,
+)
 from ferro.session import current_session
 
 R = TypeVar("R", bound=ModelReader[Any])
@@ -36,6 +45,9 @@ UNKNOWN_QUERY_PARAMETER = (
 CONTEXT_ARGUMENT = "ferro_context"
 """The handler argument a router hands the context in, and its Litestar dependency key."""
 
+ROUTES = ("page", "get", "create", "update", "delete")
+"""The names of the routes a resource can serve, as `routes=` lists them."""
+
 
 def _joined(names: Sequence[str]) -> str:
     """The names as a sentence lists them: `likes, published_at and id`."""
@@ -54,8 +66,8 @@ def context_refusal(router: str, resource: "Resource[Any]", recipe: str) -> str:
     returned = "{" + ", ".join(f'"{key}": ...' for key in keys) + "}"
     return (
         f"{router} cannot serve the {resource.model.__name__} resource without "
-        f"context=: its scope reads {_joined([repr(key) for key in keys])} from "
-        f"the request context. Fix it: pass context=, "
+        f"context=: it reads {_joined([repr(key) for key in keys])} from the "
+        f"request context. Fix it: pass context=, "
         f"{recipe.format(keys=returned)}."
     )
 
@@ -156,6 +168,95 @@ def _scope_columns(model: type[Any], scope: Mapping[str, str] | None) -> dict[st
     return scope
 
 
+def _server_value_columns(
+    model: type[Any], server_values: Mapping[str, str] | None, scope: Mapping[str, str]
+) -> dict[str, str]:
+    """The server values' column-to-key mapping, refusing a column the model lacks or the scope fills."""
+    server_values = dict(server_values or {})
+    for column, key in server_values.items():
+        where = f"Resource({model.__name__}, server_values={{{column!r}: {key!r}}})"
+        if column not in model.model_fields:
+            raise TypeError(
+                f"{where} names {column}, which is not a column of "
+                f"{model.__name__}. Map one of its columns to the context key "
+                f"instead: {_joined(list(model.model_fields))}."
+            )
+        if column in scope:
+            raise TypeError(
+                f"{where} names {column}, which scope= already fills on every "
+                f"row the resource creates. Fix it: leave {column} out of "
+                f"server_values=."
+            )
+    return server_values
+
+
+def _is_write_input(create: Any, model: type[Any]) -> bool:
+    """Whether a value is a write model input class of the model, declared or made."""
+    return (
+        isinstance(create, _ModelBodyMeta)
+        and "__ferro_dto__" in create.__dict__
+        and create.dto_kind == "write"
+        and create.dto_model is model
+    )
+
+
+def _refuse_create(model: type[Any], create: Any) -> None:
+    """Refuse a `create=` that is not a write model input of the model, naming the fix."""
+    if create is None or _is_write_input(create, model):
+        return
+    name = getattr(create, "__name__", repr(create))
+    if isinstance(create, _ModelBodyMeta) and "__ferro_dto__" in create.__dict__:
+        what = (
+            f"{name} is an update DTO, which changes a saved row"
+            if create.dto_kind == "update"
+            else f"{name} is a write DTO of {create.dto_model.__name__}"
+        )
+    elif _is_read_dto(create):
+        what = f"{name} is a read DTO, which answers rows"
+    else:
+        what = f"{name} is not a model input"
+    names = [
+        dto_name
+        for dto_name, dto in model.dtos().items()
+        if _is_write_input(dto, model)
+    ]
+    listed = ", ".join(names) if names else "none"
+    raise TypeError(
+        f"Resource({model.__name__}, create={name}): {what}. Fix it: pass a write "
+        f"DTO of {model.__name__}, one it declares ({listed}) or a class declared "
+        f"on ModelInput[{model.__name__}]."
+    )
+
+
+def _chosen_routes(
+    model: type[Any], routes: Collection[str] | None, create: Any
+) -> frozenset[str]:
+    """The routes a resource serves: those `routes=` names, or the DTOs' default."""
+    if routes is None:
+        written = {"create", "delete"} if create is not None else set()
+        return frozenset({"page", "get", *written})
+    chosen = frozenset(routes)
+    where = f"Resource({model.__name__}, routes=...)"
+    for name in sorted(chosen):
+        if name not in ROUTES:
+            raise TypeError(
+                f"{where} names {name!r}, which is not a route a resource serves. "
+                f"Fix it: name only {_joined([repr(route) for route in ROUTES])}."
+            )
+    if "create" in chosen and create is None:
+        raise TypeError(
+            f"{where} names 'create', and the resource has no write DTO to build "
+            f"a row from. Fix it: pass create=, a class declared on "
+            f"ModelInput[{model.__name__}], or drop 'create' from routes=."
+        )
+    if "update" in chosen:
+        raise TypeError(
+            f"{where} names 'update', and the resource has no update DTO to change "
+            f"a row with. Fix it: drop 'update' from routes=."
+        )
+    return chosen
+
+
 def _refuse_where(model: type[Any], where: Any) -> None:
     """Refuse a `where=` that is not a lambda predicate, naming the lambda form."""
     if where is not None and not callable(where):
@@ -208,14 +309,16 @@ def _refuse_read(model: type, read: Any) -> None:
 
 
 class Resource(Generic[R]):
-    """How one model is served over HTTP: its read DTO, its list and its get.
+    """How one model is served over HTTP: its DTOs, the rows it reaches and its routes.
 
     A resource holds no web framework. A framework router,
     [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or
-    [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], serves its routes,
-    and a route you write calls [`page`][ferro.rest.Resource.page] and
-    [`get`][ferro.rest.Resource.get] the way the router does, and
-    [`count`][ferro.rest.Resource.count]. Each reads only the rows its
+    [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], serves the routes
+    `routes` names, and a route you write calls
+    [`page`][ferro.rest.Resource.page], [`get`][ferro.rest.Resource.get],
+    [`create`][ferro.rest.Resource.create] and
+    [`delete`][ferro.rest.Resource.delete] the way the router does, and
+    [`count`][ferro.rest.Resource.count]. Each reaches only the rows its
     `scope` and `where` reach. The
     [REST router guide](../guide/rest-router.md) shows a whole app.
 
@@ -244,17 +347,26 @@ class Resource(Generic[R]):
     where: Predicate[Any] | None
     """The lambda predicate every row the resource reads must meet, or `None`."""
     context_keys: frozenset[str]
-    """The keys of the request context the resource reads."""
+    """The keys of the request context the resource reads: the scope's and the server values'."""
+    create_dto: type[_ModelBody[Any]] | None
+    """The write DTO a created row is built from, or `None` for a resource that creates none."""
+    server_values: Mapping[str, str]
+    """Each column every created row is filled with, mapped to the context key holding its value; empty when none."""
+    routes: frozenset[str]
+    """The names of the routes a router serves, from `page`, `get`, `create`, `update` and `delete`."""
 
     def __init__(
         self,
         model: type[Any],
         *,
         read: type[R],
+        create: type[_ModelBody[Any]] | None = None,
         filters: Callable[[Any], tuple[Any, ...]] | None = None,
         sorts: Callable[[Any], tuple[Any, ...]] | None = None,
         scope: Mapping[str, str] | None = None,
+        server_values: Mapping[str, str] | None = None,
         where: Predicate[Any] | None = None,
+        routes: Collection[str] | None = None,
     ) -> None:
         """Describe how a model is served.
 
@@ -263,6 +375,11 @@ class Resource(Generic[R]):
             read: One of the model's read DTOs, which every answer is made
                 of. It lists the primary key, since a page resumes from its
                 last row's key.
+            create: A write DTO of the model, a class declared on
+                `ModelInput[<model>]` or one the model's `__ferro_dtos__`
+                makes from a `Write`, that a created row is built from. It
+                may not list a column `scope` or `server_values` fills.
+                Defaults to `None`: the resource creates no row.
             filters: A lambda over the model, its parameter named after the
                 model, returning a tuple of the columns a list may be
                 filtered on by equality, as
@@ -274,13 +391,22 @@ class Resource(Generic[R]):
             scope: A mapping from a column of the model to a key of the
                 request context, as `{"author_id": "author_id"}`: every row
                 the resource reads has that column equal to the context's
-                value. The column need not be one `read` lists. Defaults to
-                `None`, no scope.
+                value, and every row it creates is filled with it. The column
+                need not be one `read` lists. Defaults to `None`, no scope.
+            server_values: A mapping from a column of the model to a key of
+                the request context, as `{"owner_id": "user_id"}`: every row
+                the resource creates has that column filled with the
+                context's value. A column `scope` fills is left out. Defaults
+                to `None`, none.
             where: A lambda predicate over the model, its parameter named
                 after the model, that every row the resource reads must meet,
                 combined with the scope by `AND`, as
                 `lambda article: article.is_draft == False`. Defaults to
                 `None`.
+            routes: The names of the routes a router serves, from `"page"`,
+                `"get"`, `"create"`, `"update"` and `"delete"`. Defaults to
+                `None`: `page` and `get`, and `create` and `delete` when
+                `create` is given.
 
         Raises:
             TypeError: `read` is not a read DTO of `model`, naming the
@@ -290,13 +416,26 @@ class Resource(Generic[R]):
                 `after`, naming the column to drop; or either lambda lists
                 anything but a tuple of the model's columns; or `scope`
                 names a column the model does not have, naming its columns;
-                or `where` is not callable, naming the lambda form.
+                or `where` is not callable, naming the lambda form. Or
+                `create` is not a write DTO of `model`; `server_values` names
+                a column the model does not have, or one `scope` fills;
+                `create` lists a column `scope` or `server_values` fills;
+                `routes` names a route that is not one of the five, or
+                `"create"` without `create`, or `"update"`.
         """
         _refuse_read(model, read)
         self.scope = _scope_columns(model, scope)
         _refuse_where(model, where)
+        _refuse_create(model, create)
+        self.server_values = _server_value_columns(model, server_values, self.scope)
+        if create is not None:
+            Resource._refuse_server_filled(create, {**self.scope, **self.server_values})
+        self.routes = _chosen_routes(model, routes, create)
+        self.create_dto = create
         self.where = where
-        self.context_keys = frozenset(self.scope.values())
+        self.context_keys = frozenset(
+            [*self.scope.values(), *self.server_values.values()]
+        )
         self.model = model
         self.read = read
         self._key: str = model.__ferro_pk__
@@ -307,6 +446,34 @@ class Resource(Generic[R]):
             if self._key in self.sort_columns
             else (*self.sort_columns, self._key)
         )
+
+    @staticmethod
+    def _refuse_server_filled(
+        dto: type[_ModelBody[Any]], server_filled: Mapping[str, str]
+    ) -> None:
+        """Refuse a write or update DTO that lists a column the server fills.
+
+        A column `scope=` or `server_values=` fills comes from the request
+        context, so a client that could send it could set it.
+
+        Args:
+            dto: The write or update DTO class.
+            server_filled: Each column the server fills, mapped to the
+                context key holding its value.
+
+        Raises:
+            TypeError: `dto` lists a column of `server_filled`, naming the
+                column and both fixes.
+        """
+        for column in dto.dto_columns:
+            if column in server_filled:
+                raise TypeError(
+                    f"{dto.__name__} lists {column}, which the resource fills "
+                    f"from the request context key {server_filled[column]!r}, so "
+                    f"a client could set it. Fix it: leave {column} out of "
+                    f"{dto.__name__}, or out of server_values= or scope=, "
+                    f"whichever fills it."
+                )
 
     def _refuse_unfiltered_on(self, using: str | None) -> None:
         """Refuse to serve on SQLite rows that row security would hide on Postgres.
@@ -364,22 +531,22 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `context` has no value, or `None`, for a key the
-                scope reads.
+                resource reads, its scope's or its server values'.
             TypeError: The current session runs on SQLite, which does not
                 apply the row security the model or a nested one declares.
         """
-        query = self.model.select()
-        for column, key in self.scope.items():
-            value = context.get(key)
-            if value is None:
+        for key in sorted(self.context_keys):
+            if context.get(key) is None:
                 found = "holds None for" if key in context else "has no value for"
                 raise ValueError(
                     f"The request context {found} the key {key!r}, which the "
-                    f"scope of the {self.model.__name__} resource reads. Fix it: "
-                    f"return {key!r} from the router's context= function, with "
-                    f"a value that is not None."
+                    f"{self.model.__name__} resource reads. Fix it: return "
+                    f"{key!r} from the router's context= function, with a value "
+                    f"that is not None."
                 )
-            query = query.where(_field_eq(column, value))
+        query = self.model.select()
+        for column, key in self.scope.items():
+            query = query.where(_field_eq(column, context[key]))
         session = current_session()
         self._refuse_unfiltered_on(None if session is None else session.connection_name)
         if self.where is not None:
@@ -449,7 +616,7 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `limit` is not from 1 to 100, or `context` has no
-                value, or `None`, for a key the scope reads.
+                value, or `None`, for a key the resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
@@ -530,7 +697,7 @@ class Resource(Generic[R]):
                 the row is outside the scope or the `where`: a client cannot
                 tell the two apart.
             ValueError: `context` has no value, or `None`, for a key the
-                scope reads.
+                resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
@@ -555,6 +722,143 @@ class Resource(Generic[R]):
             raise not_found(ModelDoesNotExist(self.model, pk))
         return row
 
+    async def create(
+        self, context: Mapping[str, Any], body: _ModelBody[Any] | Mapping[str, Any]
+    ) -> R:
+        """Create a row from a client's body, filling the server's columns from the context.
+
+        The row is built with the body's `create_instance`, its `scope` and
+        `server_values` columns filled from `context`, then saved and read
+        back through the read DTO in one transaction, a savepoint inside one
+        already open. The answer is what a later `get` of the row answers.
+
+        Args:
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource that reads none.
+            body: An instance of the `create` DTO, or a mapping of what the
+                client sent, built into one first so its keys are checked.
+
+        Returns:
+            The new row, read back through the read DTO.
+
+        Raises:
+            TypeError: The resource was built without `create`, or the
+                session runs on SQLite and the model, or one the read DTO
+                nests, declares row security the resource does not scope.
+            ValueError: `context` has no value, or `None`, for a key the
+                resource reads. Nothing is saved.
+            ValidationError: The body has a key the `create` DTO does not
+                list, or the model refused a value. Nothing is saved.
+            Problem: The conflict problem (409), for a repeated unique value
+                or a foreign key to a row that does not exist; or the
+                invalid-value problem (422), for a value the database
+                refuses, or a new row outside the `where`. Nothing is saved.
+
+        Examples:
+            ```python {test=compile reason="needs a resource built with create= and an open session"}
+            card = await articles.create(
+                {"tenant_id": 7, "user_id": 3},
+                {"title": "Hello", "slug": "hello", "author_id": 1},
+            )
+            assert card.owner_id == 3
+            ```
+        """
+        create = self.create_dto
+        if create is None:
+            raise TypeError(
+                f"Resource({self.model.__name__}) has no write DTO to build a row "
+                f"from. Fix it: pass create=, a class declared on "
+                f"ModelInput[{self.model.__name__}], when you build the resource."
+            )
+        reachable = self._reachable_rows(context)
+        accepted: _ModelBody[Any] = (
+            body
+            if isinstance(body, _ModelBody) and isinstance(body, create)
+            else TypeAdapter(create).validate_python(body)
+        )
+        filled = {**self.scope, **self.server_values}
+        row = accepted.create_instance(
+            **{column: context[key] for column, key in filled.items()}
+        )
+        written: FerroError | None = None
+        try:
+            async with transaction():
+                try:
+                    await row.save()
+                except FerroError as error:
+                    written = error
+                    raise
+                query = self.read._query(source=reachable)
+                pk = getattr(row, self._key)
+                created = await query.where(_field_eq(self._key, pk)).first()
+                if created is None:
+                    raise invalid_value(
+                        f"The new {self.model.__name__} is outside the rows this "
+                        "resource serves."
+                    )
+                return created
+        except FerroError as error:
+            if error is not written:
+                raise
+            field = None
+            if isinstance(error, ForeignKeyViolationError) and error.constraint is None:
+                field = await self._dangling_key(row)
+            problem = problem_for(error, model=self.model, field=field)
+            if problem is None:
+                raise
+            raise problem from error
+
+    async def _dangling_key(self, row: Any) -> str | None:
+        """The first foreign-key field of `row` whose value no row has, when the database names none."""
+        for name, spec in self.model.__ferro_columns__.items():
+            value = getattr(row, name, None)
+            target = None if spec.foreign_key is None else _key_target(self.model, name)
+            if value is None or target is None:
+                continue
+            found = target.select().where(_field_eq(target.__ferro_pk__, value))
+            if not await found.exists():
+                return name
+        return None
+
+    async def delete(self, context: Mapping[str, Any], pk: Any) -> None:
+        """Delete the row whose primary key is `pk`, when the context may reach it.
+
+        The row is deleted through the query `get` reads through, in one
+        transaction, a savepoint inside one already open.
+
+        Args:
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource that reads none.
+            pk: The primary key of the row to delete.
+
+        Raises:
+            Problem: The not-found problem (404), when no row has `pk`, or
+                the row is outside the scope or the `where`, as `get`
+                answers; or the conflict problem (409), when another row's
+                foreign key blocks the delete. Nothing is deleted.
+            ValueError: `context` has no value, or `None`, for a key the
+                resource reads.
+            TypeError: The session runs on SQLite and the model, or one the
+                read DTO nests, declares row security the resource does not
+                scope; it names the fixes.
+
+        Examples:
+            ```python {test=compile reason="needs a resource built with create= and an open session"}
+            await articles.delete({"tenant_id": 7, "user_id": 3}, 1)
+            ```
+        """
+        reachable = self._reachable_rows(context)
+        try:
+            async with transaction():
+                deleted = await reachable.where(_field_eq(self._key, pk)).delete()
+        except FerroError as error:
+            problem = problem_for(error, model=self.model, from_delete=True)
+            if problem is None:
+                raise
+            raise problem from error
+        if deleted == 0:
+            raise not_found(ModelDoesNotExist(self.model, pk))
+
     async def count(self, context: Mapping[str, Any]) -> int:
         """Count the rows the context may reach, under the scope and the `where`.
 
@@ -569,7 +873,7 @@ class Resource(Generic[R]):
 
         Raises:
             ValueError: `context` has no value, or `None`, for a key the
-                scope reads.
+                resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.

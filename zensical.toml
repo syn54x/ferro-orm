@@ -79,7 +79,7 @@ nav = [
     { "FerroError and its subclasses" = "api/exceptions.md" },
     { "Migrations reference" = "reference/migrations.md" },
     { "Row-level security" = "reference/row-level-security.md" },
-    { "Problem types" = [ { "Not found" = "reference/problems/not-found.md" }, { "Invalid cursor" = "reference/problems/invalid-cursor.md" }, { "Invalid sort" = "reference/problems/invalid-sort.md" }, { "Unknown query parameter" = "reference/problems/unknown-query-parameter.md" } ] },
+    { "Problem types" = [ { "Not found" = "reference/problems/not-found.md" }, { "Invalid cursor" = "reference/problems/invalid-cursor.md" }, { "Conflict" = "reference/problems/conflict.md" }, { "Invalid value" = "reference/problems/invalid-value.md" }, { "Invalid sort" = "reference/problems/invalid-sort.md" }, { "Unknown query parameter" = "reference/problems/unknown-query-parameter.md" } ] },
   ] },
   { "Project" = [
     { "FAQ" = "faq.md" },
