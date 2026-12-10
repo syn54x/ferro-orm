@@ -336,6 +336,13 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
 
 
 from litestar import Router, get as _get
+import inspect
+
+from litestar.di import NamedDependency, Provide
+
+
+async def _no_context() -> dict[str, Any]:
+    return {}
 from litestar.exceptions import NotFoundException
 
 from contextlib import nullcontext
@@ -353,13 +360,27 @@ def _route_session() -> Any:
 class LitestarRouter(Router):
     """Prototype (#1150): a Router that fills its own handlers from a resource."""
 
-    def __init__(self, resource: Any, **kwargs: Any) -> None:
+    def __init__(self, resource: Any, *, context: Any = None, **kwargs: Any) -> None:
         read = resource.read
+        if context is None:
+            provide = Provide(_no_context)
+        elif inspect.iscoroutinefunction(context):
+            provide = Provide(context)
+        else:
+            provide = Provide(context, sync_to_thread=False)
+        kwargs["dependencies"] = {
+            **(kwargs.get("dependencies") or {}),
+            "ferro_context": provide,
+        }
 
         @_get("/")
-        async def page(limit: int = 50, cursor: str | None = None) -> Page[read]:
+        async def page(
+            ferro_context: NamedDependency[dict[str, Any]],
+            limit: int = 50,
+            cursor: str | None = None,
+        ) -> Page[read]:
             async with _route_session():
-                return await resource.page({}, limit=limit, cursor=cursor)
+                return await resource.page(ferro_context, limit=limit, cursor=cursor)
 
         @_get("/{pk:int}")
         async def one(pk: int) -> read:
