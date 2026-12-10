@@ -127,6 +127,14 @@ _Avoid_: Read model, view model, partial model, read schema
 A class listing the columns a client may send in a write or update: a subclass of `ModelInput[Article]` for a write, or of its sibling base `ModelUpdate[Article]` for an update. An instance is the accepted body: its keys are checked when it is built, and the model validates its values, once. It is a `Mapping`, not a Pydantic model.
 _Avoid_: Input schema, request model, InputData
 
+**Resource**:
+How one model is served over HTTP, with no web framework in it: its read, write and update DTOs, the rows a request may reach and the columns the server fills from the request. A framework router (`FastAPIRouter`, `LitestarRouter`) serves one resource's routes, and a hand-written route calls the resource's methods.
+_Avoid_: Viewset, endpoint, CRUD router, controller
+
+**Sub-route**:
+A route under one parent row that serves a related resource (`GET /teams/3/players`): the child resource's list with the relation's key fixed to the parent, or, for a many-to-many relation, the routes that add and remove a member. It runs the checks of the parent's router and the child's router, and reads each side's rows under that side's own scope.
+_Avoid_: Nested route, nested resource, nested serializer
+
 **Include**:
 The explicit request (`.include(lambda t: t.account.owner)`) that a query load a forward relation path — the data axis of a query, distinct from joins (membership) and projection (shape). Including a path loads every hop along it and never changes which rows come back.
 _Avoid_: Eager load, select_related, prefetch, join-fetch
@@ -254,6 +262,10 @@ _Avoid_: Batched migration, non-transactional step, manual loop
 **Cursor**:
 The position of the last row of a chunked data step's last committed batch — its order-key values, primary key included — from which the next batch, or the next run, continues.
 _Avoid_: Offset, progress marker, checkpoint
+
+**Page cursor**:
+The opaque token a REST list answer gives as `next_cursor`, which the client sends back to get the next page. It carries the page's sort and the position of its last row, and the client never reads inside it. Not a **Cursor**, which is a chunked data step's own record of where it stopped.
+_Avoid_: Page token, offset, continuation token
 
 **Step context**:
 What a *data step* is handed to do its work: the *historical models*, raw SQL on the step's own transaction, the *target dialect*, and a log. It offers no way to open, commit or leave that transaction, and no way to the models in the codebase today.
@@ -473,6 +485,10 @@ _Avoid_: Implicit transaction, auto-commit batching, per-statement autocommit
 **Row policy**:
 One named row-visibility rule on a model, enforced by Postgres as a `rls_<table>_<name>` policy. Declared as a column/setting shorthand (rendered with `NULLIF` and the column spec's cast) or a raw expression; scoped to a command; permissive (OR) or restrictive (AND).
 _Avoid_: RLS rule, tenant filter, row filter
+
+**Scope**:
+A resource's own row rule: each listed column must equal a key of the request context, on every row the resource reads, updates or deletes, and is filled from that key on every row it creates. It binds only the statements the resource sends, while a row policy binds every statement the database runs.
+_Avoid_: Tenant filter, default scope, row filter
 
 **Row security declaration**:
 The table-level `RowSecurity(*policies, force=True)` ClassVar (`__ferro_rls__`) — the single owner of a model's row-security facts: its policies plus the table flags (`ENABLE`, `FORCE`). Ferro reconciles it one-way: flags and ferro-owned policies are created and rebuilt to match the model, never disabled or dropped outside `migrate_destructive`.
