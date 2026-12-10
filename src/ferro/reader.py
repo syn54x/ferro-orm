@@ -128,7 +128,9 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     A reader made with `Read(..., nested=...)` carries each nested forward
     relation as a field after its columns, holding a row of the related
     model's reader, loaded in the same statement through a `LEFT JOIN`, or
-    `None` where the foreign key is `NULL`.
+    `None` where the foreign key is `NULL`. A key that is set but finds no
+    row this connection can see, deleted or hidden by row-level security,
+    fails the fetch with a `DataError` naming the fixes.
 
     A reader may not list a secret column, a column the model sends through
     a `@field_serializer` method, or any column of a model with a
@@ -191,11 +193,19 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
         """The model's query projected to the reader's columns, filling reader rows."""
         # The model's own select(), so a model a migration data step swapped
         # out refuses its readers as it refuses itself.
-        query = cls.dto_model.select(*cls.dto_columns, session=session)
+        model = cls.dto_model
+        query = model.select(*cls.dto_columns, session=session)
         for index, (relation, reader) in enumerate(cls.__ferro_nested__.items()):
             key = reader.dto_model.__ferro_pk__
+            forward = _relations(model)[relation]
             query = query._nesting(
-                index, relation, cast("str", key), reader.dto_columns
+                index,
+                relation,
+                cast("str", key),
+                reader.dto_columns,
+                nullable_key=(
+                    forward.fk_column if _key_is_nullable(model, forward) else None
+                ),
             )
         if using is not None:
             query._using = using
@@ -617,6 +627,39 @@ def _relations(model: type[Model]) -> Mapping[str, Any]:
 def _key_is_nullable(model: type[Model], forward: ForwardRelation) -> bool:
     """Whether the foreign-key column a forward relation reads allows `None`."""
     return annotation_allows_none(model.model_fields[forward.fk_column].annotation)
+
+
+def unseen_row_refusal(
+    reader: type[ModelReader[Any]], relation: str, row: Mapping[str, Any]
+) -> str:
+    """Word the refusal of a fetched row whose nested relation's key found no row.
+
+    The hydrator raises it as a `DataError` when the foreign key is set but
+    the `LEFT JOIN` matched no row this connection can see. It never names
+    the hidden row's key.
+
+    Args:
+        reader: The nesting reader whose row is refused.
+        relation: The nested relation whose row was not found.
+        row: The reader row's own columns, as fetched.
+
+    Returns:
+        The message, naming the field, the outer row's key when the reader
+            lists it, both causes and the three fixes.
+    """
+    model = reader.dto_model
+    forward = _relations(model)[relation]
+    name = _snake(model.__name__)
+    key = model.__ferro_pk__
+    outer = f"{name} {row[key]}" if key in row else f"a fetched {name}"
+    where = reader.__name__
+    return (
+        f"{where}.{relation}: {outer} sets {forward.fk_column}, but this "
+        f"connection found no {_target_name(forward)} row with that key: the row "
+        "was deleted, or row security hides it from this connection. Restore "
+        "the row or this connection's access to it, or stop nesting "
+        f"{relation} in {where}."
+    )
 
 
 def _bound_model(reader: object) -> type | None:

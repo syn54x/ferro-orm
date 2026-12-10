@@ -24,7 +24,7 @@ def test_compile_query_nulls_first_on_projected_query():
         lambda t: {"note": t.note, "total": t.amount.sum()}
     ).order_by("total", "desc", nulls="first")
     envelope = json.loads(compile_query(query, "fetch").wire_json)
-    assert envelope["ir_version"] == 15
+    assert envelope["ir_version"] == 16
     assert envelope["payload"]["order_by"] == [
         {
             "column": "total",
@@ -68,7 +68,7 @@ def test_compile_query_native_nulls_on_wire():
             "fetch",
         ).wire_json
     )
-    assert envelope["ir_version"] == 15
+    assert envelope["ir_version"] == 16
     entry = envelope["payload"]["order_by"][0]
     assert entry == {
         "column": "age",

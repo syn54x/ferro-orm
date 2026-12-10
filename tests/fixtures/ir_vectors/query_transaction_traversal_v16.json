@@ -1,10 +1,10 @@
 {
-  "vector_name": "query_transaction_traversal_v15",
+  "vector_name": "query_transaction_traversal_v16",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 15,
+    "ir_version": 16,
     "payload": {
       "model_name": "Transaction",
       "where": [

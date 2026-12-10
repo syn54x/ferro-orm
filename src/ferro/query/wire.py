@@ -56,11 +56,13 @@ if TYPE_CHECKING:
 QueryVerb = Literal["fetch", "count", "update", "delete"]
 """What a payload is compiled for: fetching rows, counting, updating or deleting."""
 
-# Always 15 (#1099 — unconditional bump). v15 adds the optional ``present``
-# flag on a record field, a nested reader's joined row; v14 added the
-# optional ``before`` position bound. Python and Rust ship in one wheel, so a
+# Always 16 (#1147 — unconditional bump). v16 lets a ``present`` record
+# field read a column on any path, the root included, so a nested reader
+# asks whether its row's own foreign key is set; v15 added ``present`` for a
+# nested reader's joined row; v14 added the optional ``before`` position
+# bound. Python and Rust ship in one wheel, so a
 # single supported version is the whole contract.
-_IR_VERSION = 15
+_IR_VERSION = 16
 
 
 class _AbsentType:

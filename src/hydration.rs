@@ -370,11 +370,12 @@ pub fn hydrate_record_instance<'py>(
         // A nested reader's row arrives in the same row, under names that
         // hold positions and never its relation's or columns' names, since
         // Postgres cuts an alias at 63 bytes: whether the joined row exists as
-        // `<i>` (its key `IS NOT NULL`, never the key's value), and its `j`th
-        // column as `<i>.<j>`.
+        // `<i>` (its key `IS NOT NULL`, never the key's value), its `j`th
+        // column as `<i>.<j>`, and, over a nullable foreign key, whether that
+        // key is set as `<i>.key`.
         // No field name is a number, so the reader's own columns never match.
         let mut own = Vec::with_capacity(fields.len());
-        let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::default()).collect();
+        let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::new()).collect();
         for (name, value) in fields {
             let Some((index, position)) = nested_position(&name) else {
                 own.push((name, value));
@@ -390,9 +391,16 @@ pub fn hydrate_record_instance<'py>(
                 .get(index)
                 .zip(rows.get_mut(index))
                 .ok_or_else(unknown)?;
-            let Some(position) = position else {
-                row.present = matches!(value, RustValue::Bool(true));
-                continue;
+            let position = match position {
+                NestedColumn::Present => {
+                    row.present = matches!(value, RustValue::Bool(true));
+                    continue;
+                }
+                NestedColumn::KeySet => {
+                    row.key_set = matches!(value, RustValue::Bool(true));
+                    continue;
+                }
+                NestedColumn::Column(position) => position,
             };
             let column = columns.get(position).ok_or_else(unknown)?;
             if let Some(converter) = converters.get(&name) {
@@ -418,6 +426,15 @@ pub fn hydrate_record_instance<'py>(
         {
             let value = if row.present {
                 hydrate_record_instance(py, reader, row.fields, py_col_names, &row.converters)?
+            } else if row.key_set {
+                // A set key that found no row: deleted, or hidden by row
+                // security. `None` would break the field's type.
+                let message = py
+                    .import(pyo3::intern!(py, "ferro.reader"))?
+                    .getattr(pyo3::intern!(py, "unseen_row_refusal"))?
+                    .call1((record_cls, relation, dict))?
+                    .extract::<String>()?;
+                return Err(crate::errors::data_error(&message));
             } else {
                 py.None().into_bound(py)
             };
@@ -465,14 +482,38 @@ pub fn hydrate_record_instance<'py>(
 }
 
 /// One nested reader's share of a fetched row, gathered before it is built.
-#[derive(Default)]
 struct NestedRow<'py> {
     /// Whether the joined row exists: its key is not NULL.
     present: bool,
+    /// Whether the foreign key the relation reads is set. A key that does
+    /// not allow NULL selects no flag and is always set.
+    key_set: bool,
     /// Its columns, under the nested reader's field names.
     fields: Vec<(String, RustValue)>,
     /// The related model's converters, under the same names.
     converters: FieldConverters<'py>,
+}
+
+impl NestedRow<'_> {
+    fn new() -> Self {
+        Self {
+            present: false,
+            key_set: true,
+            fields: Vec::new(),
+            converters: FieldConverters::default(),
+        }
+    }
+}
+
+/// Which part of a nested reader's row a result column holds.
+#[derive(Debug, PartialEq, Eq)]
+enum NestedColumn {
+    /// `<i>`: whether the joined row exists.
+    Present,
+    /// `<i>.key`: whether the nullable foreign key is set.
+    KeySet,
+    /// `<i>.<j>`: the nested reader's `j`th column.
+    Column(usize),
 }
 
 /// One entry of a model reader's `__ferro_nested__`.
@@ -518,13 +559,18 @@ fn nested_readers<'py>(
         .collect()
 }
 
-/// Read a nested reader's result column name: `<i>` is the `i`th nested
-/// reader's key and `<i>.<j>` its `j`th column. `None` for any other name,
-/// which is one of the reader's own columns.
-fn nested_position(name: &str) -> Option<(usize, Option<usize>)> {
+/// Read a nested reader's result column name: `<i>` is whether the `i`th
+/// nested reader's row exists, `<i>.key` whether its foreign key is set and
+/// `<i>.<j>` its `j`th column. `None` for any other name, which is one of
+/// the reader's own columns.
+fn nested_position(name: &str) -> Option<(usize, NestedColumn)> {
     match name.split_once('.') {
-        Some((index, position)) => Some((index.parse().ok()?, Some(position.parse().ok()?))),
-        None => Some((name.parse().ok()?, None)),
+        Some((index, "key")) => Some((index.parse().ok()?, NestedColumn::KeySet)),
+        Some((index, position)) => Some((
+            index.parse().ok()?,
+            NestedColumn::Column(position.parse().ok()?),
+        )),
+        None => Some((name.parse().ok()?, NestedColumn::Present)),
     }
 }
 
@@ -804,12 +850,14 @@ pub fn _verify_hydration_abi_for_test(cls: Bound<'_, PyAny>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::nested_position;
+    use super::{NestedColumn, nested_position};
 
     #[test]
     fn a_nested_name_reads_as_its_positions_and_any_other_as_the_readers_own() {
-        assert_eq!(nested_position("0"), Some((0, None)));
-        assert_eq!(nested_position("1.12"), Some((1, Some(12))));
+        assert_eq!(nested_position("0"), Some((0, NestedColumn::Present)));
+        assert_eq!(nested_position("1.12"), Some((1, NestedColumn::Column(12))));
+        assert_eq!(nested_position("2.key"), Some((2, NestedColumn::KeySet)));
+        assert_eq!(nested_position("key"), None);
         assert_eq!(nested_position("title"), None);
         assert_eq!(nested_position("0.title"), None);
         assert_eq!(nested_position("author.0"), None);

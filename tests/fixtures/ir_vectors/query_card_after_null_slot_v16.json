@@ -1,10 +1,10 @@
 {
-  "vector_name": "query_card_after_null_slot_v15",
+  "vector_name": "query_card_after_null_slot_v16",
   "domain": "query",
   "expect_valid": true,
   "ir": {
     "ir_kind": "query",
-    "ir_version": 15,
+    "ir_version": 16,
     "payload": {
       "model_name": "Card",
       "where": [
