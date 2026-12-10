@@ -157,11 +157,11 @@ def _reachable(document: dict[str, Any]) -> set[str]:
 
 
 def _documented_routes(app: FastAPI) -> list[APIRoute]:
-    """The routes and webhooks FastAPI writes into the OpenAPI document."""
+    """The routes and webhooks FastAPI writes into the OpenAPI document, an included router's too."""
     return [
         route
-        for route in (*app.routes, *app.webhooks.routes)
-        if isinstance(route, APIRoute) and route.include_in_schema
+        for route in _api_routes((*app.routes, *app.webhooks.routes))
+        if route.include_in_schema
     ]
 
 

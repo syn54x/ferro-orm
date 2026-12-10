@@ -792,6 +792,11 @@ def test_each_apps_document_lists_the_write_routes_answers():
         assert {"204", "404", "409"} <= set(deleted), deleted
         assert PROBLEM in deleted["404"]["content"]
         assert PROBLEM in deleted["409"]["content"]
+    # The body's schema is Ferro's on both, an included router's route too.
+    assert (
+        fastapi["components"]["schemas"]["ArticleDraft"]
+        == litestar["components"]["schemas"]["ArticleDraft"]
+    )
     validation = fastapi["paths"]["/articles"]["post"]["responses"]["422"]["content"]
     assert validation["application/json"]["schema"] == {
         "$ref": "#/components/schemas/HTTPValidationError"
