@@ -483,7 +483,7 @@ The examples on this page show HTTP requests and their answers rather than SQL: 
 
 ## Writes
 
-A resource given a write DTO as `create=` also serves `POST` at the router's root, which creates a row, and `DELETE /{id}`, which deletes one. The app in this section lets each author write their own published articles. Its write DTO lists the columns a client may send, and the resource fills `author_id` from the request context:
+A resource given a write DTO as `create=` also serves `POST` at the router's root, which creates a row, and `DELETE /{id}`, which deletes one. Given an update DTO as `update=`, it serves `PATCH /{id}`, which changes one, and `DELETE /{id}` too. The app in this section lets each author write their own published articles. Its write DTO lists the columns a client may send, its update DTO is the `ArticleUpdate` the model declares, and the resource fills `author_id` from the request context:
 
 === "FastAPI"
 
@@ -497,7 +497,7 @@ A resource given a write DTO as `create=` also serves `POST` at the router's roo
     --8<-- "docs/examples/rest_router_litestar.py:writes"
     ```
 
-`ArticleDraft` is a model input of `Article`, as the [DTOs guide](dtos.md) declares them, and it does not list `author_id`. The scope maps `author_id` to the context's `author_id`, so a created article gets the requester's id, and every read and delete stays within the requester's own articles. A write DTO that lists a column `scope=` or `server_values=` fills is refused when the resource is built, so a client can never set one.
+`ArticleDraft` is a model input of `Article`, as the [DTOs guide](dtos.md) declares them, and neither it nor `ArticleUpdate` lists `author_id`. The scope maps `author_id` to the context's `author_id`, so a created article gets the requester's id, and every read, update and delete stays within the requester's own articles. A write or update DTO that lists a column `scope=` or `server_values=` fills is refused when the resource is built, so a client can never set one, nor move a row to another scope.
 
 ### Creating a row
 
@@ -527,7 +527,39 @@ articles = Resource(
 )
 ```
 
-This resource reads every author's articles, while each article it creates gets the requester's `author_id`. Its context keys join the scope's, so a router over it needs `context=` too. A column may be in `scope=` or in `server_values=`, not both.
+This resource reads every author's articles, while each article it creates gets the requester's `author_id`. Its context keys join the scope's, so a router over it needs `context=` too. A column may be in `scope=` or in `server_values=`, not both. An update fills nothing from the context: `server_values=` applies to created rows only.
+
+### Updating a row
+
+`PATCH /articles/{id}` changes the columns the body sends, here as Ada, then sends an empty body:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:update"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:update -->
+```text
+200 {'id': 1, 'title': 'Notes on the engine', 'author': {'id': 1, 'name': 'Ada Lovelace'}}
+200 {'id': 1, 'title': 'Notes on the engine', 'author': {'id': 1, 'name': 'Ada Lovelace'}}
+```
+
+The first answer is the row read back through the read DTO, as a create answers. The empty body is accepted, saves nothing and answers the row as stored. The route opens `transaction(immediate=True)`, fetches the row with a row lock under the scope and the `where`, applies the body with its `update_instance`, saves only the columns that changed and reads the row back, all in that one transaction. A row the requester cannot read answers 404 with the not-found body and stays as it was, as a delete does.
+
+The lock is what keeps two clients from breaking a rule between them. If two requests patch one row at once, the second waits until the first commits, and the model validates its change against the row the first stored, so a rule that reads two columns holds whatever order the requests arrive in. On SQLite the lock is the database write lock, so a transaction your app opens around the route must be opened with `transaction(immediate=True)`:
+
+```python {test=compile reason="needs the app above"}
+async def request_session():
+    async with engines.session():
+        async with transaction(immediate=True):
+            yield
+
+
+app = FastAPI(lifespan=lifespan, dependencies=[Depends(request_session)])
+```
+
+A `PATCH` inside a plain `transaction()` on SQLite is refused with a `RuntimeError` naming `transaction(immediate=True)`, before anything is read, and FastAPI and Litestar answer it as a 500: it is a setup mistake to fix in the app, not a bad request. Postgres locks the row itself, so there any transaction works. The [transactions guide](transactions.md#locking-a-row-for_update) covers row locks.
 
 ### Deleting a row
 
@@ -607,13 +639,13 @@ It prints:
 422 [['body', 'title']]
 ```
 
-That is FastAPI's own 422 with the error at the field. Litestar answers its own 400 with the error under `title` in `extra`. A key the write DTO does not list, such as `author_id`, is refused the same way, before the model runs.
+That is FastAPI's own 422 with the error at the field. Litestar answers its own 400 with the error under `title` in `extra`. A key the write DTO does not list, such as `author_id`, is refused the same way, before the model runs. A `PATCH` is answered the same way, from its update DTO and the model, and leaves the row as it was.
 
 ### Choosing the routes
 
-Without `routes=`, a resource serves `page` and `get`, and `create` and `delete` too when it has `create=`. A resource with no write DTO is read-only and serves no `DELETE`. `routes=` names the routes to serve, from `"page"`, `"get"`, `"create"` and `"delete"`. The authors resource above names `("page", "get", "create")`, so it serves no `DELETE`, and a `DELETE /authors/1` answers the framework's own 405. `"delete"` may be named without `create=`. A name that is not a route, or `"create"` without `create=`, is refused when the resource is built.
+Without `routes=`, a resource serves `page` and `get`, `create` when it has `create=`, `update` when it has `update=`, and `delete` when it has either. A resource with neither DTO is read-only and serves no `DELETE`. `routes=` names the routes to serve, from `"page"`, `"get"`, `"create"`, `"update"` and `"delete"`. The authors resource above names `("page", "get", "create")`, so it serves no `DELETE`, and a `DELETE /authors/1` answers the framework's own 405. `"delete"` may be named without a write DTO. A name that is not a route, `"create"` without `create=`, or `"update"` without `update=`, is refused when the resource is built.
 
-A route you write calls `create` and `delete` with the context, inside a session, as it calls `page` and `get`:
+A route you write calls `create`, `update` and `delete` with the context, inside a session, as it calls `page` and `get`:
 
 ```python {test=compile reason="needs the app above"}
 @app.post("/drafts")
@@ -623,7 +655,7 @@ async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
     return card.model_dump()
 ```
 
-`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked.
+`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`.
 
 ## See also
 
