@@ -4,14 +4,16 @@ from collections.abc import Callable, Mapping, Sequence
 import difflib
 from typing import Any, Generic, TypeVar
 
+from ferro._core import connection_backend
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import ModelDoesNotExist
 from ferro.models import _field_eq
-from ferro.query.nodes import _row_name, _snake
+from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
 from ferro.rest._problems import Problem, not_found
+from ferro.session import current_session
 
 R = TypeVar("R", bound=ModelReader[Any])
 
@@ -30,11 +32,31 @@ UNKNOWN_QUERY_PARAMETER = (
 """The type of the problem a query parameter the list does not read answers."""
 
 
+CONTEXT_ARGUMENT = "ferro_context"
+"""The handler argument a router hands the context in, and its Litestar dependency key."""
+
+
 def _joined(names: Sequence[str]) -> str:
     """The names as a sentence lists them: `likes, published_at and id`."""
     if len(names) == 1:
         return names[0]
     return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def context_refusal(router: str, resource: "Resource[Any]", recipe: str) -> str:
+    """The refusal of a router over a resource that reads request values, built without `context=`.
+
+    `recipe` is the framework's one-line context function, `{keys}` standing
+    for the dict it returns.
+    """
+    keys = sorted(resource.context_keys)
+    returned = "{" + ", ".join(f'"{key}": ...' for key in keys) + "}"
+    return (
+        f"{router} cannot serve the {resource.model.__name__} resource without "
+        f"context=: its scope reads {_joined([repr(key) for key in keys])} from "
+        f"the request context. Fix it: pass context=, "
+        f"{recipe.format(keys=returned)}."
+    )
 
 
 def query_filters(
@@ -119,6 +141,31 @@ def _filter_columns(model: type[Any], filters: Any) -> tuple[str, ...]:
     return names
 
 
+def _scope_columns(model: type[Any], scope: Mapping[str, str] | None) -> dict[str, str]:
+    """The scope's column-to-key mapping, refusing a column the model does not have."""
+    scope = dict(scope or {})
+    for column, key in scope.items():
+        if column not in model.model_fields:
+            raise TypeError(
+                f"Resource({model.__name__}, scope={{{column!r}: {key!r}}}) names "
+                f"{column}, which is not a column of {model.__name__}. Map one of "
+                f"its columns to the context key instead: "
+                f"{_joined(list(model.model_fields))}."
+            )
+    return scope
+
+
+def _refuse_where(model: type[Any], where: Any) -> None:
+    """Refuse a `where=` that is not a lambda predicate, naming the lambda form."""
+    if where is not None and not callable(where):
+        row = _snake(model.__name__)
+        raise TypeError(
+            f"Resource({model.__name__}, where={where!r}) needs a lambda predicate "
+            f"over the model: pass one, as where=lambda {row}: {row}.<column> == "
+            "<value>."
+        )
+
+
 def _is_read_dto(read: Any) -> bool:
     """Whether a value is a read DTO class, as `create_dto` or a class statement makes one."""
     return (
@@ -189,6 +236,12 @@ class Resource(Generic[R]):
     """The columns a list may be filtered on by equality, as `filters=` lists them."""
     sort_columns: tuple[str, ...]
     """The columns a list may be sorted by, as `sorts=` lists them; the primary key is always allowed too."""
+    scope: Mapping[str, str]
+    """Each column every row the resource reads must match, mapped to the context key holding its value; empty when none."""
+    where: Predicate[Any] | None
+    """The lambda predicate every row the resource reads must meet, or `None`."""
+    context_keys: frozenset[str]
+    """The keys of the request context the resource reads."""
 
     def __init__(
         self,
@@ -197,6 +250,8 @@ class Resource(Generic[R]):
         read: type[R],
         filters: Callable[[Any], tuple[Any, ...]] | None = None,
         sorts: Callable[[Any], tuple[Any, ...]] | None = None,
+        scope: Mapping[str, str] | None = None,
+        where: Predicate[Any] | None = None,
     ) -> None:
         """Describe how a model is served.
 
@@ -213,6 +268,16 @@ class Resource(Generic[R]):
             sorts: A lambda over the model, as `filters`, returning a tuple
                 of the columns a list may be sorted by, each one `read`
                 lists. Defaults to `None`, the primary key alone.
+            scope: A mapping from a column of the model to a key of the
+                request context, as `{"author_id": "author_id"}`: every row
+                the resource reads has that column equal to the context's
+                value. The column need not be one `read` lists. Defaults to
+                `None`, no scope.
+            where: A lambda predicate over the model, its parameter named
+                after the model, that every row the resource reads must meet,
+                combined with the scope by `AND`, as
+                `lambda article: article.is_draft == False`. Defaults to
+                `None`.
 
         Raises:
             TypeError: `read` is not a read DTO of `model`, naming the
@@ -220,9 +285,15 @@ class Resource(Generic[R]):
                 column `sorts` lists, naming the column to add; or `filters`
                 lists a secret column or one named `sort`, `limit` or
                 `after`, naming the column to drop; or either lambda lists
-                anything but a tuple of the model's columns.
+                anything but a tuple of the model's columns; or `scope`
+                names a column the model does not have, naming its columns;
+                or `where` is not callable, naming the lambda form.
         """
         _refuse_read(model, read)
+        self.scope = _scope_columns(model, scope)
+        _refuse_where(model, where)
+        self.where = where
+        self.context_keys = frozenset(self.scope.values())
         self.model = model
         self.read = read
         self._key: str = model.__ferro_pk__
@@ -233,6 +304,96 @@ class Resource(Generic[R]):
             if self._key in self.sort_columns
             else (*self.sort_columns, self._key)
         )
+
+    def _refuse_unfiltered_on(self, using: str | None) -> None:
+        """Refuse to serve on SQLite rows that row security would hide on Postgres.
+
+        SQLite applies no row policy, so a model with row security and no
+        scope, or one the read DTO nests, would answer every row.
+
+        Args:
+            using: The connection the resource reads on, `None` for the
+                default one.
+
+        Raises:
+            TypeError: The connection is SQLite and the model declares row
+                security with no scope, or the read DTO nests a model that
+                declares it; it names the fixes.
+        """
+        if connection_backend(using) != "sqlite":
+            return
+        model = self.model.__name__
+        if self.model.__ferro_rls__ is not None and not self.scope:
+            raise TypeError(
+                f"Resource({model}) serves {model}, which declares row security, "
+                f"on SQLite, which does not apply row security, so it would answer "
+                f"every {model} row. Fix it: declare scope= on the resource, "
+                f"mapping the column its row policies compare to the request "
+                f"context key holding its value, or serve {model} on Postgres."
+            )
+        for field, reader in self.read.__ferro_nested__.items():
+            nested = reader.dto_model
+            if nested.__ferro_rls__ is not None:
+                name = f"{self.read.__name__}.{field}"
+                raise TypeError(
+                    f"{name} nests {nested.__name__}, which declares row "
+                    f"security, on SQLite, which does not apply row security, so "
+                    f"it would answer {nested.__name__} rows its policies hide. "
+                    f"Fix it: drop the nesting of {field} from "
+                    f"{self.read.__name__} and serve {nested.__name__} through its "
+                    f"own router, or serve on Postgres."
+                )
+
+    def _reachable(self, context: Mapping[str, Any]) -> Predicate[Any] | None:
+        """The predicate of the rows a context may reach: the scope and the `where`.
+
+        Every method calls it before its first statement.
+
+        Args:
+            context: The request's values.
+
+        Returns:
+            The scope and the `where`, joined by `AND`, for `Model.where` or a
+                read DTO's `where`; `None` when the resource has neither, so
+                every row is reachable.
+
+        Raises:
+            ValueError: `context` has no value, or `None`, for a key the
+                scope reads.
+            TypeError: The current session runs on SQLite, which does not
+                apply the row security the model or a nested one declares.
+        """
+        values: dict[str, Any] = {}
+        for column, key in self.scope.items():
+            value = context.get(key)
+            if value is None:
+                found = "holds None for" if key in context else "has no value for"
+                raise ValueError(
+                    f"The request context {found} the key {key!r}, which the "
+                    f"scope of the {self.model.__name__} resource reads. Fix it: "
+                    f"return {key!r} from the router's context= function, with "
+                    f"a value that is not None."
+                )
+            values[column] = value
+        session = current_session()
+        self._refuse_unfiltered_on(None if session is None else session.connection_name)
+        where = self.where
+        if not values and where is None:
+            return None
+
+        def reachable(*row: Any) -> Any:
+            # `*row` so a refusal names the row after the model.
+            conditions = [
+                getattr(row[0], column) == value for column, value in values.items()
+            ]
+            if where is not None:
+                conditions.append(where(row[0]))
+            node = conditions[0]
+            for condition in conditions[1:]:
+                node = node & condition
+            return node
+
+        return reachable
 
     def _invalid_sort(self, detail: str) -> Problem:
         """The invalid-sort problem, its detail naming what this list sorts by."""
@@ -277,7 +438,8 @@ class Resource(Generic[R]):
         """Answer one page of rows, in the order `sort` asks for.
 
         Args:
-            context: The request's values. Send `{}`.
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource with no scope.
             sort: The `sort=` text: comma-separated column names, each one
                 `sorts=` lists or the primary key, a leading `-` for
                 descending, as `-likes,published_at`. The primary key is
@@ -295,7 +457,11 @@ class Resource(Generic[R]):
                 the last page.
 
         Raises:
-            ValueError: `limit` is not from 1 to 100.
+            ValueError: `limit` is not from 1 to 100, or `context` has no
+                value, or `None`, for a key the scope reads.
+            TypeError: The session runs on SQLite and the model, or one the
+                read DTO nests, declares row security the resource does not
+                scope; it names the fixes.
             Problem: The unknown-query-parameter problem (422), for a
                 `filters` name `filters=` does not list; the invalid-sort
                 problem (422), for a `sort` this list does not sort by; or
@@ -316,6 +482,7 @@ class Resource(Generic[R]):
             assert rest.next_cursor is None
             ```
         """
+        reachable = self._reachable(context)
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(
                 f"limit must be from 1 to {MAX_LIMIT}, got {limit}: a page answers "
@@ -334,6 +501,8 @@ class Resource(Generic[R]):
                 )
         order = self._order(sort)
         query = self.read._query()
+        if reachable is not None:
+            query = query.where(reachable)
         for name, value in filters.items():
             if value is not None:
                 query = query.where(_field_eq(name, value))
@@ -357,17 +526,25 @@ class Resource(Generic[R]):
         return page.model_construct(items=items, next_cursor=next_cursor)
 
     async def get(self, context: Mapping[str, Any], pk: Any) -> R:
-        """Answer the row whose primary key is `pk`.
+        """Answer the row whose primary key is `pk`, when the context may reach it.
 
         Args:
-            context: The request's values. Send `{}`.
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource with no scope.
             pk: The primary key to look up.
 
         Returns:
             The read DTO row.
 
         Raises:
-            Problem: The not-found problem (404), when no row has `pk`.
+            Problem: The not-found problem (404), when no row has `pk`, or
+                the row is outside the scope or the `where`: a client cannot
+                tell the two apart.
+            ValueError: `context` has no value, or `None`, for a key the
+                scope reads.
+            TypeError: The session runs on SQLite and the model, or one the
+                read DTO nests, declares row security the resource does not
+                scope; it names the fixes.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -383,7 +560,46 @@ class Resource(Generic[R]):
                 raise AssertionError("expected Problem")
             ```
         """
-        try:
-            return await self.read.get(pk)
-        except ModelDoesNotExist as error:
-            raise not_found(error) from error
+        query = self.read._query()
+        reachable = self._reachable(context)
+        if reachable is not None:
+            query = query.where(reachable)
+        row = await query.where(_field_eq(self._key, pk)).first()
+        if row is None:
+            raise not_found(ModelDoesNotExist(self.model, pk))
+        return row
+
+    async def count(self, context: Mapping[str, Any]) -> int:
+        """Count the rows the context may reach, under the scope and the `where`.
+
+        No route serves it; a route you write calls it.
+
+        Args:
+            context: The request's values, the dict the router's `context=`
+                function returns; `{}` for a resource with no scope.
+
+        Returns:
+            The number of rows.
+
+        Raises:
+            ValueError: `context` has no value, or `None`, for a key the
+                scope reads.
+            TypeError: The session runs on SQLite and the model, or one the
+                read DTO nests, declares row security the resource does not
+                scope; it names the fixes.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            from ferro import Read, create_dto
+            from ferro.rest import Resource
+
+            PostCard = create_dto("PostCard", Post, Read(lambda post: (post.id, post.title)))
+            popular = Resource(Post, read=PostCard, where=lambda post: post.views > 1000)
+            assert await popular.count({}) == 1
+            ```
+        """
+        reachable = self._reachable(context)
+        query = self.model.select()
+        if reachable is not None:
+            query = query.where(reachable)
+        return await query.count()

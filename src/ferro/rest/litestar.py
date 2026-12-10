@@ -28,6 +28,7 @@ try:
     from litestar._signature.types import ExtendedMsgSpecValidationError
     from litestar.config.app import AppConfig
     from litestar.datastructures import URL
+    from litestar.di import NamedDependency, Provide
     from litestar.exceptions import (
         HTTPException,
         ImproperlyConfiguredException,
@@ -43,6 +44,7 @@ try:
     from litestar.plugins import InitPlugin, OpenAPISchemaPlugin
     from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
+    from litestar.utils.predicates import is_async_callable
 except ImportError as missing:
     raise ImportError(
         'ferro.rest.litestar needs Litestar. Install it with: pip install "ferro-orm[litestar]"'
@@ -68,7 +70,14 @@ from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
 from ferro.rest._signature import argument_names, with_parameters
-from ferro.rest.resource import LIST_PARAMETERS, MAX_LIMIT, Resource, query_filters
+from ferro.rest.resource import (
+    CONTEXT_ARGUMENT,
+    LIST_PARAMETERS,
+    MAX_LIMIT,
+    Resource,
+    context_refusal,
+    query_filters,
+)
 
 __all__ = ["FerroPlugin", "LitestarRouter"]
 
@@ -264,6 +273,11 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
     raises, a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter]'s or
     your own, as its status and its body, as `application/problem+json`.
 
+    Once the app's own `on_startup` hooks and `lifespan=` managers have run,
+    the app refuses to start with a `TypeError` when a `LitestarRouter` it
+    serves reads on SQLite a model whose row security its resource does not
+    scope, or that its read DTO nests.
+
     Examples:
         ```python {test=compile reason="needs a Litestar app and a connected model"}
         from litestar import Litestar, post
@@ -365,7 +379,18 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
             if app.openapi_config is not None:
                 app.openapi_schema.to_schema()
 
-        app_config.on_startup = [*app_config.on_startup, check_document]
+        def check_served(app: Any) -> None:
+            """Refuse a served resource SQLite would answer unfiltered.
+
+            It runs after the app's own startup, which is where the app connects.
+            """
+            for route in app.routes:
+                for handler in getattr(route, "route_handlers", ()):
+                    router = getattr(handler.fn, "__ferro_router__", None)
+                    if router is not None:
+                        router.resource._refuse_unfiltered_on(router.using)
+
+        app_config.on_startup = [*app_config.on_startup, check_document, check_served]
         return app_config
 
 
@@ -385,12 +410,16 @@ def _problem_response(description: str) -> ResponseSpec:
 
 
 async def _in_route(
-    router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
+    router: "LitestarRouter",
+    context: Mapping[str, Any],
+    answer: Callable[[], Awaitable[Any]],
 ) -> Any:
     """Run a handler's answer in the router's session, refusing an unanswered problem.
 
-    Whatever entering the session raises is the server's setup refusing the
-    request, a `require_session` or `using=` refusal, so it is logged.
+    Whatever entering the session or reading the context's rows raises is
+    the server's setup refusing the request (a `require_session` or `using=`
+    refusal, a context without a key the scope reads, or row security SQLite
+    does not apply), so it is logged.
     """
     async with AsyncExitStack() as stack:
         try:
@@ -399,6 +428,7 @@ async def _in_route(
                     using=router.using, require_session=router.require_session
                 )
             )
+            router.resource._reachable(context)
         except Exception as refusal:
             _logged(refusal)
             raise
@@ -417,6 +447,11 @@ async def _in_route(
                     problem,
                 )
             raise
+
+
+async def _no_context() -> dict[str, Any]:
+    """The context of a router built with no `context=`."""
+    return {}
 
 
 _PATH_TYPES: dict[type, str] = {
@@ -470,6 +505,11 @@ class LitestarRouter(Router):
     handler runs in the request's current session, or opens its own on the
     connection `using=` names when none is open, and opens no transaction.
 
+    `context=` is a function Litestar resolves as a dependency, by its own
+    parameters, returning the dict each handler hands the resource, so a
+    scoped resource reads the request's own rows. Access checks are the
+    router's own `guards=`.
+
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
     [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list it once in the
@@ -492,6 +532,9 @@ class LitestarRouter(Router):
     resource: Resource[Any]
     """The resource the router serves."""
 
+    context: Callable[..., Any] | None
+    """The function whose dict each handler hands the resource, or `None` for `{}`."""
+
     require_session: bool
     """Whether a request with no current session is refused."""
 
@@ -502,6 +545,7 @@ class LitestarRouter(Router):
         self,
         resource: Resource[Any],
         *,
+        context: Callable[..., Any] | None = None,
         require_session: bool = False,
         using: str | None = None,
         **kwargs: Any,
@@ -510,6 +554,13 @@ class LitestarRouter(Router):
 
         Args:
             resource: The resource to serve.
+            context: A function, async or sync, Litestar resolves as a
+                dependency of each handler, its parameters Litestar
+                dependencies, returning the dict of request values the
+                resource reads, as `{"author_id": current_user.id}`. It is
+                registered in the router's `dependencies` under the key
+                `ferro_context`, beside any `dependencies=` given. Defaults to
+                `None`: each handler hands the resource `{}`.
             require_session: Refuse a request that reaches a handler with no
                 current session. Defaults to `False`: the handler opens its own.
             using: The connection a session the router opens runs on.
@@ -521,14 +572,30 @@ class LitestarRouter(Router):
         Raises:
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
-                it takes.
+                it takes. Or the resource's scope reads request values and
+                no `context` is given; it names the keys to return. On a
+                request, the session runs on SQLite and the resource's model,
+                or one its read DTO nests, declares row security the
+                resource does not scope; Litestar answers it as a 500.
             RuntimeError: On a request, `require_session` is true and no
                 session is open; it names the per-request session recipe.
                 Litestar answers it as a 500.
             ValueError: On a request, `using` names another connection than
-                the request's session. Litestar answers it as a 500.
+                the request's session, or the context has no value for a key
+                the scope reads. Litestar answers it as a 500.
         """
+        if context is None and resource.context_keys:
+            raise TypeError(
+                context_refusal(
+                    "LitestarRouter",
+                    resource,
+                    "a function Litestar resolves as a dependency, as `async def "
+                    "context(current_user: NamedDependency[User]) -> dict: return "
+                    "{keys}`",
+                )
+            )
         self.resource = resource
+        self.context = context
         self.require_session = require_session
         self.using = using
         read = resource.read
@@ -548,8 +615,23 @@ class LitestarRouter(Router):
         # Each filter's argument reads its column's query parameter, and is
         # renamed where Litestar reserves the column's name, as `state`.
         filter_arguments = argument_names(
-            resource.filter_columns, {*RESERVED_KWARGS, *LIST_PARAMETERS}
+            resource.filter_columns,
+            {*RESERVED_KWARGS, CONTEXT_ARGUMENT, *LIST_PARAMETERS},
         )
+        # Registered even with no context=, or the handlers' argument would
+        # become a query parameter. `sync_to_thread` on an async function warns.
+        kwargs["dependencies"] = {
+            **(kwargs.get("dependencies") or {}),
+            CONTEXT_ARGUMENT: (
+                Provide(_no_context)
+                if context is None
+                else Provide(context)
+                if is_async_callable(context)
+                else Provide(context, sync_to_thread=False)
+            ),
+        }
+        # A bare `dict` annotation warns that the dependency is inferred.
+        context_parameter = {CONTEXT_ARGUMENT: NamedDependency[dict[str, Any]]}
 
         async def page(**values: Any) -> Any:
             request: Request[Any, Any, Any] = values["request"]
@@ -559,8 +641,9 @@ class LitestarRouter(Router):
             )
             return await _in_route(
                 self,
+                values[CONTEXT_ARGUMENT],
                 lambda: resource.page(
-                    {},
+                    values[CONTEXT_ARGUMENT],
                     sort=values["sort"],
                     filters=filters,
                     limit=values["limit"],
@@ -573,6 +656,7 @@ class LitestarRouter(Router):
             page,
             {
                 "request": Request[Any, Any, Any],
+                **context_parameter,
                 **{
                     arg: Annotated[
                         columns[column].annotation | None, _query_parameter(arg, column)
@@ -592,11 +676,19 @@ class LitestarRouter(Router):
             },
         )
 
-        async def one(**path: Any) -> Any:
-            return await _in_route(self, lambda: resource.get({}, path[key]))
+        async def one(**values: Any) -> Any:
+            context = values[CONTEXT_ARGUMENT]
+            return await _in_route(
+                self, context, lambda: resource.get(context, values[key])
+            )
 
         # The path parameter is named after the primary key, typed as the read DTO types it.
-        with_parameters(one, {key: Annotated[key_type, Parameter()]}, read)
+        with_parameters(
+            one, {**context_parameter, key: Annotated[key_type, Parameter()]}, read
+        )
+        # The app's startup check finds the router, and its resource, from here.
+        page.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
+        one.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
         super().__init__(
             route_handlers=[
                 get(
