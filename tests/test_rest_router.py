@@ -225,6 +225,8 @@ async def test_a_limit_out_of_range_is_the_frameworks_own_answer_and_reads_nothi
 def test_a_fastapi_router_passes_its_keywords_through_and_documents_its_problems():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        # Litestar warns this on its own first import under Python 3.14.
+        warnings.filterwarnings("ignore", "Core Pydantic V1 functionality")
         app = _fastapi(tags=["articles"], dependencies=[Depends(no_robots_dependency)])
         document = app.openapi()
     paths = document["paths"]
@@ -257,6 +259,8 @@ async def test_a_fastapi_routers_dependency_refuses_a_request_before_it_reads(
 def test_a_litestar_router_passes_its_keywords_through_and_documents_its_problems():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
+        # Litestar warns this on its own first import under Python 3.14.
+        warnings.filterwarnings("ignore", "Core Pydantic V1 functionality")
         router = LitestarRouter(articles, path="/articles", guards=[no_robots_guard])
         app = Litestar([router], plugins=[FerroPlugin()])
         document = app.openapi_schema.to_schema()

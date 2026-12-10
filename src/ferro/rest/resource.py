@@ -7,7 +7,7 @@ from ferro.exceptions import ModelDoesNotExist
 from ferro.query.nodes import _snake
 from ferro.reader import ModelReader
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
-from ferro.rest._problems import problem_for
+from ferro.rest._problems import not_found
 
 R = TypeVar("R", bound=ModelReader[Any])
 
@@ -191,6 +191,4 @@ class Resource(Generic[R]):
         try:
             return await self.read.get(pk)
         except ModelDoesNotExist as error:
-            problem = problem_for(error)
-            assert problem is not None
-            raise problem from error
+            raise not_found(error) from error

@@ -116,11 +116,16 @@ def problem_for(error: Exception) -> Problem | None:
         ```
     """
     if isinstance(error, ModelDoesNotExist):
-        key = getattr(error.model, "__ferro_pk__", None) or "primary key"
-        return Problem(
-            NOT_FOUND,
-            "Not found",
-            404,
-            f"No {error.model.__name__} has the {key} {error.pk}.",
-        )
+        return not_found(error)
     return None
+
+
+def not_found(error: ModelDoesNotExist) -> Problem:
+    """The not-found problem of a missing row, naming its model and key."""
+    key = getattr(error.model, "__ferro_pk__", None) or "primary key"
+    return Problem(
+        NOT_FOUND,
+        "Not found",
+        404,
+        f"No {error.model.__name__} has the {key} {error.pk}.",
+    )

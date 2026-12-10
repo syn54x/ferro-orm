@@ -25,6 +25,7 @@ nav = [
     { "Mutations" = "guide/mutations.md" },
     { "Relationships" = "guide/relationships.md" },
     { "DTOs" = "guide/dtos.md" },
+    { "REST router" = "guide/rest-router.md" },
     { "Transactions" = "guide/transactions.md" },
     { "Raw SQL" = "guide/raw-sql.md" },
     { "Inspecting SQL" = "guide/inspecting-sql.md" },
@@ -64,7 +65,7 @@ nav = [
     { "Python API" = [
       { "Model" = "api/model.md" },
       { "Read, Write, Update, create_dto, ModelReader, ModelInput and ModelUpdate" = "api/dtos.md" },
-      { "ferro.rest.fastapi and ferro.rest.litestar" = "api/rest.md" },
+      { "ferro.rest, ferro.rest.fastapi and ferro.rest.litestar" = "api/rest.md" },
       { "Field, FerroField and DbType" = "api/fields.md" },
       { "Query" = "api/queries.md" },
       { "Field, Forward, Reverse, ManyToMany and Relation" = "api/relationships.md" },
@@ -78,6 +79,7 @@ nav = [
     { "FerroError and its subclasses" = "api/exceptions.md" },
     { "Migrations reference" = "reference/migrations.md" },
     { "Row-level security" = "reference/row-level-security.md" },
+    { "Problem types" = [ { "Not found" = "reference/problems/not-found.md" }, { "Invalid cursor" = "reference/problems/invalid-cursor.md" } ] },
   ] },
   { "Project" = [
     { "FAQ" = "faq.md" },
@@ -163,7 +165,7 @@ full_output = "llms-full.txt"
 "Guide" = ["guide/*.md", "guide/schema/*.md"]
 "How-to" = ["howto/*.md"]
 "Concepts" = ["concepts/*.md"]
-"Reference" = ["reference/*.md", "api/*.md"]
+"Reference" = ["reference/*.md", "reference/problems/*.md", "api/*.md"]
 "Project" = ["faq.md", "roadmap.md", "upgrading.md", "changelog.md", "contributing.md"]
 
 # Moved pages. Each old URL, and each anchor it had, points at the section
