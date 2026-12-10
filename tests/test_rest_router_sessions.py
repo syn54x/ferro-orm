@@ -139,6 +139,24 @@ def _client(
             yield client
 
 
+@contextmanager
+def _logged() -> Iterator[list[logging.LogRecord]]:
+    """The records `ferro.rest` logs at ERROR; Litestar resets the root handlers at startup."""
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("ferro.rest")
+    keep = Keep(logging.ERROR)
+    logger.addHandler(keep)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(keep)
+
+
 def _fetches(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
     return [record for record in records if record.operation == "fetch"]
 
@@ -150,19 +168,25 @@ def _refused(
     session: dict[str, Any] | None = None,
     **router: Any,
 ) -> BaseException:
-    """The error a request is refused with: raised out of FastAPI, a 500 from Litestar."""
+    """The error a request is refused with: raised out of FastAPI, a 500 from Litestar.
+
+    Litestar logs a 500 only in debug mode, so Ferro logs the refusal itself.
+    """
     if framework == "fastapi":
         with _client(framework, session, **router) as client:
             with pytest.raises(error) as refused:
                 client.get(path)
         return refused.value
     raised: list[BaseException] = []
-    with _client(framework, session, raised, **router) as client:
+    with _logged() as logged, _client(framework, session, raised, **router) as client:
         response = client.get(path)
     assert response.status_code == 500
     assert response.headers["content-type"].split(";")[0] != "application/problem+json"
     assert response.json() == {"status_code": 500, "detail": "Internal Server Error"}
     assert [type(exception) for exception in raised] == [error]
+    assert [(r.levelno, r.getMessage()) for r in logged] == [
+        (logging.ERROR, str(raised[0]))
+    ]
     return raised[0]
 
 
@@ -175,8 +199,20 @@ async def test_require_session_refuses_a_request_with_no_session_naming_the_reci
     statement_records.clear()
     refused = _refused(framework, RuntimeError, path, require_session=True)
     assert "require_session=True" in str(refused)
+    assert "engines.session()" in str(refused)
     assert str(refused).endswith(RECIPE)
     assert _fetches(statement_records) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_require_session_names_the_routers_connection_in_its_fix(framework):
+    refused = _refused(
+        framework, RuntimeError, "/articles", require_session=True, using="reports"
+    )
+    assert "engines.session('reports')" in str(refused)
+    assert "engines.session()" not in str(refused)
+    assert str(refused).endswith(RECIPE)
 
 
 @pytest.mark.asyncio

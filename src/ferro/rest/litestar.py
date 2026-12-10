@@ -11,6 +11,7 @@ import functools
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from typing import Annotated, Any
 
@@ -75,6 +76,19 @@ _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=Fal
 """Set while a request runs under an app that lists `FerroPlugin`."""
 
 _logger = logging.getLogger("ferro.rest")
+
+
+def _logged(refusal: Exception, cause: BaseException | None = None) -> Exception:
+    """Log a server-side refusal at `ERROR` on `ferro.rest`, and return it to raise or answer.
+
+    Litestar answers an unhandled error with `Internal Server Error` alone and
+    logs it only in debug mode, so every refusal a route raises for the
+    server's owner, not the client, goes through here or reaches nobody.
+    """
+    if cause is not None:
+        refusal.__cause__ = cause
+    _logger.error(str(refusal), exc_info=cause)
+    return refusal
 
 
 def _is_model_input(annotation: Any) -> bool:
@@ -330,9 +344,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                 # Not Ferro's: the answer the app gives without the plugin.
                 return _answer_as_litestar(request, error, handlers)
             if isinstance(refusal, ServerRefusal):
-                _logger.error(refusal.message, exc_info=error)
-                failed = RuntimeError(refusal.message)
-                failed.__cause__ = error
+                failed = _logged(RuntimeError(refusal.message), error)
                 return _answer_as_litestar(request, failed, handlers)
             path = URL.from_components(path=request.url.path, query=request.url.query)
             refused = ValidationException(
@@ -375,25 +387,36 @@ def _problem_response(description: str) -> ResponseSpec:
 async def _in_route(
     router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
 ) -> Any:
-    """Run a handler's answer in the router's session, refusing an unanswered problem."""
-    try:
-        async with route_session(
-            using=router.using, require_session=router.require_session
-        ):
-            return await answer()
-    except Problem as problem:
-        if not _SERVED.get():
-            message = (
-                f"A route answered a {problem.status} problem ({problem.detail}), "
-                "and this Litestar app has no FerroPlugin to answer it. Fix it: "
-                "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin imported "
-                "from ferro.rest.litestar."
+    """Run a handler's answer in the router's session, refusing an unanswered problem.
+
+    Whatever entering the session raises is the server's setup refusing the
+    request, a `require_session` or `using=` refusal, so it is logged.
+    """
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(
+                route_session(
+                    using=router.using, require_session=router.require_session
+                )
             )
-            # Litestar answers a 500 with `Internal Server Error` alone and logs
-            # it only in debug mode.
-            _logger.error(message)
-            raise RuntimeError(message) from problem
-        raise
+        except Exception as refusal:
+            _logged(refusal)
+            raise
+        try:
+            return await answer()
+        except Problem as problem:
+            if not _SERVED.get():
+                raise _logged(
+                    RuntimeError(
+                        f"A route answered a {problem.status} problem "
+                        f"({problem.detail}), and this Litestar app has no "
+                        "FerroPlugin to answer it. Fix it: "
+                        "Litestar(..., plugins=[FerroPlugin()]), with FerroPlugin "
+                        "imported from ferro.rest.litestar."
+                    ),
+                    problem,
+                )
+            raise
 
 
 _PATH_TYPES: dict[type, str] = {

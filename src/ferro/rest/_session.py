@@ -42,9 +42,11 @@ async def route_session(
         yield
         return
     if require_session:
+        # The fix opens the session on the router's own connection, which `using=` joins.
+        opener = "engines.session()" if using is None else f"engines.session({using!r})"
         raise RuntimeError(
             "A request reached a router built with require_session=True, and no "
-            "session is open. Fix it: open engines.session() around every "
+            f"session is open. Fix it: open {opener} around every "
             "request, in a yield dependency on the FastAPI app or in a Litestar "
             f"middleware, as shown at {_RECIPE}"
         )
