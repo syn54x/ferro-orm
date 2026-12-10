@@ -372,10 +372,14 @@ def _problem_response(description: str) -> ResponseSpec:
     )
 
 
-async def _in_route(answer: Callable[[], Awaitable[Any]]) -> Any:
-    """Run a handler's answer in the request's session, refusing an unanswered problem."""
+async def _in_route(
+    router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Run a handler's answer in the router's session, refusing an unanswered problem."""
     try:
-        async with route_session():
+        async with route_session(
+            using=router.using, require_session=router.require_session
+        ):
             return await answer()
     except Problem as problem:
         if not _SERVED.get():
@@ -440,8 +444,8 @@ class LitestarRouter(Router):
     from the model. The list takes one query parameter per filter column of
     the resource, typed as the model types it, `sort`, `limit` (1 to 100,
     default 50) and `after`, the page cursor a previous page gave. Each
-    handler runs in the request's current session, or opens its own when
-    none is open, and opens no transaction.
+    handler runs in the request's current session, or opens its own on the
+    connection `using=` names when none is open, and opens no transaction.
 
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
@@ -465,11 +469,29 @@ class LitestarRouter(Router):
     resource: Resource[Any]
     """The resource the router serves."""
 
-    def __init__(self, resource: Resource[Any], **kwargs: Any) -> None:
+    require_session: bool
+    """Whether a request with no current session is refused."""
+
+    using: str | None
+    """The connection of a session the router opens, or `None` for the default one."""
+
+    def __init__(
+        self,
+        resource: Resource[Any],
+        *,
+        require_session: bool = False,
+        using: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         """Build the router and its two handlers.
 
         Args:
             resource: The resource to serve.
+            require_session: Refuse a request that reaches a handler with no
+                current session. Defaults to `False`: the handler opens its own.
+            using: The connection a session the router opens runs on.
+                Defaults to `None`, the default connection. A request whose
+                session is on another connection is refused.
             **kwargs: `Router`'s own keywords, `path` among them, passed to it
                 unchanged.
 
@@ -477,8 +499,15 @@ class LitestarRouter(Router):
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
                 it takes.
+            RuntimeError: On a request, `require_session` is true and no
+                session is open; it names the per-request session recipe.
+                Litestar answers it as a 500.
+            ValueError: On a request, `using` names another connection than
+                the request's session. Litestar answers it as a 500.
         """
         self.resource = resource
+        self.require_session = require_session
+        self.using = using
         read = resource.read
         key = resource.model.__ferro_pk__
         key_type = read.model_fields[key].annotation
@@ -506,13 +535,14 @@ class LitestarRouter(Router):
                 resource.filter_columns, request.query_params, parsed
             )
             return await _in_route(
+                self,
                 lambda: resource.page(
                     {},
                     sort=values["sort"],
                     filters=filters,
                     limit=values["limit"],
                     after=values["after"],
-                )
+                ),
             )
 
         columns = resource.model.model_fields
@@ -540,7 +570,7 @@ class LitestarRouter(Router):
         )
 
         async def one(**path: Any) -> Any:
-            return await _in_route(lambda: resource.get({}, path[key]))
+            return await _in_route(self, lambda: resource.get({}, path[key]))
 
         # The path parameter is named after the primary key, typed as the read DTO types it.
         with_parameters(one, {key: Annotated[key_type, Parameter()]}, read)
