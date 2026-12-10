@@ -160,21 +160,30 @@ def _documented_routes(app: FastAPI) -> list[APIRoute]:
     """The routes and webhooks FastAPI writes into the OpenAPI document, an included router's too."""
     return [
         route
-        for route in _api_routes((*app.routes, *app.webhooks.routes))
+        for route in _api_routes(
+            (*app.routes, *app.webhooks.routes), documented_only=True
+        )
         if route.include_in_schema
     ]
 
 
-def _api_routes(routes: Iterable[BaseRoute]) -> Iterator[APIRoute]:
+def _api_routes(
+    routes: Iterable[BaseRoute], *, documented_only: bool = False
+) -> Iterator[APIRoute]:
     """Every `APIRoute` among `routes`, an included router's included, nested ones too.
 
     FastAPI 0.165 keeps an included router as one entry holding the router,
-    where 0.128 copied its routes into the app.
+    where 0.128 copied its routes into the app. `documented_only` skips a
+    router included with `include_in_schema=False`, whose routes keep their
+    own flag; 0.128 set that flag on each copied route instead.
     """
     for route in routes:
         included = getattr(route, "original_router", None)
         if included is not None:
-            yield from _api_routes(included.routes)
+            context = getattr(route, "include_context", None)
+            if documented_only and not getattr(context, "include_in_schema", True):
+                continue
+            yield from _api_routes(included.routes, documented_only=documented_only)
         elif isinstance(route, APIRoute):
             yield route
 
