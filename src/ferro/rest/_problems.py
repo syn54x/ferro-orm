@@ -118,7 +118,11 @@ class Problem(Exception):
 
 
 def problem_for(
-    error: Exception, *, model: type[Any] | None = None, field: str | None = None
+    error: Exception,
+    *,
+    model: type[Any] | None = None,
+    field: str | None = None,
+    from_delete: bool = False,
 ) -> Problem | None:
     """Return the problem a Ferro error answers as, or `None`.
 
@@ -133,7 +137,10 @@ def problem_for(
 
     The body names the field the error is about, when the database names
     exactly one column of `model`'s own table, and never the constraint,
-    the table or a value. See the
+    the table or a value. A foreign-key error a delete raised means another
+    row still points at the deleted one, so pass `from_delete=True` for it
+    and the body names no field: the error alone cannot tell, when the
+    model points at its own table. See the
     [conflict](../reference/problems/conflict.md) and
     [invalid-value](../reference/problems/invalid-value.md) pages.
 
@@ -144,6 +151,9 @@ def problem_for(
         field: The foreign-key field a foreign-key error is about, for a
             database that does not name it, as SQLite does not. Defaults to
             `None`.
+        from_delete: Whether a delete raised the error. Defaults to
+            `False`, an insert or an update, whose foreign-key error is a
+            key naming a row that does not exist.
 
     Returns:
         The problem to answer with, or `None` for an error that is not one.
@@ -177,6 +187,8 @@ def problem_for(
         )
         return _conflict(detail, found)
     if isinstance(error, ForeignKeyViolationError):
+        if from_delete:
+            return _conflict(NO_REFERENCE)
         found = None if model is None else field or _key_field(error, model)
         target = None if model is None or found is None else _key_target(model, found)
         if found is None or target is None:

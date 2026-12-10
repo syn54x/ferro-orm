@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient as FastAPIClient
 from litestar import Litestar
 from litestar.middleware import ASGIMiddleware
@@ -106,6 +106,19 @@ class Article(Model):
         return title
 
 
+class Node(Model):
+    """A model whose key points at its own table, so a blocked delete names its own constraint."""
+
+    __ferro_table__ = "writes_node"
+    __ferro_dtos__ = {"NodeCard": Read(lambda node: (node.id, node.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    parent_id: int | None = Field(
+        default=None, foreign_key="Node", on_delete="RESTRICT"
+    )
+
+
 AuthorCard = Author.dtos()["AuthorCard"]
 ArticleCard = Article.dtos()["ArticleCard"]
 
@@ -155,6 +168,7 @@ def _articles(**options: Any) -> Resource[Any]:
 
 articles = _articles()
 authors = Resource(Author, read=AuthorCard, routes=("page", "get", "delete"))
+nodes = Resource(Node, read=Node.dtos()["NodeCard"], routes=("page", "get", "delete"))
 
 
 def _conflict(detail: str, field: str | None = None) -> dict[str, Any]:
@@ -313,6 +327,9 @@ async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databas
     async with engines.session():
         await Box.create(label="first", a=1, b=2)
         await Crate.create(box_id=1)
+        root = await Node.create(name="root")
+        await Node.create(name="leaf", parent_id=root.id)
+        self_blocked = await _raised(Node.where(lambda node: node.id == root.id).delete())
         errors = {
             "unique": (Box, await _raised(Box.create(label="first", a=5, b=6))),
             "composite unique": (Box, await _raised(Box.create(label="x", a=1, b=2))),
@@ -358,6 +375,12 @@ async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databas
     assert dangling_with_field.body() == _conflict(
         "The box_id names a Box that does not exist.", "box_id"
     )
+    # A delete's foreign-key error means another row still points here, which
+    # the error alone cannot tell when the model points at its own table.
+    for model, error in (errors["blocked delete"], (Node, self_blocked)):
+        deleted = problem_for(error, model=model, from_delete=True)
+        assert deleted is not None
+        assert deleted.body() == _conflict(no_reference)
     # Postgres names the refused key's constraint; SQLite names nothing, so
     # a create finds the dangling key itself and passes it as field=.
     dangling = (
@@ -393,52 +416,70 @@ async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databas
 
 
 @pytest.mark.parametrize(
-    ("options", "named"),
+    ("options", "named", "fix"),
     [
         (
             {"create": ArticleOwned},
-            ["ArticleOwned", "owner_id", "server_values="],
+            ["ArticleOwned", "owner_id", "'user_id'"],
+            "Fix it: leave owner_id out of ArticleOwned, or out of server_values= "
+            "or scope=, whichever fills it.",
         ),
         (
             {"create": ArticleTenanted},
-            ["ArticleTenanted", "tenant_id", "scope="],
+            ["ArticleTenanted", "tenant_id", "'tenant_id'"],
+            "Fix it: leave tenant_id out of ArticleTenanted, or out of "
+            "server_values= or scope=, whichever fills it.",
         ),
         (
             {"create": None, "server_values": {"nope": "user_id"}},
-            ["nope", "slug", "owner_id"],
+            ["nope", "not a column of Article"],
+            "Map one of its columns to the context key instead: id, title, slug, "
+            "tenant_id, owner_id, published and author_id.",
         ),
         (
             {"create": None, "server_values": {"tenant_id": "tenant"}},
-            ["tenant_id", "scope=", "server_values="],
+            ["tenant_id", "scope= already fills"],
+            "Fix it: leave tenant_id out of server_values=.",
         ),
         (
             {"routes": ("page", "list")},
-            ["list", "page", "get", "create", "update", "delete"],
+            ["'list'"],
+            "Fix it: name only 'page', 'get', 'create', 'update' and 'delete'.",
         ),
         (
             {"create": None, "routes": ("page", "create")},
-            ["create", "create="],
+            ["'create'", "no write DTO"],
+            "Fix it: pass create=, a class declared on ModelInput[Article], or drop "
+            "'create' from routes=.",
         ),
         (
             {"create": ArticleEdit},
-            ["ArticleEdit", "update DTO", "ModelInput[Article]"],
+            ["ArticleEdit", "update DTO"],
+            "Fix it: pass a write DTO of Article, one it declares (none) or a class "
+            "declared on ModelInput[Article].",
         ),
         (
             {"create": Author.dtos()["AuthorCreate"]},
-            ["AuthorCreate", "Author", "ModelInput[Article]"],
+            ["AuthorCreate", "write DTO of Author"],
+            "Fix it: pass a write DTO of Article, one it declares (none) or a class "
+            "declared on ModelInput[Article].",
         ),
         (
             {"create": ArticleCard},
-            ["ArticleCard", "ModelInput[Article]"],
+            ["ArticleCard", "read DTO"],
+            "Fix it: pass a write DTO of Article, one it declares (none) or a class "
+            "declared on ModelInput[Article].",
         ),
     ],
 )
-def test_a_resource_refuses_when_built_naming_the_fix(options, named):
+def test_a_resource_refuses_when_built_naming_the_fix(options, named, fix):
     with pytest.raises(TypeError) as refused:
         _articles(**options)
+    message = str(refused.value)
     for name in named:
-        assert name in str(refused.value), str(refused.value)
-    assert "Fix it" in str(refused.value) or ":" in str(refused.value)
+        assert name in message, message
+    # The fix is the message's last sentence, word for word.
+    assert message.endswith(fix), message
 
 
 def test_the_one_server_filled_check_names_the_column_and_both_fixes():
@@ -577,21 +618,32 @@ async def test_a_delete_of_a_row_another_scope_hides_is_404_and_keeps_the_row(
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-async def test_a_delete_another_rows_key_blocks_is_409_with_no_field(db_url, framework):
+# Postgres names the constraint of the table that points here: another table's,
+# or, for a model that points at itself, one of the model's own.
+@pytest.mark.parametrize("pointing", ["another table", "its own table"])
+async def test_a_delete_another_rows_key_blocks_is_409_with_no_field(
+    db_url, framework, pointing
+):
     await _seed(db_url)
     async with engines.session():
-        await Article.create(
-            title="Kept", slug="kept", tenant_id=7, owner_id=3, author_id=1
-        )
-    with _errors_logged() as logged, _client(framework, authors, "/authors") as client:
-        refused = client.delete("/authors/1")
+        if pointing == "another table":
+            await Article.create(
+                title="Kept", slug="kept", tenant_id=7, owner_id=3, author_id=1
+            )
+            model, resource, path = Author, authors, "/authors"
+        else:
+            root = await Node.create(name="root")
+            await Node.create(name="leaf", parent_id=root.id)
+            model, resource, path = Node, nodes, "/nodes"
+    with _errors_logged() as logged, _client(framework, resource, path) as client:
+        refused = client.delete(f"{path}/1")
     assert _answer(refused) == (
         409,
         PROBLEM,
         _conflict("This change would leave a reference to a row that does not exist."),
     )
     async with engines.session():
-        assert await Author.select().count() == 1
+        assert (await model.get(1)).id == 1
     assert logged == []
 
 
@@ -801,3 +853,21 @@ def test_each_apps_document_lists_the_write_routes_answers():
     assert validation["application/json"]["schema"] == {
         "$ref": "#/components/schemas/HTTPValidationError"
     }
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["included", "nested"])
+def test_a_router_the_app_includes_out_of_its_schema_is_left_out_of_the_document(
+    nested,
+):
+    app = FastAPI()
+    served = FastAPIRouter(articles, prefix="/articles", context=tenant_context)
+    if nested:
+        outer = APIRouter()
+        outer.include_router(served)
+        app.include_router(outer, include_in_schema=False)
+    else:
+        app.include_router(served, include_in_schema=False)
+    install(app)
+    document = FastAPIClient(app).get("/openapi.json").json()
+    assert document["paths"] == {}
+    assert "ArticleDraft" not in document.get("components", {}).get("schemas", {})

@@ -852,7 +852,7 @@ class Resource(Generic[R]):
             async with transaction():
                 deleted = await reachable.where(_field_eq(self._key, pk)).delete()
         except FerroError as error:
-            problem = problem_for(error, model=self.model)
+            problem = problem_for(error, model=self.model, from_delete=True)
             if problem is None:
                 raise
             raise problem from error

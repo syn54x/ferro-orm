@@ -46,6 +46,6 @@ The body is sent as `application/problem+json`, the same on FastAPI and Litestar
 - `POST` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the new row repeats a unique value or its foreign key names a row that does not exist.
 - `DELETE /{<primary key>}` on either router, when another row's foreign key still names the row and does not let it go.
 - [`Resource.create`][ferro.rest.Resource.create] and [`Resource.delete`][ferro.rest.Resource.delete] raise it as a [`Problem`][ferro.rest.Problem], so a route you write that calls them answers the same body.
-- [`problem_for`][ferro.rest.problem_for] maps a `UniqueViolationError` or a `ForeignKeyViolationError` to it.
+- [`problem_for`][ferro.rest.problem_for] maps a `UniqueViolationError` or a `ForeignKeyViolationError` to it. Pass `from_delete=True` for a foreign-key error your own delete raised, as `Resource.delete` does.
 
-`field` is set only when the conflict is about exactly one field of the model written to, and the body never names the constraint, the table or a value. A unique value across several fields, and a blocked delete, name no field. The write is rolled back, so nothing is saved.
+`field` is set only when the conflict is about exactly one field of the model written to, and the body never names the constraint, the table or a value. A unique value across several fields, and a blocked delete, name no field: a delete's foreign-key error means another row still points at the deleted one, even when that row is of the same model. The write is rolled back, so nothing is saved.

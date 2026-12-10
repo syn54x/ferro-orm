@@ -394,7 +394,7 @@ Every error Ferro answers is an RFC 9457 problem body sent as `application/probl
 
 The problem bodies need `install(app)` on FastAPI or `FerroPlugin()` on Litestar. Without the registration, a missing row is a 500: FastAPI raises an error naming `ferro.rest.fastapi.install(app)`, and Litestar logs one at `ERROR` on the `ferro.rest` logger naming `Litestar(..., plugins=[FerroPlugin()])`.
 
-A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Problem], or call the resource's `page`, `get`, `create` and `delete` methods, which the routers call too. [`problem_for`][ferro.rest.problem_for] turns an error your own write raised into the same body.
+A route you write can raise the same bodies: raise a [`Problem`][ferro.rest.Problem], or call the resource's `page`, `get`, `create` and `delete` methods, which the routers call too. [`problem_for`][ferro.rest.problem_for] turns an error your own write raised into the same body; pass it `from_delete=True` for an error your own delete raised.
 
 ## Sessions
 
