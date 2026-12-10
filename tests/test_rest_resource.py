@@ -18,6 +18,8 @@ from uuid import UUID
 import pytest
 
 import ferro
+from pydantic import SecretStr
+
 from ferro import Field, Model, ModelReader, Read
 from ferro.rest import Page, Problem, Resource
 from ferro.rest._page import decode_page_cursor, encode_page_cursor
@@ -256,3 +258,87 @@ async def test_a_cursor_resumes_a_sort_by_any_column_type(db_url, column, descen
     expected = EXPECTED.get(sort, EXPECTED[column][::-1])
     assert [row.id for row in whole.items] == expected
     assert walked == expected
+
+
+def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
+    class Article(Model):
+        __ferro_table__ = "resource_refused_article"
+        __ferro_dtos__ = {
+            "ArticleCard": Read(
+                lambda article: (article.id, article.title, article.likes)
+            )
+        }
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        body: str
+        likes: int
+        limit: int
+        token: SecretStr
+
+    card = Article.dtos()["ArticleCard"]
+    refused = {}
+    for name, options in {
+        "unlisted sort": {"sorts": lambda article: (article.body,)},
+        "secret filter": {"filters": lambda article: (article.token,)},
+        "list parameter filter": {"filters": lambda article: (article.limit,)},
+        "bare sort": {"sorts": lambda article: article.likes},
+    }.items():
+        with pytest.raises(TypeError) as error:
+            Resource(Article, read=card, **options)
+        refused[name] = str(error.value)
+
+    assert "list article.body in ArticleCard's Read lambda" in refused["unlisted sort"]
+    assert "drop article.body from sorts=" in refused["unlisted sort"]
+    assert "a secret column" in refused["secret filter"]
+    assert "drop article.token from filters=" in refused["secret filter"]
+    assert "drop article.limit from filters=" in refused["list parameter filter"]
+    assert "return a tuple of columns" in refused["bare sort"]
+    allowed = Resource(
+        Article,
+        read=card,
+        filters=lambda article: (article.body, article.likes),
+        sorts=lambda article: (article.likes,),
+    )
+    assert allowed.filter_columns == ("body", "likes")
+    assert allowed.sort_columns == ("likes",)
+    plain = Resource(Article, read=card)
+    assert (plain.filter_columns, plain.sort_columns) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_page_refuses_a_filter_or_sort_it_does_not_take_before_any_fetch(
+    db_url, statement_records
+):
+    await _three_articles(db_url)
+    articles = Resource(
+        Article,
+        read=ArticleCard,
+        filters=lambda article: (article.title,),
+        sorts=lambda article: (article.published_at,),
+    )
+    statement_records.clear()
+    async with ferro.engines.session():
+        with pytest.raises(Problem) as unknown:
+            await articles.page({}, filters={"nope": 1})
+        with pytest.raises(Problem) as unsorted:
+            await articles.page({}, sort="nope")
+    assert unknown.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
+        "title": "Unknown query parameter",
+        "status": 422,
+        "detail": (
+            "The query parameter nope is not one this list reads; it reads title, "
+            "sort, limit and after."
+        ),
+    }
+    assert unsorted.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/invalid-sort/",
+        "title": "Invalid sort",
+        "status": 422,
+        "detail": (
+            "The sort= column nope is not one this list sorts by; it sorts by "
+            "published_at and id."
+        ),
+    }
+    assert [r for r in statement_records if r.operation == "fetch"] == []

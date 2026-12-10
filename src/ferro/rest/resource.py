@@ -339,7 +339,9 @@ class Resource(Generic[R]):
                 query = query.where(_field_eq(name, value))
         for item in order:
             descending = item.startswith("-")
-            query = query.order_by(item.removeprefix("-"), "desc" if descending else "asc")
+            query = query.order_by(
+                item.removeprefix("-"), "desc" if descending else "asc"
+            )
         if after is not None:
             query = query.after(decode_page_cursor(after, sort=order, reader=self.read))
         # One row past the page says whether a next page exists.

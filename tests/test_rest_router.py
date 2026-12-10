@@ -769,7 +769,39 @@ async def test_a_filter_on_a_column_litestar_reserves_the_name_of_reads_its_para
         on_fastapi = client.get("/orders", params=params).json()
     with LitestarClient(app=litestar_app) as client:
         on_litestar = client.get("/orders", params=params).json()
-    assert on_fastapi == on_litestar == {
-        "items": [{"id": 1, "state": "open"}],
-        "next_cursor": None,
+    assert (
+        on_fastapi
+        == on_litestar
+        == {
+            "items": [{"id": 1, "state": "open"}],
+            "next_cursor": None,
+        }
+    )
+
+
+def test_each_apps_document_lists_the_lists_sort_and_filters_as_query_parameters():
+    fastapi_app = FastAPI()
+    fastapi_app.include_router(FastAPIRouter(ranked, prefix="/articles"))
+    install(fastapi_app)
+    litestar_app = Litestar(
+        [LitestarRouter(ranked, path="/articles")], plugins=[FerroPlugin()]
+    )
+    documents = {
+        "fastapi": fastapi_app.openapi(),
+        "litestar": litestar_app.openapi_schema.to_schema(),
     }
+    for framework, document in documents.items():
+        parameters = {
+            parameter["name"]: parameter
+            for parameter in document["paths"]["/articles"]["get"]["parameters"]
+        }
+        assert {"sort", "status", "author_id"} <= set(parameters), framework
+        for name in ("sort", "status", "author_id"):
+            assert parameters[name]["in"] == "query", framework
+            assert not parameters[name].get("required", False), framework
+        schema = parameters["author_id"]["schema"]
+        types = [schema.get("type")] + [
+            option.get("type")
+            for option in schema.get("anyOf", schema.get("oneOf", []))
+        ]
+        assert "integer" in types, (framework, schema)
