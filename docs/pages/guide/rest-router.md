@@ -312,7 +312,7 @@ If your app opens a session around every request, for its row security settings 
     )
     ```
 
-Every request to `/articles` now runs in the session the app opened. Drop the dependency or the middleware and each request is refused with a `RuntimeError` before any statement is sent, naming the [Web framework middleware](row-level-security.md#web-framework-middleware) recipe. The refusal is a setup mistake rather than a bad request, so it is a server error and not a problem body: FastAPI's `TestClient` raises it, and both frameworks answer a deployed client with a 500.
+Every request to `/articles` now runs in the session the app opened. Drop the dependency or the middleware and each request is refused with a `RuntimeError` before any statement is sent, naming the [Web framework middleware](row-level-security.md#web-framework-middleware) recipe. The refusal is a setup mistake rather than a bad request, so it is a server error and not a problem body: FastAPI's `TestClient` raises it, both frameworks answer a deployed client with a 500, and Litestar, which logs a 500 only in debug mode, gets the refusal logged at `ERROR` on the `ferro.rest` logger.
 
 ### Serving from another connection
 
