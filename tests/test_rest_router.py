@@ -26,7 +26,7 @@ from ferro.rest.litestar import FerroPlugin
 
 pytestmark = pytest.mark.backend_matrix
 
-LOCK = False
+LOCK = True
 
 
 class ProtoSlot(Model):
