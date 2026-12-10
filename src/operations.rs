@@ -259,12 +259,12 @@ fn tx_remove(session_id: Option<&str>, tx_id: &str) -> PyResult<Option<Transacti
     Ok(TRANSACTION_REGISTRY.remove(tx_id).map(|(_, handle)| handle))
 }
 
-/// The only QueryIR version this build accepts (#269 through #395).
+/// The only QueryIR version this build accepts (#269 through #1147).
 ///
 /// Python and Rust ship in one wheel, so there is exactly one supported version at any
 /// time — no negotiation, no fallback. A mismatch can only mean a mixed build (a stale
 /// `.so` next to a rebuilt Python package, or vice versa).
-const SUPPORTED_QUERY_IR_VERSION: u32 = 15;
+const SUPPORTED_QUERY_IR_VERSION: u32 = 16;
 
 /// Envelope shell used only to read `ir_kind`/`ir_version` before committing to a strict
 /// [`QueryIrPayload`] parse. `payload` is deliberately raw JSON: a real earlier-version
@@ -6948,7 +6948,7 @@ mod mutation_pagination_guard_tests {
     fn envelope_without_pagination_keys() -> String {
         serde_json::json!({
             "ir_kind": "query",
-            "ir_version": 15,
+            "ir_version": 16,
             "payload": {
                 "set": [],
                 "model_name": "Widget",
@@ -7136,10 +7136,10 @@ mod mutation_pagination_guard_tests {
 mod query_ir_version_gate_tests {
     use super::query_plan_from_ir_json;
 
-    fn v15_envelope() -> serde_json::Value {
+    fn v16_envelope() -> serde_json::Value {
         serde_json::json!({
             "ir_kind": "query",
-            "ir_version": 15,
+            "ir_version": 16,
             "payload": {
                 "set": [],
                 "model_name": "Widget",
@@ -7155,9 +7155,9 @@ mod query_ir_version_gate_tests {
     }
 
     /// Assert a rejected envelope's message names the received version, this
-    /// build's supported version (15), and the one-wheel fix — the actionable
+    /// build's supported version (16), and the one-wheel fix — the actionable
     /// shape pinned since the v1-at-v2 bump (#269), re-pinned at v3 (#278),
-    /// v4 (#285), v5 (#292), v6 (#310), v7 (#314), v8 (#376), v9 (#377), v10 (#378), v11 (#379), v12 (#392), v13 (#393), v14 (#395), and v15 (#1099).
+    /// v4 (#285), v5 (#292), v6 (#310), v7 (#314), v8 (#376), v9 (#377), v10 (#378), v11 (#379), v12 (#392), v13 (#393), v14 (#395), v15 (#1099), and v16 (#1147).
     fn assert_actionable_version_rejection(err: pyo3::PyErr, received: char) {
         pyo3::Python::attach(|py| {
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
@@ -7168,7 +7168,7 @@ mod query_ir_version_gate_tests {
             "message should name the received version: {msg}"
         );
         assert!(
-            msg.contains("15"),
+            msg.contains("16"),
             "message should name the supported version: {msg}"
         );
         assert!(
@@ -7182,21 +7182,21 @@ mod query_ir_version_gate_tests {
     }
 
     #[test]
-    fn accepts_version_15() {
-        query_plan_from_ir_json(&v15_envelope().to_string())
-            .expect("a well-formed v15 envelope must be accepted");
+    fn accepts_version_16() {
+        query_plan_from_ir_json(&v16_envelope().to_string())
+            .expect("a well-formed v16 envelope must be accepted");
     }
 
     #[test]
     fn rejects_v8_payload_without_set_section() {
-        let mut envelope = v15_envelope();
+        let mut envelope = v16_envelope();
         envelope["payload"]
             .as_object_mut()
             .expect("payload object")
             .remove("set");
 
         let err = query_plan_from_ir_json(&envelope.to_string())
-            .expect_err("a v15 payload without its required SET section must be rejected");
+            .expect_err("a v16 payload without its required SET section must be rejected");
         assert!(
             err.to_string().contains("set"),
             "must name the missing section: {err}"
@@ -7205,7 +7205,7 @@ mod query_ir_version_gate_tests {
 
     #[test]
     fn rejects_v7_envelope_with_actionable_message() {
-        let mut envelope = v15_envelope();
+        let mut envelope = v16_envelope();
         envelope["ir_version"] = serde_json::json!(7);
         envelope["payload"]
             .as_object_mut()
@@ -7218,19 +7218,19 @@ mod query_ir_version_gate_tests {
     }
 
     #[test]
-    fn rejects_v15_envelope_with_actionable_message() {
-        let mut envelope = v15_envelope();
-        envelope["ir_version"] = serde_json::json!(14);
+    fn rejects_v16_envelope_with_actionable_message() {
+        let mut envelope = v16_envelope();
+        envelope["ir_version"] = serde_json::json!(15);
 
         let err = query_plan_from_ir_json(&envelope.to_string())
-            .expect_err("a v14 envelope must be rejected before payload parsing");
+            .expect_err("a v15 envelope must be rejected before payload parsing");
         let msg = err.to_string();
         assert!(
-            msg.contains("14"),
+            msg.contains("15"),
             "message should name the received version: {msg}"
         );
         assert!(
-            msg.contains("15"),
+            msg.contains("16"),
             "message should name the supported version: {msg}"
         );
         assert!(
@@ -7241,14 +7241,14 @@ mod query_ir_version_gate_tests {
 
     #[test]
     fn rejects_unsupported_future_version() {
-        let mut envelope = v15_envelope();
-        envelope["ir_version"] = serde_json::json!(16);
+        let mut envelope = v16_envelope();
+        envelope["ir_version"] = serde_json::json!(17);
 
         let err = query_plan_from_ir_json(&envelope.to_string())
             .expect_err("an unsupported future version must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("16"),
+            msg.contains("17"),
             "message should name the received version: {msg}"
         );
     }
@@ -7257,7 +7257,7 @@ mod query_ir_version_gate_tests {
     /// naming the bad kind and the supported ones (#278).
     #[test]
     fn rejects_unknown_materialization_kind() {
-        let mut envelope = v15_envelope();
+        let mut envelope = v16_envelope();
         envelope["payload"]["materialization"] = serde_json::json!({"kind": "row_dicts"});
 
         let err = query_plan_from_ir_json(&envelope.to_string())
@@ -7274,7 +7274,7 @@ mod query_ir_version_gate_tests {
     /// the plan travels with the query as data (ADR-0007), never defaulted.
     #[test]
     fn rejects_v8_payload_missing_materialization() {
-        let mut envelope = v15_envelope();
+        let mut envelope = v16_envelope();
         envelope["payload"]
             .as_object_mut()
             .unwrap()
@@ -7301,7 +7301,7 @@ mod materialization_walker_gate_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Widget",
@@ -7394,7 +7394,7 @@ mod record_select_list_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -7965,7 +7965,7 @@ mod instances_select_list_tests {
         let mut plan = query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -8151,7 +8151,7 @@ mod mutation_qualification_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Widget",
@@ -8238,7 +8238,7 @@ mod select_join_render_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",
@@ -8345,7 +8345,7 @@ mod select_join_render_tests {
         query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": model_name,
@@ -8368,7 +8368,7 @@ mod select_join_render_tests {
         let plan = query_plan_from_ir_json(
             &serde_json::json!({
                 "ir_kind": "query",
-                "ir_version": 15,
+                "ir_version": 16,
                 "payload": {
                     "set": [],
                     "model_name": "Transaction",

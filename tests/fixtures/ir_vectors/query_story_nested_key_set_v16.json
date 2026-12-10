@@ -1,0 +1,80 @@
+{
+  "vector_name": "query_story_nested_key_set_v16",
+  "domain": "query",
+  "expect_valid": true,
+  "ir": {
+    "ir_kind": "query",
+    "ir_version": 16,
+    "payload": {
+      "model_name": "Story",
+      "where": [
+        {
+          "node_kind": "leaf",
+          "column": "title",
+          "operator": "!=",
+          "value": {
+            "kind": "string",
+            "value": ""
+          },
+          "path": []
+        }
+      ],
+      "set": [],
+      "order_by": [
+        {
+          "column": "id",
+          "direction": "asc",
+          "path": [],
+          "nulls": "last"
+        }
+      ],
+      "limit": null,
+      "offset": null,
+      "m2m": null,
+      "joins": [
+        {
+          "join_type": "left",
+          "path": [
+            {
+              "relation": "author",
+              "from_column": "author_id",
+              "to_table": "author",
+              "to_column": "id"
+            }
+          ]
+        }
+      ],
+      "materialization": {
+        "kind": "record",
+        "fields": [
+          {
+            "name": "title",
+            "column": "title",
+            "path": []
+          },
+          {
+            "name": "0.key",
+            "column": "author_id",
+            "path": [],
+            "present": true
+          },
+          {
+            "name": "0",
+            "column": "id",
+            "path": [
+              "author"
+            ],
+            "present": true
+          },
+          {
+            "name": "0.0",
+            "column": "name",
+            "path": [
+              "author"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
