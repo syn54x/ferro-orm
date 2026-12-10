@@ -20,7 +20,7 @@ try:
         validation_error_definition,
         validation_error_response_definition,
     )
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, Response
     from fastapi.routing import APIRoute
     from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Receive, Scope, Send
@@ -464,27 +464,33 @@ async def _in_route(
 
 
 class FastAPIRouter(APIRouter):
-    """A FastAPI `APIRouter` that serves a resource's list and get.
+    """A FastAPI `APIRouter` that serves a resource's routes.
 
-    It serves `GET` at the router's root, a page of the resource's read DTO
-    rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
-    Every keyword is `APIRouter`'s own and means what FastAPI documents:
-    `prefix`, `tags` and `dependencies` apply to both routes, and Ferro
-    derives no path or tag from the model. The list takes one query
-    parameter per filter column of the resource, typed as the model types
-    it, `sort`, `limit` (1 to 100, default 50) and `after`, the page cursor
-    a previous page gave. Each route runs in the request's current session,
-    or opens its own on the connection `using=` names when none is open, and
-    opens no transaction.
+    It serves the routes the resource's `routes` names: `GET` at the
+    router's root (`page`), a page of the resource's read DTO rows as
+    [`Page`][ferro.rest.Page]; `GET /{<primary key>}` (`get`), one row;
+    `POST` at the root (`create`), its body the resource's `create` DTO,
+    answering 201 with the new row; and `DELETE /{<primary key>}`
+    (`delete`), answering 204. A method the resource does not serve is
+    FastAPI's own 405. Every keyword is `APIRouter`'s own and means what
+    FastAPI documents: `prefix`, `tags` and `dependencies` apply to every
+    route, and Ferro derives no path or tag from the model. The list takes
+    one query parameter per filter column of the resource, typed as the
+    model types it, `sort`, `limit` (1 to 100, default 50) and `after`, the
+    page cursor a previous page gave. Each route runs in the request's
+    current session, or opens its own on the connection `using=` names when
+    none is open. A read route opens no transaction; a write route runs in
+    one.
 
     `context=` is a function FastAPI resolves as a dependency, by its own
     parameters (`Depends`, `Header`, `Request`), returning the dict each
     route hands the resource, so a scoped resource reads the request's own
     rows. Access checks are the router's own `dependencies=`.
 
-    A missing row, a sort or query parameter the list does not take and a
-    cursor it did not give out are answered as problem bodies by
-    [`install`][ferro.rest.fastapi.install]; call it once on the app. The
+    A missing row, a sort or query parameter the list does not take, a
+    cursor it did not give out and a write's conflict are answered as
+    problem bodies by [`install`][ferro.rest.fastapi.install], and a body
+    the model refuses as FastAPI's own 422; call it once on the app. The
     [REST router guide](../guide/rest-router.md) shows a whole app.
 
     Examples:
@@ -523,7 +529,7 @@ class FastAPIRouter(APIRouter):
         using: str | None = None,
         **kwargs: Any,
     ) -> None:
-        """Build the router and its two routes.
+        """Build the router and the routes its resource serves.
 
         Args:
             resource: The resource to serve.
@@ -642,25 +648,89 @@ class FastAPIRouter(APIRouter):
             },
             Any,
         )
-        # The app's startup check finds the router, and its resource, from here.
-        page.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
-        get.__ferro_router__ = self  # ty: ignore[unresolved-attribute]
-        self.add_api_route(
-            "",
-            page,
-            methods=["GET"],
-            response_model=Page[read],
-            responses={
-                422: _validation_or_problem_response(
-                    "Validation Error, or a sort, query parameter or page cursor "
-                    "this list does not take",
-                )
+
+        async def create(**values: Any) -> Any:
+            return await _in_route(
+                values["request"],
+                self,
+                lambda: resource.create(
+                    values.get(CONTEXT_ARGUMENT, {}), values["body"]
+                ),
+            )
+
+        with_parameters(
+            create,
+            {"request": Request, **context_parameter, "body": resource.create_dto},
+            Any,
+        )
+
+        async def delete(**values: Any) -> None:
+            await _in_route(
+                values["request"],
+                self,
+                lambda: resource.delete(values.get(CONTEXT_ARGUMENT, {}), values[key]),
+            )
+
+        with_parameters(
+            delete,
+            {
+                "request": Request,
+                **context_parameter,
+                key: Annotated[key_type, Path()],
             },
+            None,
         )
-        self.add_api_route(
-            f"/{{{key}}}",
-            get,
-            methods=["GET"],
-            response_model=read,
-            responses={404: _problem_response("No row has this key")},
-        )
+        routes = resource.routes
+        # The app's startup check finds the router, and its resource, from here.
+        for endpoint in (page, get, create, delete):
+            setattr(endpoint, "__ferro_router__", self)
+        if "page" in routes:
+            self.add_api_route(
+                "",
+                page,
+                methods=["GET"],
+                response_model=Page[read],
+                responses={
+                    422: _validation_or_problem_response(
+                        "Validation Error, or a sort, query parameter or page "
+                        "cursor this list does not take",
+                    )
+                },
+            )
+        if "create" in routes:
+            self.add_api_route(
+                "",
+                create,
+                methods=["POST"],
+                status_code=201,
+                response_model=read,
+                responses={
+                    409: _problem_response(
+                        "Another row has a unique value, or a key names a row "
+                        "that does not exist"
+                    ),
+                    422: _validation_or_problem_response(
+                        "Validation Error, or a value the database refuses"
+                    ),
+                },
+            )
+        if "get" in routes:
+            self.add_api_route(
+                f"/{{{key}}}",
+                get,
+                methods=["GET"],
+                response_model=read,
+                responses={404: _problem_response("No row has this key")},
+            )
+        if "delete" in routes:
+            self.add_api_route(
+                f"/{{{key}}}",
+                delete,
+                methods=["DELETE"],
+                status_code=204,
+                response_class=Response,
+                responses={
+                    404: _problem_response("No row has this key"),
+                    409: _problem_response("Another row's key names this row"),
+                },
+            )
