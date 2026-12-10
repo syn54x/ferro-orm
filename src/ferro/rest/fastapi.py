@@ -479,8 +479,11 @@ class FastAPIRouter(APIRouter):
     router's root (`page`), a page of the resource's read DTO rows as
     [`Page`][ferro.rest.Page]; `GET /{<primary key>}` (`get`), one row;
     `POST` at the root (`create`), its body the resource's `create` DTO,
-    answering 201 with the new row; and `DELETE /{<primary key>}`
-    (`delete`), answering 204. A method the resource does not serve is
+    answering 201 with the new row; `PATCH /{<primary key>}` (`update`), its
+    body the resource's `update` DTO, answering the row it changed under a
+    row lock; and `DELETE /{<primary key>}` (`delete`), answering 204. On
+    SQLite, a transaction the app opens around a `PATCH` must be
+    `transaction(immediate=True)`. A method the resource does not serve is
     FastAPI's own 405. Every keyword is `APIRouter`'s own and means what
     FastAPI documents: `prefix`, `tags` and `dependencies` apply to every
     route, and Ferro derives no path or tag from the model. The list takes
@@ -673,6 +676,26 @@ class FastAPIRouter(APIRouter):
             Any,
         )
 
+        async def update(**values: Any) -> Any:
+            return await _in_route(
+                values["request"],
+                self,
+                lambda: resource.update(
+                    values.get(CONTEXT_ARGUMENT, {}), values[key], values["body"]
+                ),
+            )
+
+        with_parameters(
+            update,
+            {
+                "request": Request,
+                **context_parameter,
+                key: Annotated[key_type, Path()],
+                "body": resource.update_dto,
+            },
+            Any,
+        )
+
         async def delete(**values: Any) -> None:
             await _in_route(
                 values["request"],
@@ -691,7 +714,7 @@ class FastAPIRouter(APIRouter):
         )
         routes = resource.routes
         # The app's startup check finds the router, and its resource, from here.
-        for endpoint in (page, get, create, delete):
+        for endpoint in (page, get, create, update, delete):
             setattr(endpoint, "__ferro_router__", self)
         if "page" in routes:
             self.add_api_route(
@@ -730,6 +753,23 @@ class FastAPIRouter(APIRouter):
                 methods=["GET"],
                 response_model=read,
                 responses={404: _problem_response("No row has this key")},
+            )
+        if "update" in routes:
+            self.add_api_route(
+                f"/{{{key}}}",
+                update,
+                methods=["PATCH"],
+                response_model=read,
+                responses={
+                    404: _problem_response("No row has this key"),
+                    409: _problem_response(
+                        "Another row has a unique value, or a key names a row "
+                        "that does not exist"
+                    ),
+                    422: _validation_or_problem_response(
+                        "Validation Error, or a value the database refuses"
+                    ),
+                },
             )
         if "delete" in routes:
             self.add_api_route(

@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails
 
 try:
-    from litestar import Request, Response, Router, delete, get, post
+    from litestar import Request, Response, Router, delete, get, patch, post
     from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
@@ -496,8 +496,11 @@ class LitestarRouter(Router):
     router's path (`page`), a page of the resource's read DTO rows as
     [`Page`][ferro.rest.Page]; `GET /{<primary key>}` (`get`), one row;
     `POST` at the path (`create`), its body the resource's `create` DTO,
-    answering 201 with the new row; and `DELETE /{<primary key>}`
-    (`delete`), answering 204. A method the resource does not serve is
+    answering 201 with the new row; `PATCH /{<primary key>}` (`update`), its
+    body the resource's `update` DTO, answering the row it changed under a
+    row lock; and `DELETE /{<primary key>}` (`delete`), answering 204. On
+    SQLite, a transaction the app opens around a `PATCH` must be
+    `transaction(immediate=True)`. A method the resource does not serve is
     Litestar's own 405. Every keyword is `Router`'s own and means what
     Litestar documents: `path` and `guards` apply to every handler, and
     Ferro derives no path or tag from the model. The list takes one query
@@ -703,6 +706,24 @@ class LitestarRouter(Router):
             read,
         )
 
+        async def change(**values: Any) -> Any:
+            return await _in_route(
+                self,
+                lambda: resource.update(
+                    values[CONTEXT_ARGUMENT], values[key], values["data"]
+                ),
+            )
+
+        with_parameters(
+            change,
+            {
+                **context_parameter,
+                key: Annotated[key_type, Parameter()],
+                "data": Annotated[resource.update_dto, Body()],  # ty: ignore[invalid-type-form]
+            },
+            read,
+        )
+
         async def remove(**values: Any) -> None:
             await _in_route(
                 self, lambda: resource.delete(values[CONTEXT_ARGUMENT], values[key])
@@ -712,7 +733,7 @@ class LitestarRouter(Router):
             remove, {**context_parameter, key: Annotated[key_type, Parameter()]}, None
         )
         # The app's startup check finds the router, and its resource, from here.
-        for handler in (page, one, create, remove):
+        for handler in (page, one, create, change, remove):
             setattr(handler, "__ferro_router__", self)
         item = f"/{{{key}:{path_type}}}"
         served = {
@@ -738,6 +759,17 @@ class LitestarRouter(Router):
             "get": lambda: get(
                 item, responses={404: _problem_response("No row has this key")}
             )(one),
+            "update": lambda: patch(
+                item,
+                responses={
+                    404: _problem_response("No row has this key"),
+                    409: _problem_response(
+                        "Another row has a unique value, or a key names a row "
+                        "that does not exist"
+                    ),
+                    422: _problem_response("A value the database refuses"),
+                },
+            )(change),
             "delete": lambda: delete(
                 item,
                 status_code=204,
