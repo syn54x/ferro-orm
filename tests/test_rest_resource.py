@@ -1,0 +1,158 @@
+"""A resource serves one model's pages and rows, with no web framework in it.
+
+```python
+articles = Resource(Article, read=ArticleCard)
+first = await articles.page({}, limit=2)
+rest = await articles.page({}, limit=2, after=first.next_cursor)
+```
+
+A page is ordered by the primary key and carries a page cursor: the sort it
+was made under and its last row's position, which reads back typed through
+the read DTO's own fields.
+"""
+
+from datetime import UTC, datetime
+
+import pytest
+
+import ferro
+from ferro import Field, Model, ModelReader, Read
+from ferro.rest import Page, Problem, Resource
+from ferro.rest._page import decode_page_cursor, encode_page_cursor
+
+pytestmark = pytest.mark.backend_matrix
+
+
+class Author(Model):
+    __ferro_table__ = "resource_author"
+    __ferro_dtos__ = {"AuthorCard": Read(lambda author: (author.id, author.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+
+
+class Article(Model):
+    __ferro_table__ = "resource_article"
+    __ferro_dtos__ = {
+        "ArticleRead": Read(lambda article: (article.id, article.title)),
+        "ArticleTitle": Read(lambda article: (article.title,)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+    published_at: datetime
+
+
+class ArticleCard(ModelReader[Article]):
+    id: int
+    title: str
+    published_at: datetime
+
+
+INVALID_CURSOR = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
+    "title": "Invalid cursor",
+    "status": 422,
+    "detail": "The after= cursor is not one this list gave out.",
+}
+
+
+async def _three_articles(db_url: str) -> None:
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        for day, title in enumerate(["First", "Second", "Third"], start=1):
+            await Article.create(
+                title=title, published_at=datetime(2026, 3, day, tzinfo=UTC)
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_resource_pages_by_key_and_its_cursor_reads_back_typed(db_url):
+    await _three_articles(db_url)
+    articles = Resource(Article, read=ArticleCard)
+    async with ferro.engines.session():
+        first = await articles.page({}, limit=2)
+        rest = await articles.page({}, limit=2, after=first.next_cursor)
+
+    assert isinstance(first, Page)
+    assert [row.id for row in first.items] == [1, 2]
+    assert all(type(row) is ArticleCard for row in first.items)
+    assert isinstance(first.next_cursor, str)
+    assert [row.id for row in rest.items] == [3]
+    assert rest.next_cursor is None
+
+    assert first.next_cursor is not None
+    for token, sort in (
+        (first.next_cursor, ("-title", "id")),
+        ("not a cursor", ("id",)),
+    ):
+        with pytest.raises(Problem) as refused:
+            decode_page_cursor(token, sort=sort, reader=ArticleCard)
+        assert refused.value.status == 422
+        assert refused.value.body() == INVALID_CURSOR
+
+    sort = ("published_at", "id")
+    position = (datetime(2026, 3, 1, 15, 0, tzinfo=UTC), 2)
+    token = encode_page_cursor(sort, position)
+    read_back = decode_page_cursor(token, sort=sort, reader=ArticleCard)
+    assert read_back == position
+    assert type(read_back[0]) is datetime
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_every_row_has_no_next_cursor(db_url):
+    await _three_articles(db_url)
+    async with ferro.engines.session():
+        page = await Resource(Article, read=ArticleCard).page({})
+    assert [row.id for row in page.items] == [1, 2, 3]
+    assert page.next_cursor is None
+
+
+@pytest.mark.asyncio
+async def test_get_answers_the_row_or_raises_the_not_found_problem(db_url):
+    await _three_articles(db_url)
+    articles = Resource(Article, read=ArticleCard)
+    async with ferro.engines.session():
+        row = await articles.get({}, 2)
+        with pytest.raises(Problem) as missing:
+            await articles.get({}, 99)
+    assert (type(row), row.id, row.title) == (ArticleCard, 2, "Second")
+    assert missing.value.status == 404
+    assert missing.value.body() == {
+        "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+        "title": "Not found",
+        "status": 404,
+        "detail": "No Article has the id 99.",
+    }
+
+
+def test_a_read_dto_of_another_model_is_refused_naming_the_models_read_dtos():
+    author_card = Author.dtos()["AuthorCard"]
+    with pytest.raises(TypeError) as refused:
+        Resource(Article, read=author_card)
+    message = str(refused.value)
+    assert "AuthorCard is a read DTO of Author, not of Article" in message
+    assert "ArticleRead" in message and "ArticleTitle" in message
+
+
+def test_a_read_dto_without_the_primary_key_is_refused_naming_the_column():
+    with pytest.raises(TypeError) as refused:
+        Resource(Article, read=Article.dtos()["ArticleTitle"])
+    assert "add article.id to its Read lambda" in str(refused.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 101])
+async def test_a_limit_outside_1_to_100_is_refused_naming_the_range(limit):
+    with pytest.raises(ValueError, match="from 1 to 100"):
+        await Resource(Article, read=ArticleCard).page({}, limit=limit)
+
+
+def test_a_problem_body_lists_field_only_when_set():
+    plain = Problem("https://example.com/p", "Title", 400, "Detail.")
+    with_field = Problem(
+        "https://example.com/p", "Title", 400, "Detail.", field="title"
+    )
+    assert "field" not in plain.body()
+    assert with_field.body()["field"] == "title"
+    assert ferro.rest.problem_for(ValueError("other")) is None

@@ -1,4 +1,4 @@
-"""Register Ferro on a FastAPI app whose hand-written routes take model inputs.
+"""Serve a resource over FastAPI, and register Ferro on an app whose routes take model inputs.
 
 Install it with `pip install "ferro-orm[fastapi]"`, then call
 [`install`][ferro.rest.fastapi.install] once per app.
@@ -7,14 +7,15 @@ Install it with `pip install "ferro-orm[fastapi]"`, then call
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import threading
-from typing import Any, get_args
+from typing import Annotated, Any, get_args
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 try:
-    from fastapi import FastAPI, Request
+    from fastapi import APIRouter, FastAPI, Path, Query, Request
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
+    from fastapi.responses import JSONResponse
     from fastapi.routing import APIRoute
     from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Receive, Scope, Send
@@ -37,6 +38,11 @@ from ferro.rest._openapi import (
     owner_of_body,
     owner_of_class,
 )
+from ferro.rest._page import Page
+from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
+from ferro.rest._session import route_session
+from ferro.rest._signature import with_parameters
+from ferro.rest.resource import MAX_LIMIT, Resource
 
 
 def _model_input(annotation: Any) -> type[_ModelBody[Any]] | None:
@@ -216,9 +222,13 @@ def install(app: FastAPI) -> None:
     DTO's name and each definition nested in it as `<Name>-In`, and the app
     refuses to start when two different schemas claim one name.
 
+    It also answers every [`Problem`][ferro.rest.Problem] a route raises,
+    a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter]'s or your own, as
+    its status and its body, as `application/problem+json`.
+
     Call it once per app, last: after the app's lifespan and every exception
     handler. Without it, a model's refusal is a 500 whose error names this
-    call in its note.
+    call in its note, and a router's problem is a 500 whose error names it.
 
     Args:
         app: The FastAPI app.
@@ -284,6 +294,7 @@ def install(app: FastAPI) -> None:
         return await _answer_with(handler, request, refused)
 
     app.add_exception_handler(ValidationError, answer)
+    app.add_exception_handler(Problem, _answer_problem)
     inner = app.router.lifespan_context
     checked: list[bool] = []
     lock = threading.Lock()
@@ -313,3 +324,117 @@ def install(app: FastAPI) -> None:
 
     app.router.lifespan_context = lifespan
     app.add_middleware(_FirstRequestCheck, check=check)
+
+
+async def _answer_problem(request: Request, problem: Exception) -> JSONResponse:
+    """Answer a problem as its status and its body."""
+    assert isinstance(problem, Problem)
+    return JSONResponse(
+        problem.body(), status_code=problem.status, media_type=PROBLEM_JSON
+    )
+
+
+def _problem_response(description: str) -> dict[str, Any]:
+    """An OpenAPI response whose content is a problem body alone."""
+    schema = TypeAdapter(ProblemBody).json_schema()
+    return {"description": description, "content": {PROBLEM_JSON: {"schema": schema}}}
+
+
+async def _in_route(request: Request, answer: Callable[[], Awaitable[Any]]) -> Any:
+    """Run a route's answer in the request's session, refusing an unanswered problem."""
+    try:
+        async with route_session():
+            return await answer()
+    except Problem as problem:
+        if Problem not in request.app.exception_handlers:
+            raise RuntimeError(
+                f"A route answered a {problem.status} problem ({problem.detail}), "
+                "and this FastAPI app has no handler to answer it. Fix it: call "
+                "ferro.rest.fastapi.install(app) once, after the app's routers "
+                "are included."
+            ) from problem
+        raise
+
+
+class FastAPIRouter(APIRouter):
+    """A FastAPI `APIRouter` that serves a resource's list and get.
+
+    It serves `GET` at the router's root, a page of the resource's read DTO
+    rows as [`Page`][ferro.rest.Page], and `GET /{<primary key>}`, one row.
+    Every keyword is `APIRouter`'s own and means what FastAPI documents:
+    `prefix`, `tags` and `dependencies` apply to both routes, and Ferro
+    derives no path or tag from the model. The list takes `limit` (1 to 100,
+    default 50) and `after`, the page cursor a previous page gave. Each route
+    runs in the request's current session, or opens its own when none is
+    open, and opens no transaction.
+
+    A missing row and a cursor the list did not give out are answered as
+    problem bodies by [`install`][ferro.rest.fastapi.install]; call it once on
+    the app. The [REST router guide](../guide/rest-router.md) shows a whole
+    app.
+
+    Examples:
+        ```python {test=compile reason="needs a FastAPI app and a connected model"}
+        from fastapi import FastAPI
+
+        from ferro.rest import Resource
+        from ferro.rest.fastapi import FastAPIRouter, install
+
+        articles = Resource(Article, read=ArticleCard)
+
+        app = FastAPI()
+        app.include_router(FastAPIRouter(articles, prefix="/articles", tags=["articles"]))
+        install(app)
+        ```
+    """
+
+    resource: Resource[Any]
+    """The resource the router serves."""
+
+    def __init__(self, resource: Resource[Any], **kwargs: Any) -> None:
+        """Build the router and its two routes.
+
+        Args:
+            resource: The resource to serve.
+            **kwargs: `APIRouter`'s own keywords, passed to it unchanged.
+        """
+        super().__init__(**kwargs)
+        self.resource = resource
+        read = resource.read
+        key = resource.model.__ferro_pk__
+
+        async def page(
+            request: Request,
+            limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 50,
+            after: Annotated[str | None, Query()] = None,
+        ) -> Any:
+            return await _in_route(
+                request, lambda: resource.page({}, limit=limit, after=after)
+            )
+
+        async def get(**values: Any) -> Any:
+            return await _in_route(
+                values["request"], lambda: resource.get({}, values[key])
+            )
+
+        # The path parameter is named after the primary key, typed as the read DTO types it.
+        key_type = read.model_fields[key].annotation
+        with_parameters(
+            get, {"request": Request, key: Annotated[key_type, Path()]}, Any
+        )
+        self.add_api_route(
+            "",
+            page,
+            methods=["GET"],
+            response_model=Page[read],
+            responses={
+                422: _problem_response("The page cursor is not one this list gave out")
+            },
+        )
+        self.add_api_route(
+            f"/{{{key}}}",
+            get,
+            methods=["GET"],
+            response_model=read,
+            responses={404: _problem_response("No row has this key")},
+        )
