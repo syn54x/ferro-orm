@@ -456,7 +456,9 @@ class Resource(Generic[R]):
         self.server_values = _server_value_columns(model, server_values, self.scope)
         for dto in (create, update):
             if dto is not None:
-                Resource._refuse_server_filled(dto, {**self.scope, **self.server_values})
+                Resource._refuse_server_filled(
+                    dto, {**self.scope, **self.server_values}
+                )
         self.routes = _chosen_routes(model, routes, create, update)
         self.create_dto = create
         self.update_dto = update

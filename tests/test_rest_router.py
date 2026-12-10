@@ -1129,7 +1129,10 @@ async def test_a_patch_inside_the_apps_transaction_on_sqlite_needs_it_immediate(
                 client.patch("/articles/1", json=body)
         assert fix in str(refused.value)
     else:
-        with _logged() as records, _transaction_app(framework, immediate=False) as client:
+        with (
+            _logged() as records,
+            _transaction_app(framework, immediate=False) as client,
+        ):
             answered = client.patch("/articles/1", json=body)
         assert answered.status_code == 500
         [record] = records
