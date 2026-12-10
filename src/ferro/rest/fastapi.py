@@ -340,6 +340,22 @@ def _problem_response(description: str) -> dict[str, Any]:
     return {"description": description, "content": {PROBLEM_JSON: {"schema": schema}}}
 
 
+def _validation_or_problem_response(description: str) -> dict[str, Any]:
+    """A 422 whose content is a problem body or FastAPI's own validation body.
+
+    FastAPI documents its own 422 only on a route that declares none, so a
+    route whose 422 is also a problem body lists FastAPI's beside it, as
+    FastAPI writes it. The component it points at is in every document that
+    holds the router's routes: FastAPI adds it for the get route, whose path
+    parameter can fail validation and which declares no 422.
+    """
+    response = _problem_response(description)
+    response["content"]["application/json"] = {
+        "schema": {"$ref": f"{REF_PREFIX}HTTPValidationError"}
+    }
+    return response
+
+
 async def _in_route(request: Request, answer: Callable[[], Awaitable[Any]]) -> Any:
     """Run a route's answer in the request's session, refusing an unanswered problem."""
     try:
@@ -428,7 +444,9 @@ class FastAPIRouter(APIRouter):
             methods=["GET"],
             response_model=Page[read],
             responses={
-                422: _problem_response("The page cursor is not one this list gave out")
+                422: _validation_or_problem_response(
+                    "Validation Error, or the page cursor is not one this list gave out"
+                )
             },
         )
         self.add_api_route(
