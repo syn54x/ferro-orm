@@ -1923,9 +1923,8 @@ mod tests {
     fn query_nested_key_set_fixture_roundtrip() {
         // A nested reader over a nullable key (v16, #1147): the root row's
         // `present` key-set flag rides beside the joined row's.
-        let fixture = include_str!(
-            "../../../tests/fixtures/ir_vectors/query_story_nested_key_set_v16.json"
-        );
+        let fixture =
+            include_str!("../../../tests/fixtures/ir_vectors/query_story_nested_key_set_v16.json");
         let parsed: serde_json::Value =
             serde_json::from_str(fixture).expect("query nested key-set fixture must parse");
         let ir = parsed

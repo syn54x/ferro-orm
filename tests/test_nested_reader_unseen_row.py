@@ -43,6 +43,7 @@ def _models(*, policed: bool = False) -> Any:
 
     `policed` gives `User` a row policy: a session sees only its own user row.
     """
+
     class User(Model):
         __ferro_dtos__ = {"UserCard": Read(lambda user: (user.id, user.name))}
 
@@ -116,9 +117,9 @@ async def test_every_reader_read_refuses_a_key_whose_row_is_missing(db_url, tmp_
         "get_or_none": lambda: CommentRead.get_or_none(2),
         "all": lambda: CommentRead.all(),
         "where().all": lambda: CommentRead.where(lambda comment: comment.id >= 1).all(),
-        "where().first": lambda: (
-            CommentRead.where(lambda comment: comment.id == 2).first()
-        ),
+        "where().first": lambda: CommentRead.where(
+            lambda comment: comment.id == 2
+        ).first(),
     }
     async with ferro.engines.session():
         for name, read in reads.items():

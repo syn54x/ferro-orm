@@ -850,7 +850,7 @@ pub fn _verify_hydration_abi_for_test(cls: Bound<'_, PyAny>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{nested_position, NestedColumn};
+    use super::{NestedColumn, nested_position};
 
     #[test]
     fn a_nested_name_reads_as_its_positions_and_any_other_as_the_readers_own() {
