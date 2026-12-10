@@ -225,6 +225,61 @@ async def test_a_limit_out_of_range_is_the_frameworks_own_answer_and_reads_nothi
     assert _fetches(statement_records) == []
 
 
+def _dangling_references(document: dict[str, Any]) -> list[str]:
+    """Each `$ref` anywhere in the document that names no component schema."""
+    schemas = document.get("components", {}).get("schemas", {})
+    dangling: list[str] = []
+    stack: list[Any] = [document]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if (
+                isinstance(ref, str)
+                and ref.removeprefix("#/components/schemas/") not in schemas
+            ):
+                dangling.append(ref)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return dangling
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        {},
+        {"4XX": {"description": "Client error"}},
+        {"default": {"description": "Any"}},
+        {422: {"description": "Refused"}},
+    ],
+    ids=["none", "4XX", "default", "422"],
+)
+def test_every_reference_in_a_fastapi_routers_document_resolves(responses):
+    unregistered = _fastapi(registered=False, responses=responses).openapi()
+    assert _dangling_references(unregistered) == []
+    document = _fastapi(responses=responses).openapi()
+    assert _dangling_references(document) == []
+    content = document["paths"]["/articles"]["get"]["responses"]["422"]["content"]
+    assert content["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HTTPValidationError"
+    }
+
+
+def test_a_fastapi_routers_validation_components_are_fastapis_own():
+    control = FastAPI()
+
+    @control.get("/control")
+    async def with_a_query(limit: int = 50) -> None:
+        return None
+
+    own = control.openapi()["components"]["schemas"]
+    for responses in ({}, {"4XX": {"description": "Client error"}}):
+        schemas = _fastapi(responses=responses).openapi()["components"]["schemas"]
+        for name in ("HTTPValidationError", "ValidationError"):
+            assert schemas[name] == own[name]
+
+
 def test_a_fastapi_router_passes_its_keywords_through_and_documents_its_problems():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -422,6 +477,7 @@ class Color(enum.StrEnum):
     BLUE = "blue"
 
 
+@pytest.mark.backend_matrix
 @pytest.mark.asyncio
 async def test_a_litestar_router_serves_a_key_typed_as_a_subclass_of_a_path_type(
     db_url,
