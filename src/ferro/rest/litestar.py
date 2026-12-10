@@ -331,7 +331,15 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
             if app.openapi_config is not None:
                 app.openapi_schema.to_schema()
 
-        app_config.on_startup = [*app_config.on_startup, check_document]
+        def refuse_sqlite(app: Any) -> None:
+            """Prototype (#1152): after the app's own startup has connected."""
+            for route in app.routes:
+                for handler in getattr(route, "route_handlers", ()):
+                    served = getattr(handler.fn, "__ferro_resource__", None)
+                    if served is not None:
+                        served._refuse_sqlite()
+
+        app_config.on_startup = [*app_config.on_startup, check_document, refuse_sqlite]
         return app_config
 
 
@@ -390,4 +398,6 @@ class LitestarRouter(Router):
                 raise NotFoundException()
             return row
 
+        page.fn.__ferro_resource__ = resource
+        one.fn.__ferro_resource__ = resource
         super().__init__(route_handlers=[page, one], **kwargs)

@@ -10,6 +10,16 @@ class Resource:
         self.model, self.read = model, read
         self.sort = (model.__ferro_pk__,)
 
+    def _refuse_sqlite(self, using: str | None = None) -> None:
+        from ferro._core import connection_backend
+
+        if connection_backend(using) == "sqlite" and self.model.__ferro_rls__ is not None:
+            name = self.model.__name__
+            raise TypeError(
+                f"{name} declares row security, which SQLite does not apply, and its "
+                "resource has no scope. Declare scope= on the resource, or serve on Postgres."
+            )
+
     async def page(self, context: Any, *, limit: int = 50, cursor: str | None = None) -> Page[Any]:
         query = self.read._query()
         for key in self.sort:

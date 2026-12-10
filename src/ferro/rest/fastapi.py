@@ -202,6 +202,21 @@ def _document_input_bodies(app: FastAPI, document: dict[str, Any]) -> None:
         del schemas[name]
 
 
+def _served_resources(routes: Any) -> list[Any]:
+    """Prototype (#1152): each resource a FastAPIRouter serves, through included routers."""
+    found = []
+    for route in routes:
+        # FastAPI 0.165 keeps an included router as one entry holding the router.
+        included = getattr(route, "original_router", None)
+        if included is not None:
+            found.extend(_served_resources(included.routes))
+            continue
+        served = getattr(getattr(route, "endpoint", None), "__ferro_resource__", None)
+        if served is not None:
+            found.append(served)
+    return found
+
+
 def install(app: FastAPI) -> None:
     """Register Ferro on a FastAPI app whose routes take model inputs as bodies.
 
@@ -309,7 +324,26 @@ def install(app: FastAPI) -> None:
     async def lifespan(running: Any) -> AsyncIterator[Any]:
         check()
         async with inner(running) as state:
+            # Prototype (#1152): after the app's own startup has connected.
+            for served in _served_resources(app.routes):
+                served._refuse_sqlite()
             yield state
 
     app.router.lifespan_context = lifespan
     app.add_middleware(_FirstRequestCheck, check=check)
+
+
+from fastapi import APIRouter
+
+
+class FastAPIRouter(APIRouter):
+    """Prototype (#1152): an APIRouter that serves one resource's list."""
+
+    def __init__(self, resource: Any, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+
+        async def page() -> Any:
+            return await resource.page({})
+
+        page.__ferro_resource__ = resource  # ty: ignore[unresolved-attribute]
+        self.add_api_route("", page, methods=["GET"])
