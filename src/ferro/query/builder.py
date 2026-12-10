@@ -1829,14 +1829,23 @@ class ProjectedQuery(Query[T]):
         return new
 
     def _nesting(
-        self, index: int, relation: str, key: str, columns: tuple[str, ...]
+        self,
+        index: int,
+        relation: str,
+        key: str,
+        columns: tuple[str, ...],
+        *,
+        nullable_key: str | None = None,
     ) -> Self:
         """Clone the query to load a nested reader's row through a `LEFT JOIN`.
 
         Whether the joined row exists is projected as `index`, read as its
         key `IS NOT NULL` so the key's value is never selected unless the
         nested reader lists it, and each of the nested reader's
-        columns as `index.position`, its position in `columns`. These names
+        columns as `index.position`, its position in `columns`. A nullable
+        foreign key adds whether it is set as `index.key`, its own
+        `IS NOT NULL`, so hydration tells a null key from a set key that
+        found no row. These names
         are the SQL aliases, so none outgrows a Postgres identifier however
         long the relation and column names are, and none is a model field
         name, so neither collides with the query's own columns.
@@ -1847,14 +1856,31 @@ class ProjectedQuery(Query[T]):
             relation: The forward relation to join.
             key: The related model's primary key column.
             columns: The nested reader's columns.
+            nullable_key: The foreign-key column the relation reads, when it
+                allows `None`. Defaults to `None`, for a key that does not,
+                where whether the joined row exists decides alone.
 
         Returns:
             A new query that projects the nested row beside its own columns.
         """
         new = self._add_explicit_join(lambda row: getattr(row, relation), "left")
         path = (relation,)
+        key_set = (
+            ()
+            if nullable_key is None
+            else (
+                _ProjectedField(
+                    name=f"{index}.key",
+                    column=nullable_key,
+                    path=(),
+                    nested=True,
+                    present=True,
+                ),
+            )
+        )
         new._projection = (
             *self._projection,
+            *key_set,
             _ProjectedField(
                 name=str(index), column=key, path=path, nested=True, present=True
             ),
