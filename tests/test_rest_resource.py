@@ -283,6 +283,7 @@ def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
         "secret filter": {"filters": lambda article: (article.token,)},
         "list parameter filter": {"filters": lambda article: (article.limit,)},
         "bare sort": {"sorts": lambda article: article.likes},
+        "missing column": {"filters": lambda article: (article.liks,)},
     }.items():
         with pytest.raises(TypeError) as error:
             Resource(Article, read=card, **options)
@@ -294,6 +295,8 @@ def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
     assert "drop article.token from filters=" in refused["secret filter"]
     assert "drop article.limit from filters=" in refused["list parameter filter"]
     assert "return a tuple of columns" in refused["bare sort"]
+    assert "article.liks, which is not a column of Article" in refused["missing column"]
+    assert "list article.likes if you meant it" in refused["missing column"]
     allowed = Resource(
         Article,
         read=card,

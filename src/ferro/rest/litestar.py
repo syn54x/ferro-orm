@@ -444,9 +444,10 @@ class LitestarRouter(Router):
     none is open, and opens no transaction.
 
     A missing row, a sort or query parameter the list does not take and a
-    cursor it did not give out are answered as problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list
-    it once in the app's plugins. The
-    [REST router guide](../guide/rest-router.md) shows a whole app.
+    cursor it did not give out are answered as problem bodies by
+    [`FerroPlugin`][ferro.rest.litestar.FerroPlugin]; list it once in the
+    app's plugins. The [REST router guide](../guide/rest-router.md) shows a
+    whole app.
 
     Examples:
         ```python {test=compile reason="needs a Litestar app and a connected model"}

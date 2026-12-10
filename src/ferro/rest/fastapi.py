@@ -419,8 +419,8 @@ class FastAPIRouter(APIRouter):
 
     A missing row, a sort or query parameter the list does not take and a
     cursor it did not give out are answered as problem bodies by
-    [`install`][ferro.rest.fastapi.install]; call it once on the app. The [REST router guide](../guide/rest-router.md) shows a whole
-    app.
+    [`install`][ferro.rest.fastapi.install]; call it once on the app. The
+    [REST router guide](../guide/rest-router.md) shows a whole app.
 
     Examples:
         ```python {test=compile reason="needs a FastAPI app and a connected model"}
