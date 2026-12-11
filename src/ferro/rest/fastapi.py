@@ -14,6 +14,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 import copy
+import functools
 import threading
 from typing import Annotated, Any, get_args
 
@@ -792,7 +793,8 @@ class FastAPIRouter(APIRouter):
 
         async def page(**values: Any) -> Any:
             request = values["request"]
-            options = page_options(
+            options = functools.partial(
+                page_options,
                 resource,
                 filter_arguments,
                 request.query_params,
@@ -802,7 +804,7 @@ class FastAPIRouter(APIRouter):
             return await _in_route(
                 values["request"],
                 self,
-                lambda: resource.page(values.get(CONTEXT_ARGUMENT, {}), **options),
+                lambda: resource.page(values.get(CONTEXT_ARGUMENT, {}), **options()),
             )
 
         with_parameters(
@@ -1011,7 +1013,8 @@ class FastAPIRouter(APIRouter):
 
             async def page(**values: Any) -> Any:
                 request = values["request"]
-                options = page_options(
+                options = functools.partial(
+                    page_options,
                     resource,
                     filter_arguments,
                     request.query_params,
@@ -1022,7 +1025,7 @@ class FastAPIRouter(APIRouter):
                     values,
                     lambda pk: resource.page(
                         values.get(CHILD_CONTEXT_ARGUMENT, {}),
-                        **options,
+                        **options(),
                         **narrowed(pk),
                     ),
                 )

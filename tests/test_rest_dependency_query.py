@@ -441,10 +441,61 @@ async def test_a_query_parameter_a_check_reads_undeclared_is_refused_naming_the_
         "detail": (
             "The query parameter api_key is not one this list reads; it reads "
             "name, sort, limit and after. If a check of this route reads it, "
-            "declare it as a query parameter of a dependency: a list leaves the "
-            "query parameters its dependencies declare to them."
+            "declare it as a query parameter of a dependency the router's "
+            "context= function takes: a list leaves the query parameters its "
+            "dependencies declare to them."
         ),
     }
+
+
+# -- the fix as the refusal words it: a dependency the context= function takes ----------
+
+
+async def fastapi_check_key(api_key: str | None = Query(default=None)) -> None:
+    if api_key != "k":
+        raise HTTPException(status_code=401)
+
+
+async def fastapi_context_taking_key_check(
+    tenant: str = Query(), checked: None = Depends(fastapi_check_key)
+) -> dict[str, Any]:
+    return {"tenant": tenant}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_check_declared_on_a_dependency_the_context_takes_is_served_and_runs(
+    db_url, framework
+):
+    """The refusal's fix followed as written: the list accepts the parameter, and the check runs."""
+    await _seed(db_url)
+    if framework == "fastapi":
+        app: Any = FastAPI()
+        app.include_router(
+            FastAPIRouter(
+                widgets, prefix="/widgets", context=fastapi_context_taking_key_check
+            )
+        )
+        install(app)
+    else:
+        app = Litestar(
+            [
+                LitestarRouter(
+                    widgets,
+                    path="/widgets",
+                    context=litestar_context_taking_check,
+                    dependencies={"checked": Provide(litestar_require_key)},
+                )
+            ],
+            plugins=[FerroPlugin()],
+        )
+    with _started(framework, app) as client:
+        served = client.get("/widgets", params={"tenant": "a", "api_key": "k"})
+        checked = client.get("/widgets", params={"tenant": "a", "api_key": "bad"})
+    assert served.status_code == 200, served.text
+    assert [card["name"] for card in served.json()["items"]] == ["Gear"]
+    assert checked.status_code == 401, checked.text
 
 
 # -- FastAPI: a security scheme FastAPI reads from the query string ------------------

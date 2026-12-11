@@ -725,8 +725,9 @@ UNKNOWN_QUERY_PARAMETER = {
     "detail": (
         "The query parameter stauts is not one this list reads; it reads status, "
         "author_id, sort, limit and after. If a check of this route reads it, "
-        "declare it as a query parameter of a dependency: a list leaves the query "
-        "parameters its dependencies declare to them."
+        "declare it as a query parameter of a dependency the router's context= "
+        "function takes: a list leaves the query parameters its dependencies "
+        "declare to them."
     ),
 }
 

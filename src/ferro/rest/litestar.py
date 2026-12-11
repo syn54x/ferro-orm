@@ -846,7 +846,8 @@ class LitestarRouter(Router):
 
         async def page(**values: Any) -> Any:
             request = values["request"]
-            options = page_options(
+            options = functools.partial(
+                page_options,
                 resource,
                 filter_arguments,
                 request.query_params,
@@ -856,7 +857,7 @@ class LitestarRouter(Router):
                 ),
             )
             return await _in_route(
-                self, lambda: resource.page(values[CONTEXT_ARGUMENT], **options)
+                self, lambda: resource.page(values[CONTEXT_ARGUMENT], **options())
             )
 
         with_parameters(
@@ -1078,7 +1079,8 @@ class LitestarRouter(Router):
 
             async def page(**values: Any) -> Any:
                 request = values["request"]
-                options = page_options(
+                options = functools.partial(
+                    page_options,
                     resource,
                     filter_arguments,
                     request.query_params,
@@ -1090,7 +1092,7 @@ class LitestarRouter(Router):
                 return await under_parent(
                     values,
                     lambda pk: resource.page(
-                        child_context(values), **options, **narrowed(pk)
+                        child_context(values), **options(), **narrowed(pk)
                     ),
                 )
 

@@ -337,9 +337,7 @@ async def test_page_refuses_a_filter_or_sort_it_does_not_take_before_any_fetch(
         "status": 422,
         "detail": (
             "The query parameter nope is not one this list reads; it reads title, "
-            "sort, limit and after. If a check of this route reads it, declare it "
-            "as a query parameter of a dependency: a list leaves the query "
-            "parameters its dependencies declare to them."
+            "sort, limit and after."
         ),
     }
     assert unsorted.value.body() == {
