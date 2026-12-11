@@ -41,11 +41,13 @@ from ferro import (
     DataError,
     Field,
     FerroError,
+    Forward,
     Model,
     ModelInput,
     ModelUpdate,
     OperationalError,
     Read,
+    Relation,
     Write,
     engines,
     transaction,
@@ -646,6 +648,68 @@ async def test_a_delete_another_rows_key_blocks_is_409_with_no_field(
     )
     async with engines.session():
         assert (await model.get(1)).id == 1
+    assert logged == []
+
+
+class DeleteWriter(Model):
+    __ferro_table__ = "writes_delete_writer"
+
+    id: int | None = Field(default=None, primary_key=True)
+    active: bool
+
+
+class DeleteNote(Model):
+    """A note whose resource serves only notes by an active writer: its `where=` reads a related column."""
+
+    __ferro_table__ = "writes_delete_note"
+    __ferro_dtos__ = {"NoteCard": Read(lambda delete_note: (delete_note.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    writer_id: int = Field(foreign_key=DeleteWriter)
+
+    writer: Relation[DeleteWriter] = Forward("writer_id")
+
+
+notes_by_active_writers = Resource(
+    DeleteNote,
+    read=DeleteNote.dtos()["NoteCard"],
+    routes=("page", "get", "delete"),
+    where=lambda delete_note: delete_note.writer.active == True,  # noqa: E712
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_delete_under_a_where_over_a_related_column_deletes_only_what_it_serves(
+    db_url, framework
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        active = await DeleteWriter.create(active=True)
+        retired = await DeleteWriter.create(active=False)
+        served = await DeleteNote.create(writer_id=active.id)
+        hidden = await DeleteNote.create(writer_id=retired.id)
+    with (
+        _errors_logged() as logged,
+        _client(framework, notes_by_active_writers, "/notes") as client,
+    ):
+        deleted = client.delete(f"/notes/{served.id}")
+        refused = client.delete(f"/notes/{hidden.id}")
+
+    assert deleted.status_code == 204, deleted.text
+    assert _answer(refused) == (
+        404,
+        PROBLEM,
+        {
+            "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+            "title": "Not found",
+            "status": 404,
+            "detail": f"No DeleteNote has the id {hidden.id}.",
+        },
+    )
+    async with engines.session():
+        assert [note.id for note in await DeleteNote.select().all()] == [hidden.id]
     assert logged == []
 
 
