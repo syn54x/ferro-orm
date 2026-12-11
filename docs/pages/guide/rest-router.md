@@ -771,6 +771,8 @@ async def roster(team_id: int) -> list[str]:
 
 `page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
 
+`page(fixed=...)`, `page(member_of=...)` and `create(..., fixed=...)` check only the players resource's own rules: none of them looks at the team. So a route you write fetches the parent first, through its resource and under the parent's context, as `await teams.get(ctx, team_id)` does in `roster` and as the routes Ferro writes do. A team the caller cannot reach then answers 404 before any player is read or written.
+
 ### Many-to-many membership
 
 A many-to-many relation listed in `children=` is served as its membership: the list of one row's members, and a route to add or remove one. Players enter tournaments in the models of the [Relationships guide](relationships.md#many-to-many):
@@ -855,6 +857,8 @@ async def entrants(tournament_id: int) -> list[str]:
 ```
 
 `member_of=` adds the relation's join table to the rows the players resource reaches. A relation that is not a many-to-many relation of that model, or one that relates another model than the resource's, is refused with a `TypeError` naming the model's many-to-many relations.
+
+As in `roster`, `member_of=` checks only the players resource's rules, so `entrants` fetches the tournament first with `await tournaments.get(ctx, tournament_id)`, under the tournaments resource's context. A tournament the caller cannot reach then answers 404 before any member is read.
 
 ## See also
 
