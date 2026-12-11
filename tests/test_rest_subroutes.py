@@ -345,6 +345,43 @@ async def test_two_litestar_routers_given_one_context_function_run_it_once(db_ur
     assert served_calls.count("team_context") == 1, served_calls
 
 
+async def fastapi_shared_context(
+    x_league: str | None = Header(default=None),
+) -> dict[str, Any]:
+    calls.append("shared_context")
+    return {"league": x_league, "club": "c1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_two_fastapi_routers_given_one_context_function_run_it_once(db_url):
+    await _seed(db_url)
+    app = {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {"context": fastapi_shared_context},
+        "player_router": {"context": fastapi_shared_context},
+    }
+    with _client("fastapi", **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers={"x-league": "l1"})
+        served_calls = list(calls)
+
+    # Both sides read the one context: team 1 in league l1, players in club c1.
+    assert _answer(served) == (
+        200,
+        JSON,
+        {
+            "items": [
+                {"id": 1, "name": "Ada", "team_id": 1},
+                {"id": 2, "name": "Bea", "team_id": 1},
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert served_calls.count("shared_context") == 1, served_calls
+
+
 # -- one request/answer table, on both frameworks ---------------------------------------
 
 
@@ -523,11 +560,21 @@ async def test_each_side_reads_its_own_context_and_scope(
         calls.clear()
         listed = client.get("/teams/1/players", headers=headers)
         listed_calls = list(calls)
-        calls.clear()
-        statement_records.clear()
-        hidden = client.get("/teams/2/players", headers=headers)
-        hidden_records = list(statement_records)
-        hidden_calls = list(calls)
+        # Team 2 is in another league, and team 99 does not exist.
+        refused = []
+        for pk in (2, 99):
+            for send, body in (
+                (client.get, {}),
+                (client.post, {"json": {"name": "Hal"}}),
+            ):
+                calls.clear()
+                statement_records.clear()
+                answer = _answer(send(f"/teams/{pk}/players", headers=headers, **body))
+                sent = [
+                    (record.operation, 'FROM "subroute_team"' in record.sql)
+                    for record in statement_records
+                ]
+                refused.append((answer, sent, calls.count("current_user")))
 
     assert _answer(listed) == (
         200,
@@ -540,13 +587,12 @@ async def test_each_side_reads_its_own_context_and_scope(
             "next_cursor": None,
         },
     )
-    assert _answer(hidden) == (404, PROBLEM, _not_found("Team", 2))
-    assert [
-        (record.operation, 'FROM "subroute_team"' in record.sql)
-        for record in hidden_records
-    ] == [("fetch", True)]
     assert listed_calls.count("current_user") == 1, listed_calls
-    assert hidden_calls.count("current_user") == 1, hidden_calls
+    # One fetch, on the team table, and no statement on the players table.
+    assert refused == [
+        ((404, PROBLEM, _not_found("Team", pk)), [("fetch", True)], 1)
+        for pk in (2, 2, 99, 99)
+    ]
 
 
 # -- the routes the child resource serves -----------------------------------------------
@@ -648,7 +694,9 @@ def test_each_children_entry_the_router_cannot_serve_is_refused_naming_the_fix(
     with pytest.raises(TypeError) as signed:
         build(teams, children={"players": signed_router})
     with pytest.raises(TypeError) as server_filled:
-        Resource._refuse_server_filled(PlayerSigned, {"team_id": "id"})
+        Resource._refuse_server_filled(
+            PlayerSigned, {"team_id": "id"}, from_path="players"
+        )
 
     assert "roster" in str(roster.value)
     assert "its reverse relations are players and badges" in str(roster.value)
@@ -657,7 +705,13 @@ def test_each_children_entry_the_router_cannot_serve_is_refused_naming_the_fix(
     assert f"the {router.__name__} that serves Player" in str(article.value)
     assert router.__name__ in str(resource.value)
     assert "Resource" in str(resource.value)
+    # The one server-filled check, naming the path key and fixes that work for it.
     assert str(signed.value) == str(server_filled.value)
+    assert str(signed.value) == (
+        "PlayerSigned lists team_id, which the players sub-route fills from the "
+        "path key 'id', so a client could set it. Fix it: leave team_id out of "
+        "PlayerSigned, or leave 'players' out of children=."
+    )
     for refusal in (roster, article, resource, signed):
         assert "Fix it" in str(refusal.value), refusal.value
 
@@ -680,6 +734,48 @@ def test_a_litestar_dependency_both_routers_provide_differently_is_refused():
         )
     assert "'current_user'" in str(refused.value)
     assert "another key" in str(refused.value)
+
+
+async def litestar_async_user(request: Request) -> dict[str, Any]:
+    calls.append("current_user")
+    return {"league": request.headers.get("x-league"), "club": "c1"}
+
+
+async def litestar_user_context(
+    current_user: NamedDependency[dict[str, Any]],
+) -> dict[str, Any]:
+    return dict(current_user)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("plain_on", ["teams", "players"])
+async def test_a_litestar_function_given_plain_and_as_provide_is_one_provider(
+    db_url, plain_on
+):
+    """One router lists `current_user` as the function, the other as `Provide` of it."""
+    await _seed(db_url)
+    plain = {"current_user": litestar_async_user}
+    provided = {"current_user": Provide(litestar_async_user)}
+    app = {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {
+            "context": litestar_user_context,
+            "dependencies": plain if plain_on == "teams" else provided,
+        },
+        "player_router": {
+            "context": litestar_user_context,
+            "dependencies": provided if plain_on == "teams" else plain,
+        },
+    }
+    with _client("litestar", **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers={"x-league": "l1"})
+        served_calls = list(calls)
+    assert served.status_code == 200, served.text
+    assert [card["name"] for card in served.json()["items"]] == ["Ada", "Bea"]
+    assert served_calls.count("current_user") == 1, served_calls
 
 
 # -- the OpenAPI document ---------------------------------------------------------------
