@@ -567,18 +567,21 @@ async def _in_route(
     answer: Callable[[], Awaitable[Any]],
     *,
     child: "FastAPIRouter | None" = None,
+    child_name: str | None = None,
 ) -> Any:
     """Run a route's answer in the router's session, refusing an unanswered problem.
 
-    A sub-route passes its `child` router: it runs on the connection either
-    router names, and the request needs a session when either router
-    requires one.
+    A sub-route passes its `child` router and its `child_name` in
+    `children=`: it runs on the connection either router names, and the
+    request needs a session when either router requires one.
     """
     try:
         async with route_session(
             using=router.using
             if child is None
             else sub_route_using(router.using, child),
+            # A refusal names the router whose using= the sub-route runs on.
+            named_by=child_name if router.using is None else None,
             require_session=router.require_session
             or (child is not None and child.require_session),
         ):
@@ -977,7 +980,9 @@ class FastAPIRouter(APIRouter):
                 await parent.get(values.get(CONTEXT_ARGUMENT, {}), values[key])
                 return await answer(values[key])
 
-            return await _in_route(values["request"], self, answered, child=child)
+            return await _in_route(
+                values["request"], self, answered, child=child, child_name=name
+            )
 
         missing_parent = _problem_response(
             f"No {parent.model.__name__} row this router serves has this key"
@@ -1082,6 +1087,7 @@ class FastAPIRouter(APIRouter):
                     values["request"],
                     self,
                     child=child,
+                    child_name=name,
                     answer=lambda: change(
                         parent,
                         name,
