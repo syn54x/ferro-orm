@@ -632,7 +632,12 @@ class LitestarRouter(Router):
 
     `children=` serves a reverse relation of the model under each row, as
     `GET` and `POST /{<primary key>}/<name>`, from the related model's own
-    router, whose checks and context the sub-route carries.
+    router, whose checks and context the sub-route carries. A many-to-many
+    relation is served as its membership: `GET /{<primary key>}/<name>`, the
+    related resource's page of the row's members, and, when this router's
+    resource serves `update`, `PUT` and `DELETE`
+    `/{<primary key>}/<name>/{<related model>_<its key>}`, which link and
+    unlink one member and answer 204.
 
     A missing row, a sort or query parameter the list does not take, a
     cursor it did not give out and a write's conflict are answered as
@@ -667,7 +672,7 @@ class LitestarRouter(Router):
     """The connection of a session the router opens, or `None` for the default one."""
 
     children: Mapping[str, "LitestarRouter"]
-    """Each reverse relation served as a sub-route, mapped to the router of its model."""
+    """Each reverse or many-to-many relation served under a row, mapped to the router of its model."""
 
     def __init__(
         self,
@@ -697,8 +702,17 @@ class LitestarRouter(Router):
                 page with the relation's key column fixed to the path's key,
                 when that resource serves `page`; `POST`, its create with
                 the key column filled from the path, when it serves
-                `create`. The parent row is fetched first through this
-                router's resource, so a missing or hidden one answers 404.
+                `create`. A many-to-many relation of the model, declared
+                with `ManyToMany` or as the `Reverse` side of one, is served
+                at the same path as the related resource's page of the
+                parent row's members, when it serves `page`, and, when this
+                router's resource serves `update`, at
+                `/{<primary key>}/<name>/{<related model in snake case>_<its
+                primary key>}` as `PUT`, which links that member, and
+                `DELETE`, which unlinks it, each answering 204 under a row
+                lock on the parent. The parent row is fetched first through
+                this router's resource, and a member through the related
+                resource's scope, so a missing or hidden one answers 404.
                 Each sub-route handler carries the child router's `guards`
                 and dependencies, leaving to this router a key it provides
                 with the same function, and registers the child's context
@@ -719,8 +733,8 @@ class LitestarRouter(Router):
                 it takes. Or the resource reads request values and
                 no `context` is given; it names the keys to return. Or a
                 `children` entry is not a `LitestarRouter`, names no reverse
-                relation of the model, serves another model than the
-                relation's, fills the relation's key column through its
+                or many-to-many relation of the model, serves another model
+                than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, serves `create`
                 with a write DTO that lists that column, provides a
                 dependency key this
@@ -1102,7 +1116,7 @@ class LitestarRouter(Router):
             )
             setattr(handler, "__ferro_router__", self)
             # Litestar names an operation after its function, so the two differ.
-            handler.__name__ = handler.__qualname__ = change.__name__
+            handler.__name__ = handler.__qualname__ = change.__name__  # ty: ignore[unresolved-attribute]
             return handler
 
         return [

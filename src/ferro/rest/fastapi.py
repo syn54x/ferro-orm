@@ -546,7 +546,12 @@ class FastAPIRouter(APIRouter):
 
     `children=` serves a reverse relation of the model under each row, as
     `GET` and `POST /{<primary key>}/<name>`, from the related model's own
-    router, whose checks and context the sub-route carries.
+    router, whose checks and context the sub-route carries. A many-to-many
+    relation is served as its membership: `GET /{<primary key>}/<name>`, the
+    related resource's page of the row's members, and, when this router's
+    resource serves `update`, `PUT` and `DELETE`
+    `/{<primary key>}/<name>/{<related model>_<its key>}`, which link and
+    unlink one member and answer 204.
 
     A missing row, a sort or query parameter the list does not take, a
     cursor it did not give out and a write's conflict are answered as
@@ -582,7 +587,7 @@ class FastAPIRouter(APIRouter):
     """The connection of a session the router opens, or `None` for the default one."""
 
     children: Mapping[str, "FastAPIRouter"]
-    """Each reverse relation served as a sub-route, mapped to the router of its model."""
+    """Each reverse or many-to-many relation served under a row, mapped to the router of its model."""
 
     def __init__(
         self,
@@ -610,8 +615,17 @@ class FastAPIRouter(APIRouter):
                 page with the relation's key column fixed to the path's key,
                 when that resource serves `page`; `POST`, its create with
                 the key column filled from the path, when it serves
-                `create`. The parent row is fetched first through this
-                router's resource, so a missing or hidden one answers 404.
+                `create`. A many-to-many relation of the model, declared
+                with `ManyToMany` or as the `Reverse` side of one, is served
+                at the same path as the related resource's page of the
+                parent row's members, when it serves `page`, and, when this
+                router's resource serves `update`, at
+                `/{<primary key>}/<name>/{<related model in snake case>_<its
+                primary key>}` as `PUT`, which links that member, and
+                `DELETE`, which unlinks it, each answering 204 under a row
+                lock on the parent. The parent row is fetched first through
+                this router's resource, and a member through the related
+                resource's scope, so a missing or hidden one answers 404.
                 Each sub-route runs this router's dependencies, then the
                 child router's, and hands each resource its own router's
                 context. Defaults to `None`, none.
@@ -626,8 +640,8 @@ class FastAPIRouter(APIRouter):
             TypeError: The resource reads request values and no
                 `context` is given; it names the keys to return. Or a
                 `children` entry is not a `FastAPIRouter`, names no reverse
-                relation of the model, serves another model than the
-                relation's, fills the relation's key column through its
+                or many-to-many relation of the model, serves another model
+                than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, or serves `create`
                 with a write DTO that lists that column; each names its
                 fix. On a
@@ -989,7 +1003,7 @@ class FastAPIRouter(APIRouter):
             )
             setattr(handler, "__ferro_router__", self)
             # FastAPI names an operation after its function.
-            handler.__name__ = handler.__qualname__ = change.__name__
+            handler.__name__ = handler.__qualname__ = change.__name__  # ty: ignore[unresolved-attribute]
             return handler
 
         missing_either = _problem_response(
