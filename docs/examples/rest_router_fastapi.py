@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from dtos import Author
 from ferro import ModelInput, engines
-from rest_router_relations import add_teams
+from rest_router_relations import Player, Team, add_teams
 
 # --8<-- [start:app]
 from contextlib import asynccontextmanager
@@ -155,9 +155,6 @@ writes_app = app
 
 
 # --8<-- [start:relations]
-from rest_router_relations import Player, Team
-
-
 async def require_coach(x_coach: str | None = Header(default=None)) -> None:
     if x_coach != "yes":
         raise HTTPException(403, "Coaches only")

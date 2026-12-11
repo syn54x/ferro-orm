@@ -19,7 +19,7 @@ from litestar.testing import TestClient
 
 from dtos import Author
 from ferro import ModelInput, engines
-from rest_router_relations import add_teams
+from rest_router_relations import Player, Team, add_teams
 
 # --8<-- [start:app]
 from litestar import Litestar
@@ -162,9 +162,6 @@ writes_app = app
 
 
 # --8<-- [start:relations]
-from rest_router_relations import Player, Team
-
-
 def require_coach(connection: ASGIConnection, _: BaseRouteHandler) -> None:
     if connection.headers.get("x-coach") != "yes":
         raise PermissionDeniedException("Coaches only")
