@@ -754,6 +754,8 @@ It prints:
 
 The context works the same way: the teams resource reads the dict the teams router's `context=` returns, and the players resource the one the players router's returns, so each side reads its rows under its own scope. A dependency both context functions take, such as `current_user`, runs once per request. Only the players router's own checks are carried: a check on another router that includes the players router guards `/players`, not the sub-route, while a check on the app runs on every route, the sub-route included. On Litestar, both routers may provide a dependency under one key only with the same function, given as the function or as `Provide` of it, and one function under one key only, and the teams router refuses to be built otherwise, naming the keys.
 
+A sub-route runs in one session, so the two routers must name the same `using=`: a teams router on `"reports"` with a players router on the default connection is refused when the teams router is built, naming both values. `require_session=True` is a check like any other, so a sub-route needs a session open when either router asks for one.
+
 A related model with its own access rules gets its own router, and is served under its parent through `children=`, whose checks follow it there. Nesting a forward relation in a read DTO (`nested=`, as `ArticleWithAuthor` nests the author) is a convenience for a display card: it reads the nested row in the parent's one statement, under the parent's rules, with no checks of its own.
 
 A route you write serves players under a team the same way, with `fixed=`, which `page` and `create` take beside the context:
@@ -768,6 +770,8 @@ async def roster(team_id: int) -> list[str]:
 ```
 
 `page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
+
+`page(fixed=...)`, `page(member_of=...)` and `create(..., fixed=...)` check only the players resource's own rules: none of them looks at the team. So a route you write fetches the parent first, through its resource and under the parent's context, as `await teams.get(ctx, team_id)` does in `roster` and as the routes Ferro writes do. A team the caller cannot reach then answers 404 before any player is read or written.
 
 ### Many-to-many membership
 
@@ -853,6 +857,8 @@ async def entrants(tournament_id: int) -> list[str]:
 ```
 
 `member_of=` adds the relation's join table to the rows the players resource reaches. A relation that is not a many-to-many relation of that model, or one that relates another model than the resource's, is refused with a `TypeError` naming the model's many-to-many relations.
+
+As in `roster`, `member_of=` checks only the players resource's rules, so `entrants` fetches the tournament first with `await tournaments.get(ctx, tournament_id)`, under the tournaments resource's context. A tournament the caller cannot reach then answers 404 before any member is read.
 
 ## See also
 

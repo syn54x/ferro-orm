@@ -498,12 +498,22 @@ def _list_parameters(
 
 
 async def _in_route(
-    request: Request, router: "FastAPIRouter", answer: Callable[[], Awaitable[Any]]
+    request: Request,
+    router: "FastAPIRouter",
+    answer: Callable[[], Awaitable[Any]],
+    *,
+    child: "FastAPIRouter | None" = None,
 ) -> Any:
-    """Run a route's answer in the router's session, refusing an unanswered problem."""
+    """Run a route's answer in the router's session, refusing an unanswered problem.
+
+    A sub-route passes its `child` router: both routers share one `using=`,
+    and the request needs a session when either router requires one.
+    """
     try:
         async with route_session(
-            using=router.using, require_session=router.require_session
+            using=router.using,
+            require_session=router.require_session
+            or (child is not None and child.require_session),
         ):
             return await answer()
     except Problem as problem:
@@ -628,7 +638,10 @@ class FastAPIRouter(APIRouter):
                 resource's scope, so a missing or hidden one answers 404.
                 Each sub-route runs this router's dependencies, then the
                 child router's, and hands each resource its own router's
-                context. Defaults to `None`, none.
+                context. Each sub-route needs a session when either router
+                has `require_session=True`, and the two routers must name
+                the same `using=`, or this router refuses to be built.
+                Defaults to `None`, none.
             require_session: Refuse a request that reaches a route with no
                 current session. Defaults to `False`: the route opens its own.
             using: The connection a session the router opens runs on.
@@ -639,7 +652,8 @@ class FastAPIRouter(APIRouter):
         Raises:
             TypeError: The resource reads request values and no
                 `context` is given; it names the keys to return. Or a
-                `children` entry is not a `FastAPIRouter`, names no reverse
+                `children` entry is not a `FastAPIRouter`, names another
+                `using=` than this router's, names no reverse
                 or many-to-many relation of the model, serves another model
                 than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, serves `create`
@@ -666,7 +680,7 @@ class FastAPIRouter(APIRouter):
                 )
             )
         columns = {
-            name: sub_route_column(FastAPIRouter, resource, name, child)
+            name: sub_route_column(FastAPIRouter, resource, name, child, using=using)
             for name, child in (children or {}).items()
         }
         super().__init__(**kwargs)
@@ -888,7 +902,7 @@ class FastAPIRouter(APIRouter):
                 await parent.get(values.get(CONTEXT_ARGUMENT, {}), values[key])
                 return await answer(values[key])
 
-            return await _in_route(values["request"], self, answered)
+            return await _in_route(values["request"], self, answered, child=child)
 
         missing_parent = _problem_response(
             f"No {parent.model.__name__} row this router serves has this key"
@@ -986,7 +1000,8 @@ class FastAPIRouter(APIRouter):
                 await _in_route(
                     values["request"],
                     self,
-                    lambda: change(
+                    child=child,
+                    answer=lambda: change(
                         parent,
                         name,
                         resource,
