@@ -9,13 +9,16 @@ relation each runs through. The child row is only read, under its own
 scope, so a child resource over a table the database role may only read
 still serves its rows as members. A link is written with `ON CONFLICT DO
 NOTHING`, so two adds of one pair at once both succeed and leave one link.
+A child deleted after its check fails the link's foreign-key check, and the
+add answers the child's not-found problem, as it would had the check missed
+it.
 """
 
 from collections.abc import Mapping
 from typing import Any
 
 from ferro._core import unloaded_instance
-from ferro.exceptions import ModelDoesNotExist
+from ferro.exceptions import ForeignKeyViolationError, ModelDoesNotExist
 from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
 from ferro.rest._problems import not_found
@@ -89,7 +92,8 @@ async def add_member(
 
     Raises:
         Problem: The not-found problem (404), for an owner or a child no row
-            its resource reaches has, before any link is written.
+            its resource reaches has, before any link is written, or for a
+            child another transaction deletes before the link is written.
         TypeError: `relation` is not a many-to-many relation of the owner's
             model whose target is the child's model.
         RuntimeError: On SQLite, the call runs inside a transaction that was
@@ -99,9 +103,13 @@ async def add_member(
         members = await _locked_members(
             owner, relation, child, owner_context, owner_pk, child_context, child_pk
         )
-        await members._link(
-            (_by_key(owner, relation, child, child_pk),), skip_linked=True
-        )
+        try:
+            await members._link(
+                (_by_key(owner, relation, child, child_pk),), skip_linked=True
+            )
+        except ForeignKeyViolationError as missing:
+            # The owner's lock blocks its delete, so the child went after its check.
+            raise not_found(ModelDoesNotExist(child.model, child_pk)) from missing
 
 
 async def remove_member(
