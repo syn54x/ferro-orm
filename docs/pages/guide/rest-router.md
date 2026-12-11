@@ -717,7 +717,7 @@ It prints:
 201 {'id': 5, 'name': 'Grace', 'team_id': 1}
 ```
 
-The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be.
+The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value.
 
 The team is fetched first, through the teams resource's own get, so a team that does not exist, or one the teams resource's scope hides, answers 404 before any player is read:
 
@@ -767,7 +767,7 @@ async def roster(team_id: int) -> list[str]:
     return [card.name for card in page.items]
 ```
 
-`page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns.
+`page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
 
 ## See also
 

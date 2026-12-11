@@ -130,8 +130,10 @@ def sub_route_column(
         TypeError: `child` is not a `router`; `name` is not a reverse
             relation of the parent's model, naming its reverse relations and
             the declaration to add; the child router serves another model
-            than the relation's; or the child serves `create` with a write
-            DTO that lists the key column. Each names its fix.
+            than the relation's; the child's resource fills the key column
+            through `scope=` or `server_values=`; or the child serves
+            `create` with a write DTO that lists the key column. Each names
+            its fix.
     """
     cls, model = router.__name__, parent.model
     where = f"{cls}(children={{{name!r}: ...}})"
@@ -179,6 +181,11 @@ def sub_route_column(
             f"that serves {related}."
         )
     column = relation.attribute
+    child.resource._refuse_server_filled_twice(
+        column,
+        f"the {name} sub-route fills it from the path key {model.__ferro_pk__!r}",
+        f"{name!r} out of children=",
+    )
     create = child.resource.create_dto
     if "create" in child.resource.routes and create is not None:
         # The path's key is one more server-filled column of the child's create.
@@ -622,6 +629,37 @@ class Resource(Generic[R]):
                 f"scope=, whichever fills it."
             )
 
+    def _refuse_server_filled_twice(self, column: str, other: str, fix: str) -> None:
+        """Refuse a second filler of a column `scope=` or `server_values=` fills.
+
+        Args:
+            column: The column something else fills too.
+            other: What else fills it, as "the players sub-route fills it
+                from the path key 'id'".
+            fix: What to leave out instead, as "'players' out of children=".
+
+        Raises:
+            TypeError: `scope=` or `server_values=` fills `column`, naming
+                both fillers and both fixes.
+        """
+        option = next(
+            (
+                name
+                for name in ("scope", "server_values")
+                if column in getattr(self, name)
+            ),
+            None,
+        )
+        if option is None:
+            return
+        key = getattr(self, option)[column]
+        raise TypeError(
+            f"Resource({self.model.__name__}, {option}={{{column!r}: {key!r}}}) "
+            f"fills {column} from the request context key {key!r}, and {other}, "
+            f"so one would overwrite the other. Fix it: leave {column} out of "
+            f"{option}=, or leave {fix}."
+        )
+
     def _refuse_unfiltered_on(self, using: str | None) -> None:
         """Refuse to serve on SQLite rows that row security would hide on Postgres.
 
@@ -899,14 +937,15 @@ class Resource(Generic[R]):
             fixed: A mapping from a column of the model to the value the new
                 row is filled with, beside the `scope` and `server_values`
                 columns, as `{"team_id": 3}` for a player of one team. The
-                `create` DTO may not list the column. Defaults to `None`,
-                none.
+                `create` DTO may not list the column, and `scope` and
+                `server_values` may not fill it. Defaults to `None`, none.
 
         Returns:
             The new row, read back through the read DTO.
 
         Raises:
-            TypeError: The resource was built without `create`, or the
+            TypeError: The resource was built without `create`; `fixed`
+                names a column `scope` or `server_values` fills; or the
                 session runs on SQLite and the model, or one the read DTO
                 nests, declares row security the resource does not scope.
             ValueError: `context` has no value, or `None`, for a key the
@@ -933,6 +972,10 @@ class Resource(Generic[R]):
                 f"Resource({self.model.__name__}) has no write DTO to build a row "
                 f"from. Fix it: pass create=, a class declared on "
                 f"ModelInput[{self.model.__name__}], when you build the resource."
+            )
+        for column in fixed or {}:
+            self._refuse_server_filled_twice(
+                column, "create(fixed=) gives it a value", "it out of fixed="
             )
         reachable = self._reachable_rows(context)
         accepted: _ModelBody[Any] = (
