@@ -528,7 +528,8 @@ def _carried_dependencies(
         if key == CONTEXT_ARGUMENT:
             continue
         if key in parent:
-            if _provider_function(parent[key]) is _provider_function(provider):
+            # `==`, since each read of `auth.current_user` is a new bound method object.
+            if _provider_function(parent[key]) == _provider_function(provider):
                 continue
             raise TypeError(
                 f"LitestarRouter(children={{{name!r}: ...}}): both routers provide "

@@ -44,8 +44,10 @@ handler, in `_carried_dependencies` and `LitestarRouter._sub_routes`:
   registered under `ferro_child_context`;
 - a key the parent provides with the same function, given as the function
   or as `Provide` of it, is left to the parent, which resolves it once for
-  both sides (`_provider_function` compares the functions, since Litestar
-  wraps a plain function in `Provide` only when it resolves it);
+  both sides (`_provider_function` unwraps the functions, since Litestar
+  wraps a plain function in `Provide` only when it resolves it, and they
+  are compared with `==`, never `is`: each read of `auth.current_user` is
+  a new bound method object, equal to the last);
 - a key the parent provides with another function is refused with a
   `TypeError` naming the key, since one key would resolve two ways;
 - the child's context function is registered under `ferro_child_context` only

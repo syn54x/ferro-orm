@@ -747,6 +747,76 @@ async def litestar_user_context(
     return dict(current_user)
 
 
+class Auth:
+    """The app's own authentication, whose `current_user` is a bound method."""
+
+    async def current_user(self, request: Request) -> dict[str, Any]:
+        calls.append("current_user")
+        return {"league": request.headers.get("x-league"), "club": "c1"}
+
+
+auth = Auth()
+
+
+async def other_async_user(request: Request) -> dict[str, Any]:
+    return {"league": "l1", "club": "c2"}
+
+
+# Each case: the teams router's `current_user`, the players router's, and whether it is refused.
+PROVIDERS = {
+    "function": (lambda: litestar_async_user, lambda: litestar_async_user, False),
+    "provide": (
+        lambda: Provide(litestar_async_user),
+        lambda: Provide(litestar_async_user),
+        False,
+    ),
+    # Each read of `auth.current_user` makes a new bound method object.
+    "bound method": (
+        lambda: auth.current_user,
+        lambda: Provide(auth.current_user),
+        False,
+    ),
+    "different functions": (
+        lambda: litestar_async_user,
+        lambda: other_async_user,
+        True,
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("case", list(PROVIDERS))
+async def test_a_litestar_key_both_routers_provide_is_refused_only_for_two_functions(
+    db_url, case
+):
+    teams_provider, players_provider, refused = PROVIDERS[case]
+    app = {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {
+            "context": litestar_user_context,
+            "dependencies": {"current_user": teams_provider()},
+        },
+        "player_router": {
+            "context": litestar_user_context,
+            "dependencies": {"current_user": players_provider()},
+        },
+    }
+    if refused:
+        with pytest.raises(TypeError, match="'current_user', each with its own"):
+            _app("litestar", **app)
+        return
+    await _seed(db_url)
+    with _client("litestar", **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers={"x-league": "l1"})
+        served_calls = list(calls)
+    assert served.status_code == 200, served.text
+    assert [card["name"] for card in served.json()["items"]] == ["Ada", "Bea"]
+    assert served_calls.count("current_user") == 1, served_calls
+
+
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
 @pytest.mark.parametrize("plain_on", ["teams", "players"])
