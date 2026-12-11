@@ -837,7 +837,8 @@ async def _while_another_transaction_moves_the_row(
 
     The write starts once the row is moved but not committed, and the move
     commits once a backend named `name` waits on the row's lock, so the write
-    meets the committed row. Returns what `write` returned or raised.
+    meets the committed row. Returns what `write` returned or raised, and
+    raises what the move raised, such as the write never waiting on the row.
     """
     moved = asyncio.Event()
 
@@ -852,7 +853,9 @@ async def _while_another_transaction_moves_the_row(
         async with engines.session():
             return await write()
 
-    _, written = await asyncio.gather(mover(), writer(), return_exceptions=True)
+    moved_out, written = await asyncio.gather(mover(), writer(), return_exceptions=True)
+    if isinstance(moved_out, BaseException):
+        raise moved_out
     return written
 
 

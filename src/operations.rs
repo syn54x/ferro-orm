@@ -4599,7 +4599,8 @@ fn delete_plan(query_ir_json: &str, relation_paths: bool) -> PyResult<QueryPlan>
 /// [`delete_filtered`] and [`render_delete`] share. On Postgres it reads
 /// the table's cached catalog.
 ///
-/// With `relation_paths`, a predicate that reads a relation path is a
+/// With `relation_paths`, which only [`delete_reading_relations`] passes, a
+/// predicate that reads a relation path is a
 /// correlated `EXISTS` over the related rows (see [`related_rows`]), and
 /// every other predicate stays on the row the statement deletes:
 /// `DELETE FROM note WHERE note.id = $1 AND note.tenant_id = $2 AND EXISTS
