@@ -826,16 +826,15 @@ async def test_a_delete_inside_the_apps_plain_transaction_deletes_the_row(db_url
         assert await Author.select().count() == 0
 
 
-# -- a row another transaction moves out of reach while the delete waits ---------------------
+# -- a row another transaction moves out of reach while a write waits -----------------------
 
 
-async def _delete_while_another_transaction_moves_the_row(
-    resource: Resource[Any], context: dict[str, Any], pk: int, move: Any
-) -> Any:
-    """Run `move` in a transaction that holds the row for 0.5 s, and the delete meanwhile.
+async def _while_another_transaction_moves_the_row(write: Any, move: Any) -> Any:
+    """Run `move` in a transaction that holds the row for 0.5 s, and `write` meanwhile.
 
-    The delete starts once the row is moved but not committed, so it waits on
-    the row's lock and then meets the committed row.
+    The write starts once the row is moved but not committed, so it waits on
+    the row's lock and then meets the committed row. Returns what `write`
+    returned or raised.
     """
     moved = asyncio.Event()
 
@@ -845,40 +844,46 @@ async def _delete_while_another_transaction_moves_the_row(
             moved.set()
             await asyncio.sleep(0.5)
 
-    async def deleter() -> None:
+    async def writer() -> Any:
         await moved.wait()
         async with engines.session():
-            await resource.delete(context, pk)
+            return await write()
 
-    _, deleted = await asyncio.gather(mover(), deleter(), return_exceptions=True)
-    return deleted
+    _, written = await asyncio.gather(mover(), writer(), return_exceptions=True)
+    return written
 
 
 @pytest.mark.asyncio
 @pytest.mark.postgres_only
+@pytest.mark.parametrize("write", ["delete", "update"])
 @pytest.mark.parametrize("moved_by", ["the scope", "the where"])
-async def test_a_delete_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
-    db_url, moved_by
+async def test_a_write_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
+    db_url, write, moved_by
 ):
     await _seed(db_url)
     async with engines.session():
         await Article.create(title="Mine", slug="mine", tenant_id=7, owner_id=3)
-    published = _articles(where=lambda article: article.published == True)  # noqa: E712
-    resource, change = (
-        (articles, {"tenant_id": 8})
-        if moved_by == "the scope"
-        else (published, {"published": False})
-    )
+    if moved_by == "the scope":
+        resource, change = _articles(update=ArticleEdit), {"tenant_id": 8}
+    else:
+        resource = _articles(
+            update=ArticleEdit,
+            where=lambda article: article.published == True,  # noqa: E712
+        )
+        change = {"published": False}
 
-    deleted = await _delete_while_another_transaction_moves_the_row(
-        resource,
-        dict(CONTEXT),
-        1,
+    written = await _while_another_transaction_moves_the_row(
+        lambda: (
+            resource.delete(dict(CONTEXT), 1)
+            if write == "delete"
+            else resource.update(dict(CONTEXT), 1, {"title": "Ours"})
+        ),
         lambda: Article.where(lambda article: article.id == 1).update(**change),
     )
 
-    assert isinstance(deleted, Problem) and deleted.status == 404, deleted
-    assert await _slugs() == ["mine"]
+    assert isinstance(written, Problem) and written.status == 404, written
+    async with engines.session():
+        assert (await Article.get(1)).title == "Mine"
 
 
 @pytest.mark.asyncio
@@ -893,10 +898,8 @@ async def test_a_delete_waiting_on_a_row_moved_to_a_hidden_related_row_is_404_an
         retired = await DeleteWriter.create(active=False)
         note = await DeleteNote.create(writer_id=active.id)
 
-    deleted = await _delete_while_another_transaction_moves_the_row(
-        notes_by_active_writers,
-        {},
-        note.id,
+    deleted = await _while_another_transaction_moves_the_row(
+        lambda: notes_by_active_writers.delete({}, note.id),
         lambda: DeleteNote.where(lambda delete_note: delete_note.id == note.id).update(
             writer_id=retired.id
         ),
