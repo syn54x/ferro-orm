@@ -78,18 +78,48 @@ def context_refusal(router: str, resource: "Resource[Any]", recipe: str) -> str:
 
 
 def query_filters(
-    filter_columns: Sequence[str], query: Mapping[str, str], parsed: Mapping[str, Any]
+    filter_columns: Sequence[str],
+    query: Mapping[str, str],
+    parsed: Mapping[str, Any],
+    read_elsewhere: Collection[str],
 ) -> dict[str, Any]:
     """The `filters` a list request hands `page`: every query parameter but the list's own.
 
     A filter column's value is the one the framework parsed, in `parsed`;
-    any other name keeps its raw text, so `page` refuses it.
+    any other name keeps its raw text, so `page` refuses it, unless the
+    route's dependencies read it, in `read_elsewhere`.
     """
     return {
         name: parsed[name] if name in filter_columns else query[name]
         for name in dict.fromkeys(query)
-        if name not in LIST_PARAMETERS
+        if name not in LIST_PARAMETERS and name not in read_elsewhere
     }
+
+
+def refuse_filters_read_elsewhere(
+    resource: "Resource[Any]", read_elsewhere: Collection[str], route: str
+) -> None:
+    """Refuse a list route whose dependencies read a query parameter one of its filters reads.
+
+    Args:
+        resource: The resource the route lists.
+        read_elsewhere: The query parameters the route's dependencies read,
+            by the name a client sends.
+        route: The route, as `"GET /widgets"`.
+
+    Raises:
+        TypeError: A filter column has the name of such a parameter, naming
+            both and the fixes.
+    """
+    for column in resource.filter_columns:
+        if column in read_elsewhere:
+            raise TypeError(
+                f"{route} filters {resource.model.__name__} rows by ?{column}=, "
+                f"and a dependency of the route reads ?{column}= too, so one "
+                f"value would answer both. Fix it: leave {column} out of the "
+                f"resource's filters=, or have the dependency read its query "
+                f"parameter under another name."
+            )
 
 
 def page_options(
@@ -97,16 +127,21 @@ def page_options(
     filter_arguments: Mapping[str, str],
     query: Mapping[str, str],
     values: Mapping[str, Any],
+    *,
+    read_elsewhere: Collection[str],
 ) -> dict[str, Any]:
     """The keywords a list handler hands `page`, from the values the framework parsed.
 
     `filter_arguments` maps each handler argument to the filter column it
-    reads, and `query` is the request's query parameters.
+    reads, `query` is the request's query parameters, and `read_elsewhere`
+    the ones the route's dependencies read, which are theirs.
     """
     parsed = {column: values[arg] for arg, column in filter_arguments.items()}
     return {
         "sort": values["sort"],
-        "filters": query_filters(resource.filter_columns, query, parsed),
+        "filters": query_filters(
+            resource.filter_columns, query, parsed, read_elsewhere
+        ),
         "limit": values["limit"],
         "after": values["after"],
     }

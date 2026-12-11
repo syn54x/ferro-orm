@@ -254,6 +254,10 @@ It prints:
 
 A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
 
+A query parameter the route's own dependencies read is theirs, not an unknown one: an `?api_key=` a dependency checks, or a `?tenant=` the router's `context=` function reads, reaches them and is never refused, on a sub-route's list too. On FastAPI that holds for a dependency given to the app, to `include_router` or to the router alike. On Litestar it holds for a dependency at any layer that the router's `context=` function takes, since Litestar runs only the dependencies something takes. A filter column with the name of such a parameter would read the same value, so the app refuses to start, naming the route and the parameter, whichever level the dependency is given at.
+
+A Litestar guard reads the request itself, not a declared parameter, so a list cannot know which query parameters a guard reads, and answers the unknown-query-parameter problem for them, naming the fix. On Litestar, a check that reads a query parameter is a dependency the router's `context=` function takes, not a guard.
+
 ## Request context
 
 A route often needs values from the request, such as the signed-in author whose articles it serves. The router takes them from `context=`, a function your framework resolves the way it resolves any dependency, returning a dict. The app in this section and the next two serves each author their own published articles, and its context function reads the author from the app's own `current_user` dependency:
@@ -317,7 +321,7 @@ The route reads under the same scope as the router's own routes, so it lists onl
 
 ## Access checks
 
-An access check is the framework router's own: `dependencies=` on FastAPI and `guards=` on Litestar, which the router passes to the framework unchanged. Ferro adds no guard type, so the check your other routes use works here as written. The app above checks that a request names a user:
+An access check is the framework router's own: `dependencies=` on FastAPI and `guards=` on Litestar, which the router passes to the framework unchanged. Ferro adds no guard type, so the check your other routes use works here as written, with one exception on Litestar: a check that reads a query parameter, such as `?api_key=`, is a dependency the router's `context=` function takes, not a guard, because a list refuses a query parameter it cannot see read (see [sorting and filtering](#sorting-and-filtering)). The app above checks a header, that a request names a user:
 
 === "FastAPI"
 

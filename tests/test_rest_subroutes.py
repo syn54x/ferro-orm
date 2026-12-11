@@ -659,13 +659,15 @@ def _per_request_session(framework: str) -> dict[str, Any]:
     return {"middleware": [RequestSession()]}
 
 
-def _refusals(framework: str, **app: Any) -> list[str]:
+def _refusals(
+    framework: str, *, error: type[Exception] = RuntimeError, **app: Any
+) -> list[str]:
     """Each sub-route request's server error: raised on FastAPI, logged on Litestar."""
     answers = []
     if framework == "fastapi":
         with _client(framework, raise_server_exceptions=True, **app) as client:
             for method, path, body in SUB_ROUTE_REQUESTS:
-                with pytest.raises(RuntimeError) as raised:
+                with pytest.raises(error) as raised:
                     getattr(client, method)(path, **body)
                 answers.append(str(raised.value))
         return answers
@@ -760,6 +762,30 @@ async def test_a_sub_route_runs_on_the_connection_either_router_names(
     assert created.status_code == 201, created.text
     assert statement_records
     assert {record.connection for record in statement_records} == {"reports"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_session_elsewhere_is_refused_naming_the_router_that_named_the_connection(
+    db_url, framework
+):
+    """The teams router sets no using=, so the fix names the players router's."""
+    await _seed(db_url)
+    await ferro.connect(db_url, name="reports")
+    refused = _refusals(
+        framework,
+        error=ValueError,
+        player_router={"using": "reports"},
+        app=_per_request_session(framework),
+    )
+    assert refused == [
+        "The players router serves this sub-route on the connection 'reports', "
+        "but the request's session is on 'default'. Fix it: open the request's "
+        "session on 'reports' for these routes, with engines.session('reports'), "
+        "or drop using= from the players router so its routes run in the "
+        "request's session."
+    ] * len(SUB_ROUTE_REQUESTS), refused
 
 
 # -- refusals when the parent router is built --------------------------------------------
@@ -1089,6 +1115,51 @@ def test_a_child_resource_sqlite_would_serve_unfiltered_stops_the_app(
         error = error.exceptions[0]
     assert isinstance(error, TypeError), repr(error)
     assert "SubrouteBadge, which declares row security" in str(error)
+
+
+@pytest.mark.postgres_only
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_child_resource_on_a_sqlite_connection_only_the_child_names_stops_the_app(
+    db_url, framework
+):
+    """The default connection is Postgres; the sub-route runs on the child's SQLite one."""
+    badges = Resource(SubrouteBadge, read=SubrouteBadge.dtos()["BadgeCard"])
+
+    @asynccontextmanager
+    async def lifespan(app: Any):
+        await ferro.connect(db_url, auto_migrate=True)
+        await ferro.connect("sqlite::memory:", name="local")
+        yield
+
+    if framework == "fastapi":
+        badges_router: Any = FastAPIRouter(badges, prefix="/badges", using="local")
+        app: Any = FastAPI(lifespan=lifespan)
+        app.include_router(
+            FastAPIRouter(teams, prefix="/teams", children={"badges": badges_router})
+        )
+        install(app)
+        client: Any = FastAPIClient(app)
+    else:
+        badges_router = LitestarRouter(badges, path="/badges", using="local")
+        app = Litestar(
+            [LitestarRouter(teams, path="/teams", children={"badges": badges_router})],
+            plugins=[FerroPlugin()],
+            lifespan=[lifespan],
+        )
+        client = LitestarClient(app=app)
+    with pytest.raises(BaseException) as info:
+        with client:
+            pass
+    error = info.value
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    assert isinstance(error, TypeError), repr(error)
+    assert str(error).startswith(
+        "Resource(SubrouteBadge) serves SubrouteBadge, which declares row "
+        "security, on SQLite, which does not apply row security, so it would "
+        "answer every SubrouteBadge row. Fix it: declare scope= on the resource"
+    ), error
 
 
 # -- the resource's own fixed= -------------------------------------------------------------

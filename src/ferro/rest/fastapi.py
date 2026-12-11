@@ -20,7 +20,8 @@ from typing import Annotated, Any, get_args
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 try:
-    from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
+    from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request, params
+    from fastapi.dependencies.utils import get_flat_params
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
     from fastapi.openapi.utils import (
@@ -35,6 +36,14 @@ except ImportError as missing:
     raise ImportError(
         'ferro.rest.fastapi needs FastAPI. Install it with: pip install "ferro-orm[fastapi]"'
     ) from missing
+
+try:
+    # FastAPI 0.165 keeps an included router whole and serves each route under
+    # an include's and the app's dependencies; this walks the routes so.
+    from fastapi.routing import iter_route_contexts
+except ImportError:
+    # Before 0.165, include_router copied each route into the app with them.
+    iter_route_contexts = None
 
 from ferro.model_input import (
     ServerRefusal,
@@ -64,6 +73,7 @@ from ferro.rest.resource import (
     context_refusal,
     member_parameter,
     page_options,
+    refuse_filters_read_elsewhere,
     sub_route_column,
     sub_route_using,
 )
@@ -198,6 +208,49 @@ def _api_routes(
             yield from _api_routes(included.routes, documented_only=documented_only)
         elif isinstance(route, APIRoute):
             yield route
+
+
+def _dependency_query(mounted: Any) -> frozenset[str]:
+    """The query parameters a mounted route's dependencies read, by the name a client sends.
+
+    `mounted` is the route as the app serves it, whose dependant holds the
+    app's, every include's and the router's `dependencies=`, and each context
+    function; the endpoint's own filters, sort, limit and cursor are not
+    among them.
+    """
+    return frozenset(
+        field.alias
+        for dependency in mounted.dependant.dependencies
+        for field in get_flat_params(dependency)
+        if isinstance(field.field_info, params.Query)
+    )
+
+
+def _mounted_routes(app: FastAPI) -> Iterator[Any]:
+    """Every route as the app serves it, under every dependency it runs."""
+    if iter_route_contexts is None:
+        return _api_routes(app.routes)
+    return iter_route_contexts(app.routes)
+
+
+def _read_elsewhere(request: Request) -> frozenset[str]:
+    """The query parameters the dependencies of the route serving `request` read.
+
+    One router may be included twice under different dependencies, so the
+    names are read from the route as this request reached it, once per
+    mount. FastAPI 0.165 serves an included route through a context holding
+    the include's and the app's dependencies, which it keeps in the scope;
+    before it, the route in the scope held them itself.
+    """
+    route = request.scope["route"]
+    mounted = request.scope.get("fastapi", {}).get("effective_route_context")
+    if getattr(mounted, "original_route", None) is not route:
+        mounted = route
+    names = getattr(mounted, "_ferro_dependency_query", None)
+    if names is None:
+        names = _dependency_query(mounted)
+        setattr(mounted, "_ferro_dependency_query", names)
+    return names
 
 
 def _served_routers(app: FastAPI) -> list["FastAPIRouter"]:
@@ -379,15 +432,23 @@ def install(app: FastAPI) -> None:
     served: list[bool] = []
 
     def check_served() -> None:
-        """Refuse, once, a served resource SQLite would answer unfiltered.
+        """Refuse, once, a list whose dependencies read a filter's query parameter, or a served resource SQLite would answer unfiltered.
 
-        It runs after the app's own startup, which is where the app connects.
+        It runs after the app's own startup, which is where the app connects,
+        and reads each list as the app serves it, under the app's, every
+        include's and its router's dependencies.
         """
         if served:
             return
         with lock:
             if served:
                 return
+            for route in _mounted_routes(app):
+                listed = getattr(route.endpoint, "__ferro_list__", None)
+                if listed is not None:
+                    refuse_filters_read_elsewhere(
+                        listed, _dependency_query(route), f"GET {route.path}"
+                    )
             for router in _served_routers(app):
                 router.resource._refuse_unfiltered_on(router.using)
                 # A sub-route reads both resources on the connection either router names.
@@ -506,18 +567,21 @@ async def _in_route(
     answer: Callable[[], Awaitable[Any]],
     *,
     child: "FastAPIRouter | None" = None,
+    child_name: str | None = None,
 ) -> Any:
     """Run a route's answer in the router's session, refusing an unanswered problem.
 
-    A sub-route passes its `child` router: it runs on the connection either
-    router names, and the request needs a session when either router
-    requires one.
+    A sub-route passes its `child` router and its `child_name` in
+    `children=`: it runs on the connection either router names, and the
+    request needs a session when either router requires one.
     """
     try:
         async with route_session(
             using=router.using
             if child is None
             else sub_route_using(router.using, child),
+            # A refusal names the router whose using= the sub-route runs on.
+            named_by=child_name if router.using is None else None,
             require_session=router.require_session
             or (child is not None and child.require_session),
         ):
@@ -710,8 +774,13 @@ class FastAPIRouter(APIRouter):
         )
 
         async def page(**values: Any) -> Any:
+            request = values["request"]
             options = page_options(
-                resource, filter_arguments, values["request"].query_params, values
+                resource,
+                filter_arguments,
+                request.query_params,
+                values,
+                read_elsewhere=_read_elsewhere(request),
             )
             return await _in_route(
                 values["request"],
@@ -800,6 +869,8 @@ class FastAPIRouter(APIRouter):
         # The app's startup check finds the router, and its resource, from here.
         for endpoint in (page, get, create, update, delete):
             setattr(endpoint, "__ferro_router__", self)
+        # The list whose query parameters the app's startup check compares.
+        setattr(page, "__ferro_list__", resource)
         if "page" in routes:
             self.add_api_route(
                 "",
@@ -909,7 +980,9 @@ class FastAPIRouter(APIRouter):
                 await parent.get(values.get(CONTEXT_ARGUMENT, {}), values[key])
                 return await answer(values[key])
 
-            return await _in_route(values["request"], self, answered, child=child)
+            return await _in_route(
+                values["request"], self, answered, child=child, child_name=name
+            )
 
         missing_parent = _problem_response(
             f"No {parent.model.__name__} row this router serves has this key"
@@ -920,8 +993,13 @@ class FastAPIRouter(APIRouter):
             )
 
             async def page(**values: Any) -> Any:
+                request = values["request"]
                 options = page_options(
-                    resource, filter_arguments, values["request"].query_params, values
+                    resource,
+                    filter_arguments,
+                    request.query_params,
+                    values,
+                    read_elsewhere=_read_elsewhere(request),
                 )
                 return await under_parent(
                     values,
@@ -939,6 +1017,7 @@ class FastAPIRouter(APIRouter):
                 defaults=list_defaults,
             )
             setattr(page, "__ferro_router__", self)
+            setattr(page, "__ferro_list__", resource)
             self.add_api_route(
                 f"/{{{key}}}/{name}",
                 page,
@@ -1008,6 +1087,7 @@ class FastAPIRouter(APIRouter):
                     values["request"],
                     self,
                     child=child,
+                    child_name=name,
                     answer=lambda: change(
                         parent,
                         name,
