@@ -1,0 +1,763 @@
+"""A team's players served under the team, with the players router's own checks.
+
+```python
+players_router = FastAPIRouter(
+    players, prefix="/players", context=player_context, dependencies=[Depends(require_coach)]
+)
+teams_router = FastAPIRouter(
+    teams, prefix="/teams", context=team_context, children={"players": players_router}
+)
+```
+
+`GET /teams/1/players` is the players resource's page with `team_id` fixed to
+1, and `POST /teams/1/players` its create with `team_id` filled from the path.
+The team is fetched first through the teams resource's get, so a missing or
+hidden team is a 404. Each sub-route runs the checks of both routers and reads
+each side's rows under that side's own context.
+"""
+
+import logging
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, ClassVar
+
+import pytest
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient as FastAPIClient
+from litestar import Litestar, Request
+from litestar.connection import ASGIConnection
+from litestar.di import NamedDependency, Provide
+from litestar.exceptions import NotAuthorizedException, PermissionDeniedException
+from litestar.handlers.base import BaseRouteHandler
+from litestar.testing import TestClient as LitestarClient
+
+import ferro
+from ferro import (
+    Field,
+    Forward,
+    Model,
+    Read,
+    Relation,
+    Reverse,
+    RowPolicy,
+    RowSecurity,
+    Write,
+    engines,
+)
+from ferro.rest import Resource
+from ferro.rest.fastapi import FastAPIRouter, install
+from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality"),
+    pytest.mark.filterwarnings("ignore:ferro auto-migrate.*row-level security"),
+]
+
+FRAMEWORKS = ["fastapi", "litestar"]
+JSON = "application/json"
+PROBLEM = "application/problem+json"
+
+
+class Team(Model):
+    __ferro_table__ = "subroute_team"
+    __ferro_dtos__ = {"TeamCard": Read(lambda team: (team.id, team.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    league_id: str | None = None
+
+    players: Relation[list["Player"]] = Reverse("team_id")
+    badges: Relation[list["Badge"]] = Reverse("team_id")
+
+
+class Player(Model):
+    __ferro_table__ = "subroute_player"
+    __ferro_dtos__ = {
+        "PlayerCard": Read(lambda player: (player.id, player.name, player.team_id)),
+        "PlayerCreate": Write(lambda player: (player.name,)),
+        "PlayerSigned": Write(lambda player: (player.name, player.team_id)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    team_id: int = Field(foreign_key=Team)
+    club_id: str | None = None
+
+    team: Relation[Team] = Forward("team_id")
+
+
+class Article(Model):
+    __ferro_table__ = "subroute_article"
+    __ferro_dtos__ = {"ArticleCard": Read(lambda article: (article.id, article.title))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+
+
+class Badge(Model):
+    """A model with row security, which SQLite would serve unfiltered."""
+
+    __ferro_table__ = "subroute_badge"
+    __ferro_dtos__ = {"BadgeCard": Read(lambda badge: (badge.id, badge.team_id))}
+    __ferro_rls__: ClassVar = RowSecurity(
+        RowPolicy(column="tenant_id", setting="app.tenant_id")
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    tenant_id: int
+    team_id: int = Field(foreign_key=Team)
+
+
+TeamCard = Team.dtos()["TeamCard"]
+PlayerCard = Player.dtos()["PlayerCard"]
+PlayerCreate = Player.dtos()["PlayerCreate"]
+PlayerSigned = Player.dtos()["PlayerSigned"]
+
+teams = Resource(Team, read=TeamCard)
+players = Resource(Player, read=PlayerCard, create=PlayerCreate)
+scoped_teams = Resource(Team, read=TeamCard, scope={"league_id": "league"})
+scoped_players = Resource(
+    Player, read=PlayerCard, create=PlayerCreate, scope={"club_id": "club"}
+)
+
+
+def _not_found(model: str, pk: int) -> dict[str, Any]:
+    return {
+        "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+        "title": "Not found",
+        "status": 404,
+        "detail": f"No {model} has the id {pk}.",
+    }
+
+
+def _answer(response: Any) -> tuple[int, str, Any]:
+    return (
+        response.status_code,
+        response.headers["content-type"].split(";")[0],
+        response.json(),
+    )
+
+
+async def _seed(db_url: str) -> None:
+    """Teams 1 (league l1) and 2 (league l2); Ada, Bea (club c1) and Cy (c2) in team 1, Dee in team 2."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Team.bulk_create(
+            [Team(name="Owls", league_id="l1"), Team(name="Hawks", league_id="l2")]
+        )
+        await Player.bulk_create(
+            [
+                Player(name="Ada", team_id=1, club_id="c1"),
+                Player(name="Bea", team_id=1, club_id="c1"),
+                Player(name="Cy", team_id=1, club_id="c2"),
+                Player(name="Dee", team_id=2, club_id="c1"),
+            ]
+        )
+
+
+def _app(
+    framework: str,
+    *,
+    teams_resource: Resource[Any] = teams,
+    players_resource: Resource[Any] = players,
+    team_router: dict[str, Any] | None = None,
+    player_router: dict[str, Any] | None = None,
+    app: dict[str, Any] | None = None,
+) -> Any:
+    """An app serving the teams router, with the players router as its child, and the players router."""
+    if framework == "fastapi":
+        players_router: Any = FastAPIRouter(
+            players_resource, prefix="/players", **(player_router or {})
+        )
+        teams_router: Any = FastAPIRouter(
+            teams_resource,
+            prefix="/teams",
+            children={"players": players_router},
+            **(team_router or {}),
+        )
+        served = FastAPI(**(app or {}))
+        served.include_router(teams_router)
+        served.include_router(players_router)
+        install(served)
+        return served
+    players_router = LitestarRouter(
+        players_resource, path="/players", **(player_router or {})
+    )
+    teams_router = LitestarRouter(
+        teams_resource,
+        path="/teams",
+        children={"players": players_router},
+        **(team_router or {}),
+    )
+    return Litestar(
+        [teams_router, players_router], plugins=[FerroPlugin()], **(app or {})
+    )
+
+
+@contextmanager
+def _client(framework: str, *, raise_server_exceptions: bool = False, **app: Any):
+    if framework == "fastapi":
+        with FastAPIClient(
+            _app(framework, **app), raise_server_exceptions=raise_server_exceptions
+        ) as client:
+            yield client
+    else:
+        with LitestarClient(app=_app(framework, **app)) as client:
+            yield client
+
+
+@contextmanager
+def _errors_logged() -> Iterator[list[logging.LogRecord]]:
+    """The records `ferro.rest` logs at ERROR; Litestar resets the root handlers at startup."""
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("ferro.rest")
+    keep = Keep(logging.ERROR)
+    logger.addHandler(keep)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(keep)
+
+
+calls: list[str] = []
+
+
+# -- Litestar copies the child router's guards and dependencies onto the sub-route ----
+
+
+def litestar_user(request: Request) -> dict[str, Any]:
+    calls.append("current_user")
+    return {
+        "league": request.headers.get("x-league"),
+        "club": request.headers.get("x-club"),
+    }
+
+
+def roster() -> str:
+    calls.append("roster")
+    return "spring"
+
+
+async def litestar_team_context(
+    current_user: NamedDependency[dict[str, Any]],
+) -> dict[str, Any]:
+    calls.append("team_context")
+    return {"league": current_user["league"], "club": "c1"}
+
+
+async def litestar_player_context(
+    current_user: NamedDependency[dict[str, Any]], roster: NamedDependency[str]
+) -> dict[str, Any]:
+    calls.append("player_context")
+    assert roster == "spring"
+    return {"club": current_user["club"]}
+
+
+def require_coach(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if connection.headers.get("x-coach") != "yes":
+        raise NotAuthorizedException("coaches only")
+
+
+def require_member(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if connection.headers.get("x-member") != "yes":
+        raise PermissionDeniedException("members only")
+
+
+def _litestar_checked(team_context: Any, player_context: Any, user_on: str) -> Any:
+    user = {"current_user": Provide(litestar_user, sync_to_thread=False)}
+    return {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {
+            "context": team_context,
+            "guards": [require_coach],
+            "dependencies": user if user_on == "routers" else {},
+        },
+        "player_router": {
+            "context": player_context,
+            "guards": [require_member],
+            "dependencies": {
+                "roster": Provide(roster, sync_to_thread=False),
+                **(user if user_on == "routers" else {}),
+            },
+        },
+        "app": {"dependencies": user if user_on == "app" else {}},
+    }
+
+
+BOTH = {"x-coach": "yes", "x-member": "yes", "x-league": "l1", "x-club": "c2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("user_on", ["app", "routers"])
+async def test_a_litestar_sub_route_runs_both_routers_checks_and_contexts(
+    db_url, user_on
+):
+    await _seed(db_url)
+    app = _litestar_checked(litestar_team_context, litestar_player_context, user_on)
+    with _client("litestar", **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers=BOTH)
+        served_calls = list(calls)
+        no_member = client.get("/teams/1/players", headers={**BOTH, "x-member": "no"})
+        no_coach = client.get("/teams/1/players", headers={**BOTH, "x-coach": "no"})
+
+    # Team 1 is in the team context's league; Cy is the one player in the player context's club.
+    assert _answer(served) == (
+        200,
+        JSON,
+        {"items": [{"id": 3, "name": "Cy", "team_id": 1}], "next_cursor": None},
+    )
+    assert served_calls.count("current_user") == 1, served_calls
+    assert served_calls.count("roster") == 1, served_calls
+    assert no_member.status_code == 403, no_member.text
+    assert no_coach.status_code == 401, no_coach.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_two_litestar_routers_given_one_context_function_run_it_once(db_url):
+    await _seed(db_url)
+    app = _litestar_checked(litestar_team_context, litestar_team_context, "app")
+    with _client("litestar", **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers=BOTH)
+        served_calls = list(calls)
+
+    # Both sides read the team context: club c1.
+    assert _answer(served) == (
+        200,
+        JSON,
+        {
+            "items": [
+                {"id": 1, "name": "Ada", "team_id": 1},
+                {"id": 2, "name": "Bea", "team_id": 1},
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert served_calls.count("team_context") == 1, served_calls
+
+
+# -- one request/answer table, on both frameworks ---------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_sub_route_request_table_answers_alike_on_both_frameworks(
+    db_url, framework
+):
+    """Each framework against the same expected table, so they answer alike."""
+    await _seed(db_url)
+    with _client(framework) as client:
+        every = client.get("/teams/1/players")
+        first = client.get("/teams/1/players", params={"limit": 2})
+        rest = client.get(
+            "/teams/1/players",
+            params={"limit": 2, "after": first.json()["next_cursor"]},
+        )
+        created = client.post("/teams/1/players", json={"name": "Grace"})
+        missing_list = client.get("/teams/99/players")
+        missing_create = client.post("/teams/99/players", json={"name": "Hal"})
+
+    ada, bea, cy = (
+        {"id": 1, "name": "Ada", "team_id": 1},
+        {"id": 2, "name": "Bea", "team_id": 1},
+        {"id": 3, "name": "Cy", "team_id": 1},
+    )
+    assert _answer(every) == (
+        200,
+        JSON,
+        {"items": [ada, bea, cy], "next_cursor": None},
+    )
+    status, content_type, body = _answer(first)
+    assert (status, content_type, body["items"]) == (200, JSON, [ada, bea])
+    assert isinstance(body["next_cursor"], str)
+    assert _answer(rest) == (200, JSON, {"items": [cy], "next_cursor": None})
+    assert _answer(created) == (201, JSON, {"id": 5, "name": "Grace", "team_id": 1})
+    assert _answer(missing_list) == (404, PROBLEM, _not_found("Team", 99))
+    assert _answer(missing_create) == (404, PROBLEM, _not_found("Team", 99))
+    async with engines.session():
+        names = [player.name for player in await Player.select().order_by("id").all()]
+    assert names == ["Ada", "Bea", "Cy", "Dee", "Grace"]
+
+
+# -- both routers' checks ---------------------------------------------------------------
+
+
+async def fastapi_require_coach(x_coach: str | None = Header(default=None)) -> None:
+    if x_coach != "yes":
+        raise HTTPException(403, "coaches only")
+
+
+async def fastapi_require_login(x_login: str | None = Header(default=None)) -> None:
+    if x_login is None:
+        raise HTTPException(401, "Sign in first")
+
+
+def litestar_require_login(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if "x-login" not in connection.headers:
+        raise NotAuthorizedException("Sign in first")
+
+
+def _checks(framework: str) -> dict[str, Any]:
+    if framework == "fastapi":
+        return {
+            "team_router": {"dependencies": [Depends(fastapi_require_login)]},
+            "player_router": {"dependencies": [Depends(fastapi_require_coach)]},
+        }
+    return {
+        "team_router": {"guards": [litestar_require_login]},
+        "player_router": {"guards": [require_coach]},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_each_routers_check_refuses_both_sub_routes_with_its_own_answer(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    with _client(framework, **_checks(framework)) as client:
+        coach_refusal = _answer(client.get("/players", headers={"x-login": "ada"}))
+        login_refusal = _answer(client.get("/teams", headers={"x-coach": "yes"}))
+        statement_records.clear()
+        refused = [
+            _answer(send("/teams/1/players", headers=headers, **body))
+            for send, body in (
+                (client.get, {}),
+                (client.post, {"json": {"name": "Hal"}}),
+            )
+            for headers in ({"x-login": "ada"}, {"x-coach": "yes"})
+        ]
+        sent = list(statement_records)
+        allowed = client.get(
+            "/teams/1/players", headers={"x-login": "ada", "x-coach": "yes"}
+        )
+
+    assert coach_refusal[0] == (403 if framework == "fastapi" else 401)
+    assert login_refusal[0] == 401
+    assert refused == [coach_refusal, login_refusal, coach_refusal, login_refusal]
+    assert [record for record in sent if record.operation == "fetch"] == []
+    assert allowed.status_code == 200, allowed.text
+
+
+# -- each side's own context and scope --------------------------------------------------
+
+
+def fastapi_user(
+    x_league: str | None = Header(default=None),
+    x_club: str | None = Header(default=None),
+) -> dict[str, Any]:
+    calls.append("current_user")
+    return {"league": x_league, "club": x_club}
+
+
+async def fastapi_team_context(
+    user: dict[str, Any] = Depends(fastapi_user),
+) -> dict[str, Any]:
+    return {"league": user["league"]}
+
+
+async def fastapi_player_context(
+    user: dict[str, Any] = Depends(fastapi_user),
+) -> dict[str, Any]:
+    return {"club": user["club"]}
+
+
+async def litestar_scope_team_context(
+    current_user: NamedDependency[dict[str, Any]],
+) -> dict[str, Any]:
+    return {"league": current_user["league"]}
+
+
+async def litestar_scope_player_context(
+    current_user: NamedDependency[dict[str, Any]],
+) -> dict[str, Any]:
+    return {"club": current_user["club"]}
+
+
+def _scoped(framework: str) -> dict[str, Any]:
+    if framework == "fastapi":
+        team_context, player_context, app = (
+            fastapi_team_context,
+            fastapi_player_context,
+            {},
+        )
+    else:
+        team_context, player_context = (
+            litestar_scope_team_context,
+            litestar_scope_player_context,
+        )
+        app = {
+            "dependencies": {
+                "current_user": Provide(litestar_user, sync_to_thread=False)
+            }
+        }
+    return {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {"context": team_context},
+        "player_router": {"context": player_context},
+        "app": app,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_each_side_reads_its_own_context_and_scope(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    headers = {"x-league": "l1", "x-club": "c1"}
+    with _client(framework, **_scoped(framework)) as client:
+        calls.clear()
+        listed = client.get("/teams/1/players", headers=headers)
+        listed_calls = list(calls)
+        calls.clear()
+        statement_records.clear()
+        hidden = client.get("/teams/2/players", headers=headers)
+        hidden_records = list(statement_records)
+        hidden_calls = list(calls)
+
+    assert _answer(listed) == (
+        200,
+        JSON,
+        {
+            "items": [
+                {"id": 1, "name": "Ada", "team_id": 1},
+                {"id": 2, "name": "Bea", "team_id": 1},
+            ],
+            "next_cursor": None,
+        },
+    )
+    assert _answer(hidden) == (404, PROBLEM, _not_found("Team", 2))
+    assert [
+        (record.operation, 'FROM "subroute_team"' in record.sql)
+        for record in hidden_records
+    ] == [("fetch", True)]
+    assert listed_calls.count("current_user") == 1, listed_calls
+    assert hidden_calls.count("current_user") == 1, hidden_calls
+
+
+# -- the routes the child resource serves -----------------------------------------------
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+@pytest.mark.parametrize(
+    ("child", "absent", "present"),
+    [
+        (Resource(Player, read=PlayerCard), "post", "get"),
+        (
+            Resource(
+                Player, read=PlayerCard, create=PlayerCreate, routes=("create", "get")
+            ),
+            "get",
+            "post",
+        ),
+    ],
+    ids=["no-create", "no-page"],
+)
+def test_a_route_the_child_does_not_serve_is_not_added(
+    framework, child, absent, present
+):
+    with _client(framework, players_resource=child) as client:
+        refused = getattr(client, absent)("/teams/1/players")
+        schema = "/openapi.json" if framework == "fastapi" else "/schema/openapi.json"
+        document = client.get(schema).json()
+    assert refused.status_code == 405, refused.text
+    assert set(document["paths"]["/teams/{id}/players"]) == {present}
+
+
+# -- the session the parent router opens ------------------------------------------------
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+@pytest.mark.parametrize(
+    "option", [{"require_session": True}, {"using": "elsewhere"}], ids=str
+)
+def test_a_sub_route_runs_under_the_parent_routers_session_options(framework, option):
+    """The teams router's own list and both sub-routes are refused alike."""
+    requests = [
+        ("get", "/teams", {}),
+        ("get", "/teams/1/players", {}),
+        ("post", "/teams/1/players", {"json": {"name": "Hal"}}),
+    ]
+    answers = []
+    if framework == "fastapi":
+        with _client(
+            framework,
+            raise_server_exceptions=True,
+            team_router=option,
+            player_router={"require_session": False},
+        ) as client:
+            for method, path, body in requests:
+                with pytest.raises(Exception) as raised:
+                    getattr(client, method)(path, **body)
+                answers.append((type(raised.value), str(raised.value)))
+    else:
+        with (
+            _errors_logged() as logged,
+            _client(
+                framework,
+                team_router=option,
+                player_router={"require_session": False},
+            ) as client,
+        ):
+            for method, path, body in requests:
+                logged.clear()
+                status = getattr(client, method)(path, **body).status_code
+                answers.append((status, [record.getMessage() for record in logged]))
+    assert answers[0] == answers[1] == answers[2], answers
+    if "require_session" in option:
+        assert "require_session=True" in str(answers[0])
+
+
+# -- refusals when the parent router is built --------------------------------------------
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_each_children_entry_the_router_cannot_serve_is_refused_naming_the_fix(
+    framework,
+):
+    router = FastAPIRouter if framework == "fastapi" else LitestarRouter
+    root = "prefix" if framework == "fastapi" else "path"
+
+    def build(resource: Resource[Any], **options: Any) -> Any:
+        return router(resource, **{root: "/x"}, **options)
+
+    players_router = build(players)
+    articles_router = build(Resource(Article, read=Article.dtos()["ArticleCard"]))
+    signed_router = build(Resource(Player, read=PlayerCard, create=PlayerSigned))
+
+    with pytest.raises(TypeError) as roster:
+        build(teams, children={"roster": players_router})
+    with pytest.raises(TypeError) as article:
+        build(teams, children={"players": articles_router})
+    with pytest.raises(TypeError) as resource:
+        build(teams, children={"players": players})
+    with pytest.raises(TypeError) as signed:
+        build(teams, children={"players": signed_router})
+    with pytest.raises(TypeError) as server_filled:
+        Resource._refuse_server_filled(PlayerSigned, {"team_id": "id"})
+
+    assert "roster" in str(roster.value)
+    assert "its reverse relations are players and badges" in str(roster.value)
+    assert 'roster: Relation[list[Player]] = Reverse("team_id")' in str(roster.value)
+    assert "Player" in str(article.value) and "Article" in str(article.value)
+    assert f"the {router.__name__} that serves Player" in str(article.value)
+    assert router.__name__ in str(resource.value)
+    assert "Resource" in str(resource.value)
+    assert str(signed.value) == str(server_filled.value)
+    for refusal in (roster, article, resource, signed):
+        assert "Fix it" in str(refusal.value), refusal.value
+
+
+def test_a_litestar_dependency_both_routers_provide_differently_is_refused():
+    def other_user() -> dict[str, Any]:
+        return {}
+
+    players_router = LitestarRouter(
+        players,
+        path="/players",
+        dependencies={"current_user": Provide(litestar_user, sync_to_thread=False)},
+    )
+    with pytest.raises(TypeError) as refused:
+        LitestarRouter(
+            teams,
+            path="/teams",
+            children={"players": players_router},
+            dependencies={"current_user": Provide(other_user, sync_to_thread=False)},
+        )
+    assert "'current_user'" in str(refused.value)
+    assert "another key" in str(refused.value)
+
+
+# -- the OpenAPI document ---------------------------------------------------------------
+
+
+def test_each_apps_document_lists_the_sub_routes_answers():
+    fastapi = FastAPIClient(_app("fastapi")).get("/openapi.json").json()
+    with LitestarClient(app=_app("litestar")) as client:
+        litestar = client.get("/schema/openapi.json").json()
+    for document in (fastapi, litestar):
+        operations = document["paths"]["/teams/{id}/players"]
+        listed, posted = operations["get"]["responses"], operations["post"]["responses"]
+        own = document["paths"]["/players"]["get"]["responses"]
+        assert listed["200"] == own["200"]
+        assert posted["201"]["content"][JSON]["schema"] == {
+            "$ref": "#/components/schemas/PlayerCard"
+        }
+        for responses in (listed, posted):
+            assert PROBLEM in responses["404"]["content"], responses
+    page = fastapi["paths"]["/players"]["get"]["responses"]["200"]["content"][JSON]
+    assert "PlayerCard" in page["schema"]["$ref"]
+
+
+# -- the app's startup check reaches the child resource ---------------------------------
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_child_resource_sqlite_would_serve_unfiltered_stops_the_app(
+    db_url, framework
+):
+    """Only the teams router is served; its sub-route serves the badges resource."""
+    badges = Resource(Badge, read=Badge.dtos()["BadgeCard"])
+
+    @asynccontextmanager
+    async def lifespan(app: Any):
+        await ferro.connect(db_url, auto_migrate=True)
+        yield
+
+    if framework == "fastapi":
+        badges_router: Any = FastAPIRouter(badges, prefix="/badges")
+        app: Any = FastAPI(lifespan=lifespan)
+        app.include_router(
+            FastAPIRouter(teams, prefix="/teams", children={"badges": badges_router})
+        )
+        install(app)
+        client: Any = FastAPIClient(app)
+    else:
+        badges_router = LitestarRouter(badges, path="/badges")
+        app = Litestar(
+            [LitestarRouter(teams, path="/teams", children={"badges": badges_router})],
+            plugins=[FerroPlugin()],
+            lifespan=[lifespan],
+        )
+        client = LitestarClient(app=app)
+    with pytest.raises(BaseException) as info:
+        with client:
+            pass
+    error = info.value
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    assert isinstance(error, TypeError), repr(error)
+    assert "Badge, which declares row security" in str(error)
+
+
+# -- the resource's own fixed= -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_page_and_create_fix_a_column_on_top_of_the_scope(db_url):
+    await _seed(db_url)
+    async with engines.session():
+        page = await scoped_players.page({"club": "c1"}, fixed={"team_id": 1})
+        created = await scoped_players.create(
+            {"club": "c1"}, PlayerCreate(name="Lin"), fixed={"team_id": 1}
+        )
+        row = await Player.get(created.id)
+    assert [card.name for card in page.items] == ["Ada", "Bea"]
+    assert (created.team_id, row.team_id, row.club_id) == (1, 1, "c1")
