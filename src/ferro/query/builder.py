@@ -34,6 +34,7 @@ from .._core import (
     clear_m2m_links,
     count_filtered,
     delete_filtered,
+    delete_reading_relations,
     fetch_filtered,
     remove_m2m_links,
     render_count,
@@ -1631,12 +1632,11 @@ class Query(Generic[T]):
             )
         compiled = compile_query(self, "count")
         route = await self._transaction_or_using()
-        return await delete_filtered(
+        return await delete_reading_relations(
             model_identity(self.model_cls),
             compiled.wire_json,
             route,
             secret_values=compiled.secret_values,
-            relation_paths=True,
         )
 
     @terminal

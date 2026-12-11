@@ -717,7 +717,13 @@ async def delete_filtered(
     route: RouteHandle,
     *,
     secret_values: Iterable[object] = ...,
-    relation_paths: bool = False,
+) -> int: ...
+async def delete_reading_relations(
+    name: str,
+    query_ir_json: str,
+    route: RouteHandle,
+    *,
+    secret_values: Iterable[object] = ...,
 ) -> int: ...
 async def update_filtered(
     name: str,

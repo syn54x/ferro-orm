@@ -4730,9 +4730,6 @@ fn related_rows(
 ///     route (RouteHandle): The resolved route.
 ///     secret_values (Iterable[object]): The secret-typed literals the query
 ///         compiled with, masked in the log.
-///     relation_paths (bool): The envelope is a count's, whose conditions
-///         may read relation paths (see [`build_delete`]). Only the REST
-///         resource's delete passes it.
 ///
 /// Returns:
 ///     int: Rows deleted.
@@ -4740,8 +4737,49 @@ fn related_rows(
 /// # Errors
 /// `PyRuntimeError` on planning or execute failure.
 #[pyfunction]
-#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None, relation_paths=false))]
+#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None))]
 pub fn delete_filtered<'py>(
+    py: Python<'py>,
+    name: String,
+    query_ir_json: String,
+    route: Py<crate::state::RouteHandle>,
+    secret_values: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    send_delete(py, name, query_ir_json, route, secret_values, false)
+}
+
+/// Delete rows matching a count's query, whose conditions may read relation
+/// paths: each such predicate is a correlated `EXISTS` (see
+/// [`build_delete`]). Only the REST resource's delete calls it.
+///
+/// Args:
+///     name (str): Model class name.
+///     query_ir_json (str): Serialized Query IR envelope JSON of a count.
+///     route (RouteHandle): The resolved route.
+///     secret_values (Iterable[object]): The secret-typed literals the query
+///         compiled with, masked in the log.
+///
+/// Returns:
+///     int: Rows deleted.
+///
+/// # Errors
+/// `PyRuntimeError` on planning or execute failure; `PyValueError` for a
+/// paged query, a many-to-many owner or a left-joined relation path.
+#[pyfunction]
+#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None))]
+pub fn delete_reading_relations<'py>(
+    py: Python<'py>,
+    name: String,
+    query_ir_json: String,
+    route: Py<crate::state::RouteHandle>,
+    secret_values: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    send_delete(py, name, query_ir_json, route, secret_values, true)
+}
+
+/// Send the `DELETE` [`build_delete`] builds, with or without
+/// `relation_paths`, and clear the model from the identity map.
+fn send_delete<'py>(
     py: Python<'py>,
     name: String,
     query_ir_json: String,
