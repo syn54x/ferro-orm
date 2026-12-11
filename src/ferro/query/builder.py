@@ -1599,6 +1599,42 @@ class Query(Generic[T]):
             secret_values=compiled.secret_values,
         )
 
+    async def _delete_through_keys(self) -> int:
+        """Delete the rows the query matches by their keys, its relation paths included.
+
+        The conditions and their joins go into a subquery of the matching
+        rows' primary keys, `DELETE FROM t WHERE t.pk IN (SELECT t.pk FROM t
+        JOIN ... WHERE ...)`, so no row is read and none locked, and the count
+        is what the database let it delete. Only the REST resource's delete
+        uses it; `delete()` refuses a relation path.
+
+        Raises:
+            ValueError: The query pages, includes, or runs over a
+                many-to-many relation, which a delete by keys would ignore.
+        """
+        self._refuse_lock("delete()")
+        if (
+            self._limit is not None
+            or self._offset is not None
+            or self._after is not None
+            or self._before is not None
+            or self._includes
+            or self._m2m_context is not None
+        ):
+            raise ValueError(
+                "a delete through keys deletes every row its conditions match; "
+                "drop the paging, include() or many-to-many owner first"
+            )
+        compiled = compile_query(self, "count")
+        route = await self._transaction_or_using()
+        return await delete_filtered(
+            model_identity(self.model_cls),
+            compiled.wire_json,
+            route,
+            secret_values=compiled.secret_values,
+            through_keys=True,
+        )
+
     @terminal
     async def exists(self: "Query[T]") -> bool:
         """Return whether any row matches.

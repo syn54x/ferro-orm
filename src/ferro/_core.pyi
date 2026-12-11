@@ -717,6 +717,7 @@ async def delete_filtered(
     route: RouteHandle,
     *,
     secret_values: Iterable[object] = ...,
+    through_keys: bool = False,
 ) -> int: ...
 async def update_filtered(
     name: str,
@@ -762,6 +763,7 @@ async def render_delete(
     route: RouteHandle,
     *,
     secret_values: Iterable[object] = ...,
+    through_keys: bool = False,
 ) -> RenderedParts: ...
 async def add_m2m_links(
     join_table: str,

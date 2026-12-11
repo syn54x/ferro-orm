@@ -4567,14 +4567,27 @@ pub fn delete_record(
 
 /// Parse and check a query delete's plan.
 ///
+/// With `through_keys` the plan is a count's, whose conditions may traverse
+/// relations: [`build_delete`] selects its keys and deletes by them.
+///
 /// # Errors
-/// `PyValueError` for a plan a delete cannot run: paging, a traversal, a
-/// projection or a `SET`.
-fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
+/// `PyValueError` for a plan a delete cannot run: paging, a traversal (but
+/// `through_keys`), a many-to-many owner, a projection or a `SET`.
+fn delete_plan(query_ir_json: &str, through_keys: bool) -> PyResult<QueryPlan> {
     let plan = query_plan_from_ir_json(query_ir_json)?;
     validate_set_shape(&plan, "delete")?;
-    validate_paging_shape(&plan, "delete")?;
-    reject_traversal_on_mutation(&plan, "delete")?;
+    if through_keys {
+        validate_paging_shape(&plan, "count")?;
+        if plan.m2m.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "a delete through keys cannot run over a many-to-many relation; \
+                 unlink its rows with remove() or clear() instead",
+            ));
+        }
+    } else {
+        validate_paging_shape(&plan, "delete")?;
+        reject_traversal_on_mutation(&plan, "delete")?;
+    }
     reject_unsupported_materialization(&plan, "delete")?;
     Ok(plan)
 }
@@ -4583,6 +4596,12 @@ fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
 /// [`delete_filtered`] and [`render_delete`] share. On Postgres it reads
 /// the table's cached catalog.
 ///
+/// With `through_keys`, the conditions and their relation joins go into a
+/// subquery of the matching rows' keys, `DELETE FROM t WHERE t.pk IN (SELECT
+/// t.pk FROM t JOIN ... WHERE ...)`, so a delete needs no `DELETE ... JOIN`,
+/// reads no other column and takes no lock: its row count is what the
+/// database's own delete rights let it delete.
+///
 /// # Errors
 /// `PyRuntimeError` for an unregistered model or a failed catalog probe;
 /// `PyTypeError` / `PyValueError` for a value or relation path the plan
@@ -4590,28 +4609,60 @@ fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
 async fn build_delete(
     plan: &mut QueryPlan,
     name: &str,
+    through_keys: bool,
     engine: &EngineHandle,
     exec: Executor<'_>,
     backend: Dialect,
 ) -> PyResult<BuiltStatement> {
-    let table_name = crate::state::registered_model(name)?.table_name.clone();
+    let schema = crate::state::registered_model(name)?;
+    let table_name = schema.table_name.clone();
     plan.postgres_enum_udt = postgres_table_catalog(&table_name, engine, exec, backend)
         .await?
         .enum_udt
         .clone();
+    // The key subquery's joins, resolved before any statement is built: a
+    // sea-query statement is not `Send`, so none may live across an await.
+    let keyed = if through_keys {
+        let pk = schema.meta.pk_col.clone().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "{name} has no primary key to delete its rows by"
+            ))
+        })?;
+        let join_plan = query_join_plan(plan, &table_name, &[])?;
+        populate_hop_bind_context(plan, &join_plan, engine, exec, backend).await?;
+        Some((pk, join_plan))
+    } else {
+        None
+    };
     let (sql, values) = {
         let mut delete = Query::delete();
-        // Qualified by the root table alias (#269): both dialects accept
-        // `table.column` in `DELETE ... WHERE`, and uniform qualification across
-        // every walker avoids retrofitting the mutating paths when joins reach
-        // them later.
-        delete
-            .from_table(Alias::new(&table_name))
-            .cond_where(query_condition_for_backend(
-                plan,
-                backend,
-                Some(&table_name),
-            )?);
+        delete.from_table(Alias::new(&table_name));
+        match &keyed {
+            Some((pk, join_plan)) => {
+                let key = (Alias::new(&table_name), Alias::new(pk));
+                let mut keys = Query::select();
+                keys.column(key.clone()).from(Alias::new(&table_name));
+                apply_relation_joins(&mut keys, join_plan)?;
+                keys.cond_where(query_condition_with_joins(
+                    plan,
+                    backend,
+                    &table_name,
+                    join_plan,
+                )?);
+                delete.and_where(Expr::col(key).in_subquery(keys));
+            }
+            // Qualified by the root table alias (#269): both dialects accept
+            // `table.column` in `DELETE ... WHERE`, and uniform qualification
+            // across every walker avoids retrofitting the mutating paths when
+            // joins reach them later.
+            None => {
+                delete.cond_where(query_condition_for_backend(
+                    plan,
+                    backend,
+                    Some(&table_name),
+                )?);
+            }
+        }
         sea_query_build_for_backend!(delete, backend)
     };
     Ok(BuiltStatement::from_sea(sql, &values))
@@ -4622,9 +4673,12 @@ async fn build_delete(
 /// Args:
 ///     name (str): Model class name.
 ///     query_ir_json (str): Serialized Query IR envelope JSON.
-///     tx_id (str | None): Optional active transaction.
-///     using (str | None): Connection override.
-///     session_id (str | None): Session-scoped routing when set.
+///     route (RouteHandle): The resolved route.
+///     secret_values (Iterable[object]): The secret-typed literals the query
+///         compiled with, masked in the log.
+///     through_keys (bool): The envelope is a count's, whose conditions may
+///         traverse relations, and the rows are deleted by their keys (see
+///         [`build_delete`]). Only the REST resource's delete passes it.
 ///
 /// Returns:
 ///     int: Rows deleted.
@@ -4632,15 +4686,16 @@ async fn build_delete(
 /// # Errors
 /// `PyRuntimeError` on planning or execute failure.
 #[pyfunction]
-#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None))]
+#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None, through_keys=false))]
 pub fn delete_filtered<'py>(
     py: Python<'py>,
     name: String,
     query_ir_json: String,
     route: Py<crate::state::RouteHandle>,
     secret_values: Option<Bound<'py, PyAny>>,
+    through_keys: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut plan = delete_plan(&query_ir_json)?;
+    let mut plan = delete_plan(&query_ir_json, through_keys)?;
     let log = operation_log(py, "delete", &route.get().connection_name, |py| {
         query_secret_values(py, &name, &plan, secret_values.as_ref())
     })?;
@@ -4661,7 +4716,8 @@ pub fn delete_filtered<'py>(
         let exec = Executor::new(scope.connection(), &engine);
 
         let outcome = async {
-            let statement = build_delete(&mut plan, &name, &engine, exec, backend).await?;
+            let statement =
+                build_delete(&mut plan, &name, through_keys, &engine, exec, backend).await?;
             let rows_affected = exec
                 .execute(&statement.sql, &statement.binds)
                 .await
@@ -5046,6 +5102,7 @@ pub fn render_update<'py>(
 ///     route (RouteHandle): The resolved route.
 ///     secret_values (Iterable[object]): The secret-typed literals the query
 ///         compiled with, masked in the answer.
+///     through_keys (bool): As for `delete_filtered`.
 ///
 /// Returns:
 ///     tuple[str, tuple, tuple[bool, ...], str]: The SQL, the parameters
@@ -5054,20 +5111,26 @@ pub fn render_update<'py>(
 /// # Errors
 /// The errors `delete_filtered` raises before it sends.
 #[pyfunction]
-#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None))]
+#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None, through_keys=false))]
 pub fn render_delete<'py>(
     py: Python<'py>,
     name: String,
     query_ir_json: String,
     route: Py<crate::state::RouteHandle>,
     secret_values: Option<Bound<'py, PyAny>>,
+    through_keys: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut plan = delete_plan(&query_ir_json)?;
+    let mut plan = delete_plan(&query_ir_json, through_keys)?;
     let secrets = query_secret_values(py, &name, &plan, secret_values.as_ref())?;
     let log = operation_log(py, "delete", &route.get().connection_name, no_secrets)?;
     let rendering = async move {
         render_on_route!(route, secrets, |engine, exec, backend| build_delete(
-            &mut plan, &name, engine, exec, backend
+            &mut plan,
+            &name,
+            through_keys,
+            engine,
+            exec,
+            backend
         ))
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, rendering))
