@@ -16,6 +16,7 @@ written, so a hidden or missing row on either side is a 404.
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import logging
 from collections.abc import Iterator
@@ -47,7 +48,7 @@ from ferro import (
 from ferro.query.builder import Query
 from ferro.raw import execute, fetch_all, fetch_one
 from ferro.rest import Resource
-from ferro.rest._membership import add_member
+from ferro.rest._membership import add_member, remove_member
 from ferro.rest.fastapi import FastAPIRouter, install
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
 
@@ -710,6 +711,94 @@ async def test_adds_through_two_relations_of_one_pair_at_once_both_return(
     async with engines.session():
         assert [row.id for row in await team.fans.all()] == [fan.id]
         assert [row.id for row in await fan.blocked.all()] == [team.id]
+
+
+# -- the owner row's lock, and a member deleted under a link ----------------------------------
+
+
+def _change(side: str, change: Any, rows: type[Rows]) -> Any:
+    """A membership change of Open and Di, through the tournament's relation or the player's."""
+    if side == "tournament side":
+        return functools.partial(
+            change,
+            tournaments,
+            "players",
+            players,
+            owner_context={"region": "east"},
+            owner_pk=rows.open,
+            child_context={"league": "a"},
+            child_pk=rows.di,
+        )
+    return functools.partial(
+        change,
+        players,
+        "tournaments",
+        tournaments,
+        owner_context={"league": "a"},
+        owner_pk=rows.di,
+        child_context={"region": "east"},
+        child_pk=rows.open,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("change", [add_member, remove_member], ids=["add", "remove"])
+@pytest.mark.parametrize("side", ["tournament side", "player side"])
+async def test_a_membership_change_locks_its_owner_row_and_reads_the_member(
+    db_url, statement_records, change, side
+):
+    rows = await _seed(db_url)
+    owner = (
+        "membership_tournament" if side == "tournament side" else "membership_player"
+    )
+    statement_records.clear()
+    async with engines.session():
+        await _change(side, change, rows)()
+    sent = [r.sql for r in statement_records if r.operation != "catalog"]
+    [owner_fetch, member_check] = [sql for sql in sent if sql.startswith("SELECT")]
+
+    assert f'FROM "{owner}"' in owner_fetch, owner_fetch
+    if db_url.startswith("postgres"):
+        assert owner_fetch.endswith(f' FOR NO KEY UPDATE OF "{owner}"'), owner_fetch
+    else:
+        assert sent.index("BEGIN IMMEDIATE") < sent.index(owner_fetch), sent
+    assert " FOR " not in member_check, member_check
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_member_deleted_between_its_check_and_its_link_is_a_404(
+    db_url, monkeypatch, framework
+):
+    """Another transaction deletes the player after the PUT found it and before the link is written."""
+    rows = await _seed(db_url)
+    async with engines.session():
+        gone = await MembershipPlayer.create(name="Gil", rating=3, league="a")
+    checked = Query.exists
+
+    async def delete_after_the_check(self: Query[Any]) -> bool:
+        async def delete() -> None:
+            async with engines.session():
+                await MembershipPlayer.where(
+                    lambda membership_player: membership_player.id == gone.id
+                ).delete()
+
+        found = await checked(self)
+        # A fresh context, so the delete runs and commits in its own session.
+        await asyncio.create_task(delete(), context=contextvars.Context())
+        return found
+
+    monkeypatch.setattr(Query, "exists", delete_after_the_check)
+    with _errors_logged() as logged, _client(framework) as client:
+        answer = client.put(
+            f"/tournaments/{rows.open}/players/{gone.id}", headers=HEADERS
+        )
+
+    assert _answer(answer) == (404, PROBLEM, _not_found("MembershipPlayer", gone.id))
+    assert logged == []
+    assert (rows.open, gone.id) not in await _links()
 
 
 # -- a member table the database role can only read ----------------------------------------
