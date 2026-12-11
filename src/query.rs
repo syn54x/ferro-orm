@@ -14,13 +14,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-/// Reject any relation-traversal shape on a WHERE tree (used by mutating walkers).
-///
-/// UPDATE/DELETE with relation joins would need multi-table mutation semantics no
-/// backend portably supports, so the Python builder never emits `joins` on a
-/// mutating payload. A leaf carrying a relation `path` here (or a non-empty `joins`
-/// list, checked by the caller) can only be misuse — fail loud rather than silently
-/// drop the traversal filter.
 /// Whether a predicate has a leaf on a relation path. An existence test
 /// correlates its own subquery to the root, so it reads the root's columns.
 fn reads_a_relation_path(node: &QueryNode) -> bool {
@@ -34,6 +27,13 @@ fn reads_a_relation_path(node: &QueryNode) -> bool {
     }
 }
 
+/// Reject any relation-traversal shape on a WHERE tree (used by mutating walkers).
+///
+/// UPDATE/DELETE with relation joins would need multi-table mutation semantics no
+/// backend portably supports, so the Python builder never emits `joins` on a
+/// mutating payload. A leaf carrying a relation `path` here (or a non-empty `joins`
+/// list, checked by the caller) can only be misuse — fail loud rather than silently
+/// drop the traversal filter.
 fn reject_non_empty_leaf_path(node: &QueryNode) -> Result<(), String> {
     match node {
         QueryNode::Leaf { column, path, .. } => {

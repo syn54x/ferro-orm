@@ -763,7 +763,6 @@ async def render_delete(
     route: RouteHandle,
     *,
     secret_values: Iterable[object] = ...,
-    relation_paths: bool = False,
 ) -> RenderedParts: ...
 async def add_m2m_links(
     join_table: str,

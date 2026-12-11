@@ -58,6 +58,7 @@ from ferro.raw import execute, fetch_one
 from ferro.rest import Problem, Resource, problem_for
 from ferro.rest.fastapi import FastAPIRouter, install
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
+from tests._pg_lock_wait import named_url, until_a_backend_waits_on_a_lock
 
 pytestmark = pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality")
 
@@ -829,12 +830,14 @@ async def test_a_delete_inside_the_apps_plain_transaction_deletes_the_row(db_url
 # -- a row another transaction moves out of reach while a write waits -----------------------
 
 
-async def _while_another_transaction_moves_the_row(write: Any, move: Any) -> Any:
-    """Run `move` in a transaction that holds the row for 0.5 s, and `write` meanwhile.
+async def _while_another_transaction_moves_the_row(
+    name: str, write: Any, move: Any
+) -> Any:
+    """Run `move` in a transaction that holds the row until `write` waits on it.
 
-    The write starts once the row is moved but not committed, so it waits on
-    the row's lock and then meets the committed row. Returns what `write`
-    returned or raised.
+    The write starts once the row is moved but not committed, and the move
+    commits once a backend named `name` waits on the row's lock, so the write
+    meets the committed row. Returns what `write` returned or raised.
     """
     moved = asyncio.Event()
 
@@ -842,7 +845,7 @@ async def _while_another_transaction_moves_the_row(write: Any, move: Any) -> Any
         async with engines.session(), transaction():
             await move()
             moved.set()
-            await asyncio.sleep(0.5)
+            await until_a_backend_waits_on_a_lock(name)
 
     async def writer() -> Any:
         await moved.wait()
@@ -860,7 +863,8 @@ async def _while_another_transaction_moves_the_row(write: Any, move: Any) -> Any
 async def test_a_write_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
     db_url, write, moved_by
 ):
-    await _seed(db_url)
+    url, name = named_url(db_url)
+    await _seed(url)
     async with engines.session():
         await Article.create(title="Mine", slug="mine", tenant_id=7, owner_id=3)
     if moved_by == "the scope":
@@ -873,6 +877,7 @@ async def test_a_write_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
         change = {"published": False}
 
     written = await _while_another_transaction_moves_the_row(
+        name,
         lambda: (
             resource.delete(dict(CONTEXT), 1)
             if write == "delete"
@@ -892,13 +897,15 @@ async def test_a_delete_waiting_on_a_row_moved_to_a_hidden_related_row_is_404_an
     db_url,
 ):
     """The note moves to a retired writer while the delete under `writer.active` waits."""
-    await ferro.connect(db_url, auto_migrate=True)
+    url, name = named_url(db_url)
+    await ferro.connect(url, auto_migrate=True)
     async with engines.session():
         active = await DeleteWriter.create(active=True)
         retired = await DeleteWriter.create(active=False)
         note = await DeleteNote.create(writer_id=active.id)
 
     deleted = await _while_another_transaction_moves_the_row(
+        name,
         lambda: notes_by_active_writers.delete({}, note.id),
         lambda: DeleteNote.where(lambda delete_note: delete_note.id == note.id).update(
             writer_id=retired.id

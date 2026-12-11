@@ -15,7 +15,6 @@ written, so a hidden or missing row on either side is a 404.
 """
 
 import asyncio
-import contextlib
 import contextvars
 import functools
 import logging
@@ -51,6 +50,7 @@ from ferro.rest import Resource
 from ferro.rest._membership import add_member, remove_member
 from ferro.rest.fastapi import FastAPIRouter, install
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
+from tests._pg_lock_wait import named_url, until_a_backend_waits_on_a_lock
 
 pytestmark = [pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality")]
 
@@ -575,8 +575,25 @@ async def test_each_routers_check_refuses_every_membership_route(
 # -- changes at once ----------------------------------------------------------------------
 
 
-def _hold_each_step_for_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hold each of two changes after its locked fetch, and after its check, until the other gets there too, or 0.5 s."""
+def _racing(db_url: str) -> tuple[str, str | None]:
+    """The URL two racing changes connect with, and the name their backends carry on Postgres.
+
+    SQLite has no activity to watch and needs none: `BEGIN IMMEDIATE` makes
+    the second change wait for the first before its first statement.
+    """
+    return named_url(db_url) if db_url.startswith("postgres") else (db_url, None)
+
+
+def _hold_each_step_for_the_other(
+    monkeypatch: pytest.MonkeyPatch, name: str | None
+) -> None:
+    """Hold each of two changes after its locked fetch, and after its check, until the other gets there too or waits on a lock.
+
+    `name` is the `application_name` of the changes' Postgres backends; with
+    `None`, on SQLite, nothing is held.
+    """
+    if name is None:
+        return
 
     def held(method: Any, applies: Any) -> Any:
         arrived = 0
@@ -589,8 +606,7 @@ def _hold_each_step_for_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
                 arrived += 1
                 if arrived == 2:
                     both.set()
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(both.wait(), 0.5)
+                await until_a_backend_waits_on_a_lock(name, unless=both)
             return result
 
         return run_then_wait
@@ -616,8 +632,9 @@ async def test_two_concurrent_adds_of_one_pair_both_return_and_leave_one_link(
     db_url, monkeypatch, second
 ):
     """The second add runs through the same relation, or through the player's side of it."""
-    rows = await _seed(db_url)
-    _hold_each_step_for_the_other(monkeypatch)
+    url, name = _racing(db_url)
+    rows = await _seed(url)
+    _hold_each_step_for_the_other(monkeypatch, name)
 
     from_tournament = functools.partial(
         add_member,
@@ -676,13 +693,14 @@ async def test_adds_through_two_relations_of_one_pair_at_once_both_return(
     db_url, monkeypatch
 ):
     """A fan joins a team's fans while blocking the team, each through its own model's relation."""
-    await ferro.connect(db_url, auto_migrate=True)
+    url, name = _racing(db_url)
+    await ferro.connect(url, auto_migrate=True)
     async with engines.session():
         team = await MembershipTeam.create()
         fan = await MembershipFan.create()
     teams = Resource(MembershipTeam, read=MembershipTeam.dtos()["TeamCard"])
     fans = Resource(MembershipFan, read=MembershipFan.dtos()["FanCard"])
-    _hold_each_step_for_the_other(monkeypatch)
+    _hold_each_step_for_the_other(monkeypatch, name)
 
     results = await _changed_at_once(
         functools.partial(
