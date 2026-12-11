@@ -1,9 +1,14 @@
 """Add and remove a member of one row's many-to-many relation, with no web framework in it.
 
 A membership change is a change to the owner row, so it runs as the update
-route does: in `transaction(immediate=True)`, the owner fetched under a row
-lock. Two adds of one member then run one after the other, and the second
-finds the link the first wrote.
+route does: in `transaction(immediate=True)`, with the owner row locked. The
+lock is `FOR NO KEY UPDATE` on Postgres, which the `FOR KEY SHARE` lock a
+link's foreign-key check takes does not wait on, so changes through
+different owners never wait on each other's locks, whichever side or
+relation each runs through. The child row is only read, under its own
+scope, so a child resource over a table the database role may only read
+still serves its rows as members. A link is written with `ON CONFLICT DO
+NOTHING`, so two adds of one pair at once both succeed and leave one link.
 """
 
 from collections.abc import Mapping
@@ -31,23 +36,26 @@ async def _locked_members(
     Run it inside `transaction(immediate=True)`.
 
     Raises:
-        Problem: The not-found problem (404) for the owner, or for the child,
-            when no row its resource reaches has that key.
+        Problem: The not-found problem (404) for the owner, or else for the
+            child, when no row its resource reaches has that key.
     """
     owner_model, child_model = owner.model, child.model
     members_descriptor(
         f"{relation} of {owner_model.__name__}", child_model, owner_model, relation
     )
-    locked = owner._reachable_rows(owner_context).where(
-        _field_eq(owner_model.__ferro_pk__, owner_pk)
+    row = await (
+        owner._reachable_rows(owner_context)
+        .where(_field_eq(owner_model.__ferro_pk__, owner_pk))
+        ._for_no_key_update()
+        .first()
     )
-    row = await locked.for_update().first()
     if row is None:
         raise not_found(ModelDoesNotExist(owner_model, owner_pk))
-    found = child._reachable_rows(child_context).where(
-        _field_eq(child_model.__ferro_pk__, child_pk)
-    )
-    if not await found.exists():
+    if not await (
+        child._reachable_rows(child_context)
+        .where(_field_eq(child_model.__ferro_pk__, child_pk))
+        .exists()
+    ):
         raise not_found(ModelDoesNotExist(child_model, child_pk))
     return getattr(row, relation)
 
@@ -91,9 +99,9 @@ async def add_member(
         members = await _locked_members(
             owner, relation, child, owner_context, owner_pk, child_context, child_pk
         )
-        key = child.model.__ferro_pk__
-        if not await members.where(_field_eq(key, child_pk)).exists():
-            await members.add(_by_key(owner, relation, child, child_pk))
+        await members._link(
+            (_by_key(owner, relation, child, child_pk),), skip_linked=True
+        )
 
 
 async def remove_member(

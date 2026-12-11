@@ -209,10 +209,11 @@ def sub_route_column(
     Raises:
         TypeError: `child` is not a `router`; `name` is not a reverse or
             many-to-many relation of the parent's model, naming its reverse
-            relations and the declaration to add; the child router serves
-            another model than the relation's; the child's resource fills the
-            key column through `scope=` or `server_values=`; the child
-            serves `create` with a write DTO that lists the key column; or,
+            and many-to-many relations and the declaration to add; the child
+            router serves another model than the relation's; the child's
+            resource fills the key column through `scope=` or
+            `server_values=`; the child serves `create` with a write DTO that
+            lists the key column; or,
             for a many-to-many relation whose membership writes are served,
             the parent's primary key has the name of the member's path
             parameter. Each names its fix.
@@ -258,11 +259,15 @@ def sub_route_column(
             )
         return None
     if relation is None:
-        listed = (
-            f"its reverse relations are {_joined(list(reverse))}"
-            if reverse
-            else "it declares none"
-        )
+        found = [
+            *(
+                [f"its reverse relations are {_joined(list(reverse))}"]
+                if reverse
+                else []
+            ),
+            *([_many_to_many_listed(model)] if many else []),
+        ]
+        listed = ", and ".join(found) or "it declares none"
         columns = _key_columns_to(served, model)
         line = reverse_line(
             name, served.__name__, columns[0] if columns else "<that column>", None
@@ -274,9 +279,9 @@ def sub_route_column(
             f"{model.__name__}, then declare {line} on {model.__name__}"
         )
         raise TypeError(
-            f"{where}: {model.__name__} has no reverse relation named {name}, "
-            f"and {listed}. Fix it: "
-            f"{'name one of them, or ' if reverse else ''}{declare}."
+            f"{where}: {model.__name__} has no reverse or many-to-many relation "
+            f"named {name}, and {listed}. Fix it: "
+            f"{'name one of them, or ' if found else ''}{declare}."
         )
     related = getattr(target, "__name__", str(relation.to))
     if target is not served:

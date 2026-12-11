@@ -15,10 +15,13 @@ written, so a hidden or missing row on either side is a 404.
 """
 
 import asyncio
+import contextlib
+import functools
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import quote, urlparse, urlunparse
 
 import pytest
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -42,7 +45,7 @@ from ferro import (
     engines,
 )
 from ferro.query.builder import Query
-from ferro.raw import fetch_all
+from ferro.raw import execute, fetch_all, fetch_one
 from ferro.rest import Resource
 from ferro.rest._membership import add_member
 from ferro.rest.fastapi import FastAPIRouter, install
@@ -450,11 +453,12 @@ async def test_a_hidden_or_missing_row_on_either_side_is_a_404_and_writes_no_lin
             for t, p, model, pk in cases
             for send in (client.put, client.delete)
         ]
-        answers.append(
+        answers.extend(
             (
-                _answer(client.get("/tournaments/999/players", headers=HEADERS)),
-                (404, PROBLEM, _not_found("MembershipTournament", 999)),
+                _answer(client.get(f"/tournaments/{pk}/players", headers=HEADERS)),
+                (404, PROBLEM, _not_found("MembershipTournament", pk)),
             )
+            for pk in (rows.far, 999)
         )
         writes = [
             record.operation
@@ -567,51 +571,191 @@ async def test_each_routers_check_refuses_every_membership_route(
     assert allowed.status_code == 200, allowed.text
 
 
-# -- two adds of one member at once -------------------------------------------------------
+# -- changes at once ----------------------------------------------------------------------
+
+
+def _hold_each_step_for_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold each of two changes after its locked fetch, and after its check, until the other gets there too, or 0.5 s."""
+
+    def held(method: Any, applies: Any) -> Any:
+        arrived = 0
+        both = asyncio.Event()
+
+        async def run_then_wait(self: Query[Any], *args: Any, **kwargs: Any) -> Any:
+            nonlocal arrived
+            result = await method(self, *args, **kwargs)
+            if applies(self):
+                arrived += 1
+                if arrived == 2:
+                    both.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(both.wait(), 0.5)
+            return result
+
+        return run_then_wait
+
+    monkeypatch.setattr(
+        Query, "first", held(Query.first, lambda query: query._for_update)
+    )
+    monkeypatch.setattr(Query, "exists", held(Query.exists, lambda query: True))
+
+
+async def _changed_at_once(*changes: Any) -> list[Any]:
+    async def run(change: Any) -> None:
+        async with engines.session():
+            await change()
+
+    return await asyncio.gather(*(run(c) for c in changes), return_exceptions=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
-async def test_two_concurrent_adds_of_one_member_both_return_and_leave_one_link(
-    db_url, monkeypatch
+@pytest.mark.parametrize("second", ["tournament side", "player side"])
+async def test_two_concurrent_adds_of_one_pair_both_return_and_leave_one_link(
+    db_url, monkeypatch, second
 ):
+    """The second add runs through the same relation, or through the player's side of it."""
     rows = await _seed(db_url)
-    arrived = 0
-    both = asyncio.Event()
-    checked = Query.exists
+    _hold_each_step_for_the_other(monkeypatch)
 
-    async def exists_then_wait(self: Query[Any]) -> bool:
-        # Hold each add after its membership check until the other has checked too, or 0.5 s.
-        nonlocal arrived
-        found = await checked(self)
-        if self._m2m_context is not None:
-            arrived += 1
-            if arrived == 2:
-                both.set()
-            try:
-                await asyncio.wait_for(both.wait(), 0.5)
-            except TimeoutError:
-                pass
-        return found
-
-    monkeypatch.setattr(Query, "exists", exists_then_wait)
-
-    async def put() -> None:
-        async with engines.session():
-            await add_member(
-                tournaments,
-                "players",
-                players,
-                owner_context={"region": "east"},
-                owner_pk=rows.open,
-                child_context={"league": "a"},
-                child_pk=rows.di,
-            )
-
-    results = await asyncio.gather(put(), put(), return_exceptions=True)
+    from_tournament = functools.partial(
+        add_member,
+        tournaments,
+        "players",
+        players,
+        owner_context={"region": "east"},
+        owner_pk=rows.open,
+        child_context={"league": "a"},
+        child_pk=rows.di,
+    )
+    from_player = functools.partial(
+        add_member,
+        players,
+        "tournaments",
+        tournaments,
+        owner_context={"league": "a"},
+        owner_pk=rows.di,
+        child_context={"region": "east"},
+        child_pk=rows.open,
+    )
+    results = await _changed_at_once(
+        from_tournament,
+        from_tournament if second == "tournament side" else from_player,
+    )
 
     assert results == [None, None]
     assert (await _links()).count((rows.open, rows.di)) == 1
+
+
+class MembershipTeam(Model):
+    """A team and its fans: one relation of a pair whose other model declares its own."""
+
+    __ferro_table__ = "membership_team"
+    __ferro_dtos__ = {"TeamCard": Read(lambda membership_team: (membership_team.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    fans: Relation[list["MembershipFan"]] = ManyToMany(through="membership_team_fans")
+
+
+class MembershipFan(Model):
+    __ferro_table__ = "membership_fan"
+    __ferro_dtos__ = {"FanCard": Read(lambda membership_fan: (membership_fan.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+
+    blocked: Relation[list[MembershipTeam]] = ManyToMany(
+        through="membership_fan_blocked"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_adds_through_two_relations_of_one_pair_at_once_both_return(
+    db_url, monkeypatch
+):
+    """A fan joins a team's fans while blocking the team, each through its own model's relation."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        team = await MembershipTeam.create()
+        fan = await MembershipFan.create()
+    teams = Resource(MembershipTeam, read=MembershipTeam.dtos()["TeamCard"])
+    fans = Resource(MembershipFan, read=MembershipFan.dtos()["FanCard"])
+    _hold_each_step_for_the_other(monkeypatch)
+
+    results = await _changed_at_once(
+        functools.partial(
+            add_member,
+            teams,
+            "fans",
+            fans,
+            owner_context={},
+            owner_pk=team.id,
+            child_context={},
+            child_pk=fan.id,
+        ),
+        functools.partial(
+            add_member,
+            fans,
+            "blocked",
+            teams,
+            owner_context={},
+            owner_pk=fan.id,
+            child_context={},
+            child_pk=team.id,
+        ),
+    )
+
+    assert results == [None, None]
+    async with engines.session():
+        assert [row.id for row in await team.fans.all()] == [fan.id]
+        assert [row.id for row in await fan.blocked.all()] == [team.id]
+
+
+# -- a member table the database role can only read ----------------------------------------
+
+READER_PASSWORD = "membership-reader"
+
+
+def _role_url(db_url: str, role: str) -> str:
+    parsed = urlparse(db_url)
+    netloc = (
+        f"{quote(role, safe='')}:{quote(READER_PASSWORD, safe='')}@{parsed.hostname}"
+    )
+    if parsed.port:
+        netloc += f":{parsed.port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_member_whose_table_the_role_can_only_read_is_linked_and_unlinked(
+    db_url, pg_role, framework
+):
+    """The tournaments router runs as a role with SELECT alone on the players' table."""
+    rows = await _seed(db_url)
+    role = pg_role("reader")
+    async with engines.session():
+        schema = (await fetch_one("SELECT current_schema() AS s"))["s"]
+        await execute(
+            f"CREATE ROLE \"{role}\" LOGIN NOSUPERUSER PASSWORD '{READER_PASSWORD}'"
+        )
+        await execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
+        await execute(f'GRANT SELECT ON "membership_player" TO "{role}"')
+        await execute(f'GRANT SELECT, UPDATE ON "membership_tournament" TO "{role}"')
+        await execute(f'GRANT SELECT, INSERT, DELETE ON "{LINKS}" TO "{role}"')
+    await ferro.connect(_role_url(db_url, role), name="reader")
+    path = f"/tournaments/{rows.cup}/players/{rows.ada}"
+
+    with _client(framework, tournament_router={"using": "reader"}) as client:
+        added = client.put(path, headers=HEADERS)
+        linked = await _links()
+        removed = client.delete(path, headers=HEADERS)
+
+    assert (added.status_code, removed.status_code) == (204, 204), added.text
+    assert (rows.cup, rows.ada) in linked
+    assert (rows.cup, rows.ada) not in await _links()
 
 
 # -- the session the parent router opens ------------------------------------------------
@@ -759,3 +903,31 @@ def test_a_parent_key_named_as_the_member_parameter_is_refused(framework):
         f"rename MembershipSeries.membership_player_id, or leave 'players' out "
         f"of children=."
     ), refused.value
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_children_key_naming_no_relation_lists_the_many_to_many_ones(framework):
+    with pytest.raises(TypeError) as refused:
+        if framework == "fastapi":
+            child: Any = FastAPIRouter(
+                players, prefix="/players", context=fastapi_player_context
+            )
+            FastAPIRouter(
+                tournaments,
+                prefix="/tournaments",
+                context=fastapi_tournament_context,
+                children={"playerz": child},
+            )
+        else:
+            child = LitestarRouter(
+                players, path="/players", context=litestar_player_context
+            )
+            LitestarRouter(
+                tournaments,
+                path="/tournaments",
+                context=litestar_tournament_context,
+                children={"playerz": child},
+            )
+    message = str(refused.value)
+    assert "players (to MembershipPlayer)" in message, message
+    assert "Fix it: name one of them" in message, message

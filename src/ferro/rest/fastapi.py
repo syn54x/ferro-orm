@@ -622,9 +622,9 @@ class FastAPIRouter(APIRouter):
                 router's resource serves `update`, at
                 `/{<primary key>}/<name>/{<related model in snake case>_<its
                 primary key>}` as `PUT`, which links that member, and
-                `DELETE`, which unlinks it, each answering 204 under a row
-                lock on the parent. The parent row is fetched first through
-                this router's resource, and a member through the related
+                `DELETE`, which unlinks it, each answering 204 with the
+                parent row locked. The parent row is fetched through this
+                router's resource, and a member read through the related
                 resource's scope, so a missing or hidden one answers 404.
                 Each sub-route runs this router's dependencies, then the
                 child router's, and hands each resource its own router's
