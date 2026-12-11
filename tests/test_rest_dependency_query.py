@@ -1,0 +1,222 @@
+"""A query parameter the route's own dependencies read is never an unknown list parameter.
+
+A list route refuses a query parameter that is not a filter, a sort, a
+limit or a cursor. A parameter the router's `dependencies=` or its
+`context=` function reads, or on a sub-route either router's, is the app's
+own and is left to them. A filter column with the name of such a
+parameter is refused before the app serves a request.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated, Any
+
+import pytest
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.testclient import TestClient as FastAPIClient
+from litestar import Litestar
+from litestar.di import NamedDependency, Provide
+from litestar.exceptions import NotAuthorizedException
+from litestar.params import QueryParameter
+from litestar.testing import TestClient as LitestarClient
+
+import ferro
+from ferro import Field, Forward, Model, Read, Relation, Reverse, engines
+from ferro.rest import Resource
+from ferro.rest.fastapi import FastAPIRouter, install
+from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+FRAMEWORKS = ["fastapi", "litestar"]
+UNKNOWN = "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/"
+
+
+class DepQueryWidget(Model):
+    __ferro_table__ = "dep_query_widget"
+    __ferro_dtos__ = {"WidgetCard": Read(lambda widget: (widget.id, widget.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    tenant: str
+
+    parts: Relation[list["DepQueryPart"]] = Reverse("widget_id")
+
+
+class DepQueryPart(Model):
+    __ferro_table__ = "dep_query_part"
+    __ferro_dtos__ = {"PartCard": Read(lambda part: (part.id, part.name))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    tenant: str
+    widget_id: int = Field(foreign_key=DepQueryWidget)
+
+    widget: Relation[DepQueryWidget] = Forward("widget_id")
+
+
+WidgetCard = DepQueryWidget.dtos()["WidgetCard"]
+PartCard = DepQueryPart.dtos()["PartCard"]
+widgets = Resource(
+    DepQueryWidget,
+    read=WidgetCard,
+    scope={"tenant": "tenant"},
+    filters=lambda widget: (widget.name,),
+)
+parts = Resource(
+    DepQueryPart,
+    read=PartCard,
+    scope={"tenant": "tenant"},
+    filters=lambda part: (part.name,),
+)
+
+
+async def _seed(db_url: str) -> None:
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await DepQueryWidget.bulk_create(
+            [
+                DepQueryWidget(name="Gear", tenant="a"),
+                DepQueryWidget(name="Cog", tenant="b"),
+            ]
+        )
+        await DepQueryPart.bulk_create(
+            [
+                DepQueryPart(name="Tooth", tenant="a", widget_id=1),
+                DepQueryPart(name="Hub", tenant="a", widget_id=1),
+            ]
+        )
+
+
+# -- FastAPI: a router dependency reads ?api_key=, the context function ?tenant= ------
+
+
+async def fastapi_require_key(api_key: str | None = Query(default=None)) -> None:
+    if api_key != "k":
+        raise HTTPException(status_code=401)
+
+
+async def fastapi_context(tenant: str = Query()) -> dict[str, Any]:
+    return {"tenant": tenant}
+
+
+async def fastapi_reads_name(name: str | None = Query(default=None)) -> None:
+    """A dependency that reads ?name=, the name of a filter column."""
+
+
+def _fastapi(widget_dependencies: list[Any] | None = None) -> FastAPI:
+    checked = [Depends(fastapi_require_key)]
+    parts_router = FastAPIRouter(
+        parts, prefix="/parts", context=fastapi_context, dependencies=checked
+    )
+    widgets_router = FastAPIRouter(
+        widgets,
+        prefix="/widgets",
+        context=fastapi_context,
+        dependencies=widget_dependencies or checked,
+        children={"parts": parts_router},
+    )
+    app = FastAPI()
+    app.include_router(widgets_router)
+    app.include_router(parts_router)
+    install(app)
+    return app
+
+
+# -- Litestar: the same, as dependencies Litestar resolves ----------------------------
+
+
+async def litestar_require_key(
+    api_key: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
+    if api_key != "k":
+        raise NotAuthorizedException()
+    return True
+
+
+async def litestar_context(
+    tenant: Annotated[str, QueryParameter()], key_checked: NamedDependency[bool]
+) -> dict[str, Any]:
+    return {"tenant": tenant}
+
+
+async def litestar_reads_name(
+    name: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
+    return True
+
+
+def _litestar(widget_dependencies: dict[str, Any] | None = None) -> Litestar:
+    checked = {"key_checked": Provide(litestar_require_key)}
+    parts_router = LitestarRouter(
+        parts, path="/parts", context=litestar_context, dependencies=checked
+    )
+    widgets_router = LitestarRouter(
+        widgets,
+        path="/widgets",
+        context=litestar_context,
+        dependencies=widget_dependencies or checked,
+        children={"parts": parts_router},
+    )
+    return Litestar([widgets_router, parts_router], plugins=[FerroPlugin()])
+
+
+@contextmanager
+def _client(framework: str, **app: Any) -> Iterator[Any]:
+    if framework == "fastapi":
+        with FastAPIClient(_fastapi(**app)) as client:
+            yield client
+    else:
+        with LitestarClient(app=_litestar(**app)) as client:
+            yield client
+
+
+LISTS = {
+    "own list": ("/widgets", ["Gear"]),
+    "sub-route list": ("/widgets/1/parts", ["Tooth", "Hub"]),
+    "child's own list": ("/parts", ["Tooth", "Hub"]),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("listed", list(LISTS))
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_list_leaves_the_query_parameters_its_dependencies_read_to_them(
+    db_url, framework, listed
+):
+    await _seed(db_url)
+    path, names = LISTS[listed]
+    with _client(framework) as client:
+        served = client.get(path, params={"api_key": "k", "tenant": "a"})
+        filtered = client.get(
+            path, params={"api_key": "k", "tenant": "a", "name": names[-1]}
+        )
+        no_key = client.get(path, params={"tenant": "a"})
+        unknown = client.get(
+            path, params={"api_key": "k", "tenant": "a", "colour": "red"}
+        )
+    assert served.status_code == 200, served.text
+    assert [card["name"] for card in served.json()["items"]] == names
+    assert filtered.status_code == 200, filtered.text
+    assert [card["name"] for card in filtered.json()["items"]] == names[-1:]
+    assert no_key.status_code == 401, no_key.text
+    assert unknown.status_code == 422, unknown.text
+    assert unknown.json()["type"] == UNKNOWN
+    assert "colour" in unknown.json()["detail"]
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_filter_column_a_dependency_also_reads_stops_the_app(framework):
+    """The app is refused before it serves a request, naming both and the fix."""
+    if framework == "fastapi":
+        app: Any = _fastapi(widget_dependencies=[Depends(fastapi_reads_name)])
+        client: Any = FastAPIClient(app)
+    else:
+        app = _litestar(
+            widget_dependencies={"key_checked": Provide(litestar_reads_name)}
+        )
+        client = LitestarClient(app=app)
+    with pytest.raises(TypeError) as refused, client:
+        pass
+    message = str(refused.value)
+    assert "name" in message and "DepQueryWidget" in message, message
+    assert "filters=" in message and "Fix it:" in message, message
