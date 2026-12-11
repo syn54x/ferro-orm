@@ -225,6 +225,20 @@ def member_parameter(child: "Resource[Any]") -> str:
     return f"{_snake(child.model.__name__)}_{child.model.__ferro_pk__}"
 
 
+def sub_route_using(using: str | None, child: Any) -> str | None:
+    """Return the connection a sub-route runs on: the one either router names.
+
+    Args:
+        using: The parent router's `using=`.
+        child: The child router, whose `using=` is read when the parent's is
+            unset.
+
+    Returns:
+        The connection name, `None` for the default one.
+    """
+    return child.using if using is None else using
+
+
 def sub_route_column(
     router: type, parent: "Resource[Any]", name: str, child: Any, *, using: str | None
 ) -> str | None:
@@ -278,13 +292,12 @@ def sub_route_column(
             f"and its context. Fix it: pass the {cls} that serves {related}."
         )
     served = child.resource.model
-    if child.using != using:
+    if None not in (using, child.using) and child.using != using:
         raise TypeError(
-            f"{where}: this router has using={using!r} and the {name} router "
-            f"using={child.using!r}, so the sub-route would fetch the "
-            f"{model.__name__} row on one connection and the {served.__name__} "
-            f"rows on the other. Fix it: give both routers the same using=, or "
-            f"leave {name!r} out of children=."
+            f"{where}: this router names the connection {using!r} and the {name} "
+            f"router names {child.using!r}, and a sub-route runs in one session, "
+            f"on one connection. Fix it: give both routers the same using=, leave "
+            f"using= unset on one of them, or leave {name!r} out of children=."
         )
     if name in many:
         related = getattr(target, "__name__", target)

@@ -881,12 +881,48 @@ async def test_membership_routes_require_a_session_when_either_router_does(
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-def test_membership_routers_on_two_connections_are_refused_when_built(framework):
+def test_membership_routers_naming_two_connections_are_refused_when_built(framework):
     with pytest.raises(TypeError) as refused:
-        _app(framework, tournament_router={"using": "elsewhere"})
-    assert "using='elsewhere' and the players router using=None" in str(
-        refused.value
+        _app(
+            framework,
+            tournament_router={"using": "elsewhere"},
+            player_router={"using": "other"},
+        )
+    assert (
+        "names the connection 'elsewhere' and the players router names 'other'"
+        in str(refused.value)
     ), refused.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize(
+    ("tournaments_on", "players_on"),
+    [("reports", None), (None, "reports")],
+    ids=["parent only", "child only"],
+)
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_membership_routes_run_on_the_connection_either_router_names(
+    db_url, framework, tournaments_on, players_on, statement_records
+):
+    rows = await _seed(db_url)
+    await ferro.connect(db_url, name="reports")
+    statement_records.clear()
+    with _client(
+        framework,
+        tournament_router={"using": tournaments_on},
+        player_router={"using": players_on},
+    ) as client:
+        added = client.put(
+            f"/tournaments/{rows.open}/players/{rows.di}", headers=HEADERS
+        )
+        listed = client.get(f"/tournaments/{rows.open}/players", headers=HEADERS)
+    connections = {record.connection for record in statement_records}
+    assert added.status_code == 204, added.text
+    assert listed.status_code == 200, listed.text
+    assert statement_records
+    assert connections == {"reports"}, connections
+    assert (rows.open, rows.di) in await _links()
 
 
 # -- refusals -----------------------------------------------------------------------------

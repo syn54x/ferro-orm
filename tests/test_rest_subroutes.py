@@ -701,12 +701,23 @@ async def test_a_sub_route_requires_a_session_when_either_router_does(
     assert created.status_code == 201, created.text
 
 
-@pytest.mark.parametrize(
-    ("teams_on", "players_on"),
-    [(None, "tenant_rw"), ("tenant_rw", None), ("reports", "tenant_rw")],
-)
+REFUSED_CONNECTIONS = [("reports", "tenant_rw"), ("tenant_rw", "reports")]
+
+
+def _two_connections(router: str, parent: str, child: str, name: str) -> str:
+    """The refusal of a parent and a child router that name two connections."""
+    return (
+        f"{router}(children={{'{name}': ...}}): this router names the connection "
+        f"{parent!r} and the {name} router names {child!r}, and a sub-route runs "
+        f"in one session, on one connection. Fix it: give both routers the same "
+        f"using=, leave using= unset on one of them, or leave '{name}' out of "
+        f"children=."
+    )
+
+
+@pytest.mark.parametrize(("teams_on", "players_on"), REFUSED_CONNECTIONS)
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-def test_routers_on_two_connections_are_refused_when_the_parent_router_is_built(
+def test_routers_naming_two_connections_are_refused_when_the_parent_router_is_built(
     framework, teams_on, players_on
 ):
     """Building a router touches no database, so this runs once, not per backend."""
@@ -717,29 +728,35 @@ def test_routers_on_two_connections_are_refused_when_the_parent_router_is_built(
             player_router={"using": players_on},
         )
     router = "FastAPIRouter" if framework == "fastapi" else "LitestarRouter"
-    assert str(refused.value) == (
-        f"{router}(children={{'players': ...}}): this router has "
-        f"using={teams_on!r} and the players router using={players_on!r}, so "
-        f"the sub-route would fetch the SubrouteTeam row on one connection and "
-        f"the SubroutePlayer rows on the other. Fix it: give both routers the "
-        f"same using=, or leave 'players' out of children=."
+    assert str(refused.value) == _two_connections(
+        router, teams_on, players_on, "players"
     ), refused.value
 
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
+@pytest.mark.parametrize(
+    ("teams_on", "players_on"),
+    [("reports", "reports"), ("reports", None), (None, "reports")],
+    ids=["both", "parent only", "child only"],
+)
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-async def test_routers_on_one_connection_serve_the_sub_route_on_it(
-    db_url, framework, statement_records
+async def test_a_sub_route_runs_on_the_connection_either_router_names(
+    db_url, framework, teams_on, players_on, statement_records
 ):
+    """A router with no using= names no connection, so the other router's is the sub-route's."""
     await _seed(db_url)
     await ferro.connect(db_url, name="reports")
-    on_reports = {"using": "reports"}
     statement_records.clear()
-    with _client(framework, team_router=on_reports, player_router=on_reports) as client:
+    with _client(
+        framework,
+        team_router={"using": teams_on},
+        player_router={"using": players_on},
+    ) as client:
         listed = client.get("/teams/1/players")
         created = client.post("/teams/1/players", json={"name": "Hal"})
     assert listed.status_code == 200, listed.text
+    assert [card["name"] for card in listed.json()["items"]] == ["Ada", "Bea", "Cy"]
     assert created.status_code == 201, created.text
     assert statement_records
     assert {record.connection for record in statement_records} == {"reports"}
