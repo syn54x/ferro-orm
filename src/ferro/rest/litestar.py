@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails
 
 try:
-    from litestar import Request, Response, Router, delete, get, patch, post
+    from litestar import Request, Response, Router, delete, get, patch, post, put
     from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
@@ -66,6 +66,7 @@ from ferro.model_input import (
 )
 from ferro.reader import ModelReader
 from ferro.rest._openapi import clash_message, dto_components
+from ferro.rest._membership import add_member, remove_member
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
@@ -77,6 +78,7 @@ from ferro.rest.resource import (
     MAX_LIMIT,
     Resource,
     context_refusal,
+    member_parameter,
     page_options,
     sub_route_column,
 )
@@ -916,17 +918,21 @@ class LitestarRouter(Router):
         self,
         name: str,
         child: "LitestarRouter",
-        column: str,
+        column: str | None,
         item: str,
         provided: Mapping[str, Any],
     ) -> list[Any]:
-        """The handlers serving the child resource's page and create under one parent row.
+        """The handlers serving the child resource under one parent row.
 
-        Each handler fetches the parent first, under this router's context,
-        then calls the child resource under the child router's, with
-        `column` fixed to the path's key. Litestar resolves guards and
-        dependencies per layer and the handler belongs to this router, so it
-        carries the child router's own guards and dependencies.
+        For a reverse relation, `column` is the child's key column, and the
+        child's page and create are served with it fixed to the path's key.
+        For a many-to-many relation, `column` is `None`, and the child's page
+        of the parent's members is served, with `PUT` and `DELETE` of one
+        member when this router's resource serves `update`. Each handler
+        reads the parent under this router's context and the child under the
+        child router's. Litestar resolves guards and dependencies per layer
+        and the handler belongs to this router, so it carries the child
+        router's own guards and dependencies.
         """
         parent, resource = self.resource, child.resource
         key = parent.model.__ferro_pk__
@@ -943,13 +949,19 @@ class LitestarRouter(Router):
                 return values[CHILD_CONTEXT_ARGUMENT]
             return {} if child.context is None else values[CONTEXT_ARGUMENT]
 
+        def narrowed(pk: Any) -> dict[str, Any]:
+            """The keyword that narrows the child's page to the parent row's."""
+            if column is None:
+                return {"member_of": (parent.model, name, pk)}
+            return {"fixed": {column: pk}}
+
         async def under_parent(
             values: Mapping[str, Any],
-            answer: Callable[[dict[str, Any]], Awaitable[Any]],
+            answer: Callable[[Any], Awaitable[Any]],
         ) -> Any:
             async def answered() -> Any:
                 await parent.get(values[CONTEXT_ARGUMENT], values[key])
-                return await answer({column: values[key]})
+                return await answer(values[key])
 
             return await _in_route(self, answered)
 
@@ -969,8 +981,8 @@ class LitestarRouter(Router):
                 )
                 return await under_parent(
                     values,
-                    lambda fixed: resource.page(
-                        child_context(values), **options, fixed=fixed
+                    lambda pk: resource.page(
+                        child_context(values), **options, **narrowed(pk)
                     ),
                 )
 
@@ -1000,13 +1012,13 @@ class LitestarRouter(Router):
                     },
                 )(page)
             )
-        if "create" in resource.routes:
+        if column is not None and "create" in resource.routes:
 
             async def create(**values: Any) -> Any:
                 return await under_parent(
                     values,
-                    lambda fixed: resource.create(
-                        child_context(values), values["data"], fixed=fixed
+                    lambda pk: resource.create(
+                        child_context(values), values["data"], fixed={column: pk}
                     ),
                 )
 
@@ -1036,4 +1048,70 @@ class LitestarRouter(Router):
                     },
                 )(create)
             )
+        if column is None and "update" in parent.routes:
+            handlers.extend(
+                self._membership_routes(
+                    name, child, path, contexts, child_context, dependencies
+                )
+            )
         return handlers
+
+    def _membership_routes(
+        self,
+        name: str,
+        child: "LitestarRouter",
+        path: str,
+        contexts: Mapping[str, Any],
+        child_context: Callable[[Mapping[str, Any]], Any],
+        dependencies: Mapping[str, Any],
+    ) -> list[Any]:
+        """The `PUT` and `DELETE` handlers adding and removing one member of a many-to-many relation."""
+        parent, resource = self.resource, child.resource
+        key = parent.model.__ferro_pk__
+        key_type = parent.read.model_fields[key].annotation
+        member = member_parameter(resource)
+        member_type = resource.read.model_fields[resource.model.__ferro_pk__].annotation
+        missing_either = _problem_response(
+            f"No {parent.model.__name__} row this router serves, or no "
+            f"{resource.model.__name__} row the {name} router serves, has this key"
+        )
+
+        def membership(change: Callable[..., Awaitable[None]]) -> Any:
+            async def handler(**values: Any) -> None:
+                await _in_route(
+                    self,
+                    lambda: change(
+                        parent,
+                        name,
+                        resource,
+                        owner_context=values[CONTEXT_ARGUMENT],
+                        owner_pk=values[key],
+                        child_context=child_context(values),
+                        child_pk=values[member],
+                    ),
+                )
+
+            with_parameters(
+                handler,
+                {
+                    **contexts,
+                    key: Annotated[key_type, Parameter()],
+                    member: Annotated[member_type, Parameter()],
+                },
+                None,
+            )
+            setattr(handler, "__ferro_router__", self)
+            # Litestar names an operation after its function, so the two differ.
+            handler.__name__ = handler.__qualname__ = change.__name__
+            return handler
+
+        return [
+            method(
+                f"{path}/{{{member}:{_path_type(member_type)}}}",
+                status_code=204,
+                guards=list(child.guards),
+                dependencies=dependencies,
+                responses={404: missing_either},
+            )(membership(change))
+            for method, change in ((put, add_member), (delete, remove_member))
+        ]

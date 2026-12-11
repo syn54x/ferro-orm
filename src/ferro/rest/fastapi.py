@@ -50,6 +50,7 @@ from ferro.rest._openapi import (
     owner_of_body,
     owner_of_class,
 )
+from ferro.rest._membership import add_member, remove_member
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
@@ -61,6 +62,7 @@ from ferro.rest.resource import (
     MAX_LIMIT,
     Resource,
     context_refusal,
+    member_parameter,
     page_options,
     sub_route_column,
 )
@@ -832,14 +834,20 @@ class FastAPIRouter(APIRouter):
         for name, child in self.children.items():
             self._add_sub_routes(name, child, columns[name])
 
-    def _add_sub_routes(self, name: str, child: "FastAPIRouter", column: str) -> None:
-        """Serve the child resource's page and create under one parent row.
+    def _add_sub_routes(
+        self, name: str, child: "FastAPIRouter", column: str | None
+    ) -> None:
+        """Serve the child resource under one parent row.
 
-        Each handler fetches the parent first, under this router's context,
-        then calls the child resource under the child router's, with
-        `column` fixed to the path's key. FastAPI runs this router's
-        dependencies, then the child router's, which `add_api_route` is
-        given, and resolves a dependency both take once per request.
+        For a reverse relation, `column` is the child's key column, and the
+        child's page and create are served with it fixed to the path's key.
+        For a many-to-many relation, `column` is `None`, and the child's page
+        of the parent's members is served, with `PUT` and `DELETE` of one
+        member when this router's resource serves `update`. Each handler
+        reads the parent under this router's context and the child under the
+        child router's. FastAPI runs this router's dependencies, then the
+        child router's, which `add_api_route` is given, and resolves a
+        dependency both take once per request.
         """
         parent, resource = self.resource, child.resource
         key = parent.model.__ferro_pk__
@@ -852,12 +860,18 @@ class FastAPIRouter(APIRouter):
             if function is not None:
                 contexts[argument] = Annotated[dict[str, Any], Depends(function)]
 
+        def narrowed(pk: Any) -> dict[str, Any]:
+            """The keyword that narrows the child's page to the parent row's."""
+            if column is None:
+                return {"member_of": (parent.model, name, pk)}
+            return {"fixed": {column: pk}}
+
         async def under_parent(
-            values: dict[str, Any], answer: Callable[[dict[str, Any]], Awaitable[Any]]
+            values: dict[str, Any], answer: Callable[[Any], Awaitable[Any]]
         ) -> Any:
             async def answered() -> Any:
                 await parent.get(values.get(CONTEXT_ARGUMENT, {}), values[key])
-                return await answer({column: values[key]})
+                return await answer(values[key])
 
             return await _in_route(values["request"], self, answered)
 
@@ -875,8 +889,10 @@ class FastAPIRouter(APIRouter):
                 )
                 return await under_parent(
                     values,
-                    lambda fixed: resource.page(
-                        values.get(CHILD_CONTEXT_ARGUMENT, {}), **options, fixed=fixed
+                    lambda pk: resource.page(
+                        values.get(CHILD_CONTEXT_ARGUMENT, {}),
+                        **options,
+                        **narrowed(pk),
                     ),
                 )
 
@@ -901,15 +917,15 @@ class FastAPIRouter(APIRouter):
                     ),
                 },
             )
-        if "create" in resource.routes:
+        if column is not None and "create" in resource.routes:
 
             async def create(**values: Any) -> Any:
                 return await under_parent(
                     values,
-                    lambda fixed: resource.create(
+                    lambda pk: resource.create(
                         values.get(CHILD_CONTEXT_ARGUMENT, {}),
                         values["body"],
-                        fixed=fixed,
+                        fixed={column: pk},
                     ),
                 )
 
@@ -941,4 +957,52 @@ class FastAPIRouter(APIRouter):
                         "Validation Error, or a value the database refuses"
                     ),
                 },
+            )
+        if column is not None or "update" not in parent.routes:
+            return
+        member = member_parameter(resource)
+        member_key = resource.model.__ferro_pk__
+        member_path = {
+            member: Annotated[resource.read.model_fields[member_key].annotation, Path()]
+        }
+
+        def membership(change: Callable[..., Awaitable[None]]) -> Any:
+            async def handler(**values: Any) -> None:
+                await _in_route(
+                    values["request"],
+                    self,
+                    lambda: change(
+                        parent,
+                        name,
+                        resource,
+                        owner_context=values.get(CONTEXT_ARGUMENT, {}),
+                        owner_pk=values[key],
+                        child_context=values.get(CHILD_CONTEXT_ARGUMENT, {}),
+                        child_pk=values[member],
+                    ),
+                )
+
+            with_parameters(
+                handler,
+                {"request": Request, **contexts, **path_key, **member_path},
+                None,
+            )
+            setattr(handler, "__ferro_router__", self)
+            # FastAPI names an operation after its function.
+            handler.__name__ = handler.__qualname__ = change.__name__
+            return handler
+
+        missing_either = _problem_response(
+            f"No {parent.model.__name__} row this router serves, or no "
+            f"{resource.model.__name__} row the {name} router serves, has this key"
+        )
+        for method, change in (("PUT", add_member), ("DELETE", remove_member)):
+            self.add_api_route(
+                f"/{{{key}}}/{name}/{{{member}}}",
+                membership(change),
+                methods=[method],
+                status_code=204,
+                response_class=Response,
+                dependencies=child.dependencies,
+                responses={404: missing_either},
             )

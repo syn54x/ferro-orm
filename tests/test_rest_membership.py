@@ -482,6 +482,27 @@ async def test_writes_follow_the_parents_update_and_the_list_the_childs_page(
     assert added.status_code == 204, added.text
 
 
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_each_apps_document_lists_the_membership_answers(framework):
+    if framework == "fastapi":
+        document = FastAPIClient(_app(framework)).get("/openapi.json").json()
+    else:
+        with LitestarClient(app=_app(framework)) as client:
+            document = _document(framework, client)
+    listed = document["paths"]["/tournaments/{id}/players"]
+    member = document["paths"]["/tournaments/{id}/players/{membership_player_id}"]
+    assert set(listed) == {"get"}
+    assert (
+        listed["get"]["responses"]["200"]
+        == (document["paths"]["/players"]["get"]["responses"]["200"])
+    )
+    assert set(member) == {"put", "delete"}
+    for operation in member.values():
+        responses = operation["responses"]
+        assert "content" not in responses["204"], responses
+        assert set(responses["404"]["content"]) == {PROBLEM}, responses
+
+
 # -- both routers' checks ---------------------------------------------------------------
 
 

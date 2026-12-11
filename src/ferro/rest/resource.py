@@ -7,12 +7,12 @@ from typing import Any, Generic, TypeVar
 from pydantic import TypeAdapter
 
 from ferro._core import connection_backend
-from ferro.base import ReverseRelation
+from ferro.base import ManyToManyRelation, ReverseRelation
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotExist
 from ferro.model_input import _ModelBody, _ModelBodyMeta
-from ferro.models import _field_eq, transaction
+from ferro.models import Model, _field_eq, transaction
 from ferro.query.builder import Query
 from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
@@ -112,38 +112,123 @@ def page_options(
     }
 
 
+def _many_to_many(model: type[Any]) -> dict[str, Any]:
+    """Each many-to-many relation of a model, mapped to its target model.
+
+    A relation the model declares with `ManyToMany` counts, and so does a
+    `Reverse` over one the other model declares. A target not yet defined is
+    `None`.
+    """
+    found: dict[str, Any] = {}
+    for name, relation in getattr(model, "__ferro_relations__", {}).items():
+        if isinstance(relation, ManyToManyRelation):
+            found[name] = _resolve_target(relation.to, final=False)
+        elif isinstance(relation, ReverseRelation):
+            other = _resolve_target(relation.to, final=False)
+            declared = getattr(other, "__ferro_relations__", {})
+            if isinstance(declared.get(relation.attribute), ManyToManyRelation):
+                found[name] = other
+    return found
+
+
+def _many_to_many_listed(model: type[Any]) -> str:
+    """A model's many-to-many relations and their targets, as a refusal lists them."""
+    relations = _many_to_many(model)
+    if not relations:
+        return f"{model.__name__} declares none"
+    listed = [
+        f"{name} (to {getattr(target, '__name__', target)})"
+        for name, target in relations.items()
+    ]
+    return f"{model.__name__}'s many-to-many relations are {_joined(listed)}"
+
+
+def members_descriptor(
+    where: str, model: type[Any], owner: type[Any], relation: str
+) -> Any:
+    """The descriptor of `owner`'s many-to-many relation whose target is `model`.
+
+    Args:
+        where: The call the refusal names, as `"page(member_of=...)"`.
+        model: The model whose rows are the members.
+        owner: The model that holds the relation.
+        relation: The relation's name on `owner`.
+
+    Returns:
+        The relation's descriptor, holding its join table and columns.
+
+    Raises:
+        TypeError: `relation` is not a many-to-many relation of `owner`, or
+            its target is not `model`, naming `owner`'s many-to-many
+            relations and their targets.
+    """
+    owner_name = getattr(owner, "__name__", repr(owner))
+    target = _many_to_many(owner).get(relation, False)
+    if target is False:
+        raise TypeError(
+            f"{where}: {owner_name}.{relation} is not a many-to-many relation, "
+            f"and {_many_to_many_listed(owner)}. Fix it: name a many-to-many "
+            f"relation of {owner_name} that relates {model.__name__}."
+        )
+    if target is not model:
+        related = getattr(target, "__name__", target)
+        raise TypeError(
+            f"{where}: {owner_name}.{relation} relates {related}, and the rows "
+            f"paged are {model.__name__}; {_many_to_many_listed(owner)}. Fix it: "
+            f"name a many-to-many relation that relates {model.__name__}, or "
+            f"page {related} rows with it."
+        )
+    return getattr(owner, relation)
+
+
+def member_parameter(child: "Resource[Any]") -> str:
+    """The path parameter naming one member of a many-to-many relation, as `player_id`.
+
+    It is the member model's name in snake case and its primary-key field,
+    so it reads apart from the owner's own key parameter.
+    """
+    return f"{_snake(child.model.__name__)}_{child.model.__ferro_pk__}"
+
+
 def sub_route_column(
     router: type, parent: "Resource[Any]", name: str, child: Any
-) -> str:
+) -> str | None:
     """The key column a `children=` entry fixes, refusing an entry the parent router cannot serve.
 
     Args:
         router: The router class, `FastAPIRouter` or `LitestarRouter`.
         parent: The parent router's resource.
-        name: The entry's name, a reverse relation of the parent's model.
+        name: The entry's name, a reverse or many-to-many relation of the
+            parent's model.
         child: The entry's value, a router of the same class.
 
     Returns:
-        The column of the child's model that points back at the parent.
+        The column of the child's model that points back at the parent, or
+            `None` for a many-to-many relation, whose membership is served.
 
     Raises:
-        TypeError: `child` is not a `router`; `name` is not a reverse
-            relation of the parent's model, naming its reverse relations and
-            the declaration to add; the child router serves another model
-            than the relation's; the child's resource fills the key column
-            through `scope=` or `server_values=`; or the child serves
-            `create` with a write DTO that lists the key column. Each names
-            its fix.
+        TypeError: `child` is not a `router`; `name` is not a reverse or
+            many-to-many relation of the parent's model, naming its reverse
+            relations and the declaration to add; the child router serves
+            another model than the relation's; the child's resource fills the
+            key column through `scope=` or `server_values=`; or the child
+            serves `create` with a write DTO that lists the key column. Each
+            names its fix.
     """
     cls, model = router.__name__, parent.model
     where = f"{cls}(children={{{name!r}: ...}})"
+    many = _many_to_many(model)
     reverse = {
         field: relation
         for field, relation in getattr(model, "__ferro_relations__", {}).items()
-        if isinstance(relation, ReverseRelation)
+        if isinstance(relation, ReverseRelation) and field not in many
     }
     relation = reverse.get(name)
-    target = None if relation is None else _resolve_target(relation.to, final=False)
+    target = (
+        many.get(name)
+        if relation is None
+        else _resolve_target(relation.to, final=False)
+    )
     if not isinstance(child, router):
         related = "the related model" if target is None else target.__name__
         raise TypeError(
@@ -152,6 +237,15 @@ def sub_route_column(
             f"and its context. Fix it: pass the {cls} that serves {related}."
         )
     served = child.resource.model
+    if name in many:
+        related = getattr(target, "__name__", target)
+        if target is not served:
+            raise TypeError(
+                f"{where}: {model.__name__}.{name} relates {related}, and the "
+                f"router given serves {served.__name__}. Fix it: pass the {cls} "
+                f"that serves {related}."
+            )
+        return None
     if relation is None:
         listed = (
             f"its reverse relations are {_joined(list(reverse))}"
@@ -778,6 +872,7 @@ class Resource(Generic[R]):
         limit: int = 50,
         after: str | None = None,
         fixed: Mapping[str, Any] | None = None,
+        member_of: tuple[type[Model], str, Any] | None = None,
     ) -> Page[R]:
         """Answer one page of rows, in the order `sort` asks for.
 
@@ -800,6 +895,13 @@ class Resource(Generic[R]):
                 `filters`, as `{"team_id": 3}` for one team's players. The
                 column need not be one `filters=` lists. Defaults to
                 `None`, none.
+            member_of: A model, the name of one of its many-to-many
+                relations whose target is this resource's model, and a key
+                of that model, as `(Tournament, "players", 5)` for the
+                players linked to tournament 5. Only rows linked to that row
+                through that relation are paged, on top of the scope, the
+                `where`, `filters` and `fixed`, each once. Defaults to
+                `None`, every row.
 
         Returns:
             The page's rows, and the cursor of the next page, or `None` on
@@ -810,7 +912,10 @@ class Resource(Generic[R]):
                 value, or `None`, for a key the resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
-                scope; it names the fixes.
+                scope; it names the fixes. Or `member_of` names a relation
+                that is not a many-to-many relation of its model, or one
+                whose target is not this resource's model, naming that
+                model's many-to-many relations and their targets.
             Problem: The unknown-query-parameter problem (422), for a
                 `filters` name `filters=` does not list; the invalid-sort
                 problem (422), for a `sort` this list does not sort by; or
@@ -834,6 +939,18 @@ class Resource(Generic[R]):
         reachable = self._reachable_rows(context)
         for column, value in (fixed or {}).items():
             reachable = reachable.where(_field_eq(column, value))
+        if member_of is not None:
+            owner, relation, owner_pk = member_of
+            linked = members_descriptor(
+                f"Resource({self.model.__name__}).page(member_of=...)",
+                self.model,
+                owner,
+                relation,
+            )
+            # The relation's join table, joined to the rows the page reads.
+            reachable = reachable._m2m(
+                linked.join_table, linked.source_col, linked.target_col, owner_pk
+            )
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(
                 f"limit must be from 1 to {MAX_LIMIT}, got {limit}: a page answers "
