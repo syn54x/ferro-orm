@@ -1603,9 +1603,9 @@ class Query(Generic[T]):
         """Delete the rows the query matches by their keys, its relation paths included.
 
         The conditions and their joins go into a subquery of the matching
-        rows' primary keys, `DELETE FROM t WHERE t.pk IN (SELECT t.pk FROM t
-        JOIN ... WHERE ...)`, so no row is read and none locked, and the count
-        is what the database let it delete. Only the REST resource's delete
+        rows' primary keys, `DELETE FROM post WHERE post.id IN (SELECT post.id
+        FROM post JOIN ... WHERE ...)`, so no row is read and none locked, and
+        the count is what the database let it delete. Only the REST resource's delete
         uses it; `delete()` refuses a relation path.
 
         Raises:
