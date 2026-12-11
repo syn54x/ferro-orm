@@ -513,23 +513,32 @@ def _carried_dependencies(
     """The child router's dependencies a sub-route handler the parent owns provides.
 
     Litestar refuses a provider equal to one another layer of the handler
-    already provides, under any key, so the child's context key is left out
-    (the sub-route registers the child's context under its own key), and so
-    is a key the parent provides with the same function, given as the
-    function or as `Provide` of it, which the parent resolves once for both
-    sides.
+    already provides under another key, and resolves a key one way. So a
+    key the parent provides with the same function, given as the function
+    or as `Provide` of it, is left to the parent, which resolves it once
+    for both sides, and so is the child's context when it is the parent's.
+    Another child context is carried under `ferro_child_context`. Functions
+    are compared with `==`, since each read of a method such as
+    `auth.current_user` is a new bound method object, equal to the last.
 
     Raises:
-        TypeError: The parent provides a key of the child's with a different
-            provider, so one key would resolve two ways; it names the key.
+        TypeError: The parent provides a key of the child's with another
+            function, or the child's function under another key; it names
+            the keys.
     """
+
+    def label(key: str) -> str:
+        return "its context=" if key == CONTEXT_ARGUMENT else f"the key {key!r}"
+
+    parents = {key: _provider_function(given) for key, given in parent.items()}
     carried: dict[str, Any] = {}
     for key, provider in child.dependencies.items():
+        function = _provider_function(provider)
         if key == CONTEXT_ARGUMENT:
-            continue
-        if key in parent:
-            # `==`, since each read of `auth.current_user` is a new bound method object.
-            if _provider_function(parent[key]) == _provider_function(provider):
+            if child.context is None or parents[key] == function:
+                continue
+        elif key in parents:
+            if parents[key] == function:
                 continue
             raise TypeError(
                 f"LitestarRouter(children={{{name!r}: ...}}): both routers provide "
@@ -538,7 +547,20 @@ def _carried_dependencies(
                 f"the two functions under another key, and name that key in the "
                 f"functions that take it."
             )
-        carried[key] = provider
+        twin = next(
+            (other for other, given in parents.items() if given == function), None
+        )
+        if twin is not None:
+            shown = getattr(function, "__qualname__", repr(function))
+            raise TypeError(
+                f"LitestarRouter(children={{{name!r}: ...}}): this router provides "
+                f"{shown} as {label(twin)} and the {name} router as {label(key)}, "
+                f"and a sub-route resolves one function under one key. Fix it: "
+                f"provide it under one key on both routers and name that key in "
+                f"the functions that take it, or give one of the two a function "
+                f"of its own that calls it."
+            )
+        carried[CHILD_CONTEXT_ARGUMENT if key == CONTEXT_ARGUMENT else key] = provider
     return carried
 
 
@@ -679,7 +701,8 @@ class LitestarRouter(Router):
                 and dependencies, leaving to this router a key it provides
                 with the same function, and registers the child's context
                 under the key `ferro_child_context` unless it is this
-                router's own context function. Defaults to `None`, none.
+                router's own context function. A function the two routers
+                provide under two keys is refused. Defaults to `None`, none.
             require_session: Refuse a request that reaches a handler with no
                 current session. Defaults to `False`: the handler opens its own.
             using: The connection a session the router opens runs on.
@@ -696,9 +719,10 @@ class LitestarRouter(Router):
                 `children` entry is not a `LitestarRouter`, names no reverse
                 relation of the model, serves another model than the
                 relation's, serves `create` with a write DTO that lists the
-                relation's key column, or provides a dependency key this
-                router provides with another function; each names its
-                fix. On a
+                relation's key column, provides a dependency key this
+                router provides with another function, or provides a
+                function this router provides under another key; each
+                names its fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
                 resource does not scope; Litestar answers it as a 500.
@@ -906,10 +930,9 @@ class LitestarRouter(Router):
         key = parent.model.__ferro_pk__
         key_type = parent.read.model_fields[key].annotation
         dependencies = _carried_dependencies(provided, child, name)
-        own_context = child.context is None or child.context is self.context
+        own_context = CHILD_CONTEXT_ARGUMENT not in dependencies
         contexts: dict[str, Any] = {CONTEXT_ARGUMENT: NamedDependency[dict[str, Any]]}
         if not own_context:
-            dependencies[CHILD_CONTEXT_ARGUMENT] = _provided(child.context)
             contexts[CHILD_CONTEXT_ARGUMENT] = NamedDependency[dict[str, Any]]
 
         def child_context(values: Mapping[str, Any]) -> Any:

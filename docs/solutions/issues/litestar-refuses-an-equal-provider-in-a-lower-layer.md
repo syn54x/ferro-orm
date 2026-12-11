@@ -51,8 +51,13 @@ handler, in `_carried_dependencies` and `LitestarRouter._sub_routes`:
 - a key the parent provides with another function is refused with a
   `TypeError` naming the key, since one key would resolve two ways;
 - the child's context function is registered under `ferro_child_context` only
-  when it is not the parent's own, so a function both routers share runs once
-  and both sides read `ferro_context`.
+  when it is not the parent's own (compared the same way, so one bound method
+  given to both routers as `context=` is one), so a function both routers
+  share runs once and both sides read `ferro_context`;
+- a function the parent provides under another key (`user` on one router and
+  `current_user` on the other, or one router's `context=` and the other's
+  dependency) is refused with a `TypeError` naming both keys when the parent
+  router is built, since Litestar would refuse it only at `Litestar(...)`.
 
 The prototype that found it is on the branch `prototype/1156-sub-route-checks`
 (`uv run pytest tests/test_rest_subroutes.py --no-cov -q`, red at `20de9d03`,
