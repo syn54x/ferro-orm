@@ -1,7 +1,8 @@
 """Runnable companion to the REST router guide's Relations section (docs/pages/guide/rest-router.md).
 
-The models of ``rest_router_relations.py`` with their fields declared in the
-``Annotated`` style.
+Teams and their players. ``rest_router_fastapi.py`` and
+``rest_router_litestar.py`` import the models from here and serve the players
+under their team, so importing this module only declares them.
 """
 
 import asyncio
@@ -38,11 +39,25 @@ class Player(Model):
 # --8<-- [end:models]
 
 
+async def add_teams() -> None:
+    """Teams 1 and 2, with Ada, Bea and Cy in team 1 and Dee in team 2."""
+    async with engines.session():
+        await Team.bulk_create([Team(name="Owls"), Team(name="Hawks")])
+        await Player.bulk_create(
+            [
+                Player(name="Ada", team_id=1),
+                Player(name="Bea", team_id=1),
+                Player(name="Cy", team_id=1),
+                Player(name="Dee", team_id=2),
+            ]
+        )
+
+
 async def main() -> None:
     await connect("sqlite::memory:", auto_migrate=True)
+    await add_teams()
     async with engines.session():
-        owls = await Team.create(name="Owls")
-        await Player.create(name="Ada", team_id=owls.id)
+        owls = await Team.get(1)
         print([player.name for player in await owls.players.all()])
 
 
