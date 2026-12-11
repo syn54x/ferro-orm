@@ -47,6 +47,7 @@ from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
 import ferro.rest.litestar as litestar_piece
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
+from tests._pg_lock_wait import named_url, until_a_backend_waits_on_a_lock
 from tests import test_rest_writes as writes
 
 # The writes' models, imported by name so the registry keeps them for this module.
@@ -965,12 +966,14 @@ async def _stored(pk: int) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.backend_matrix
+@pytest.mark.postgres_only
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 async def test_an_overlapping_patch_waits_for_the_lock_and_is_answered_against_the_stored_row(
     db_url, framework
 ):
-    await ferro.connect(db_url, auto_migrate=True)
+    """On Postgres, where the wait can be watched; SQLite's order is pinned by the update's statements."""
+    url, name = named_url(db_url)
+    await ferro.connect(url, auto_migrate=True)
     async with engines.session():
         await Slot.create(starts=1, ends=5)
     locked, go = asyncio.Event(), asyncio.Event()
@@ -989,12 +992,11 @@ async def test_an_overlapping_patch_waits_for_the_lock_and_is_answered_against_t
     transport = httpx.ASGITransport(app=_slot_app(framework))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         sent = asyncio.create_task(client.patch("/slots/1", json={"ends": 2}))
-        await asyncio.sleep(0.3)
-        waited = not sent.done()
+        async with engines.session():
+            await until_a_backend_waits_on_a_lock(name)
         go.set()
         await asyncio.wait_for(held, 10)
         response = await asyncio.wait_for(sent, 10)
-    assert waited
     assert response.status_code == REFUSED_STATUS[framework], response.text
     async with engines.session():
         stored = await Slot.get(1)
