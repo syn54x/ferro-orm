@@ -4,7 +4,14 @@ Install it with `pip install "ferro-orm[fastapi]"`, then call
 [`install`][ferro.rest.fastapi.install] once per app.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from contextlib import asynccontextmanager
 import copy
 import threading
@@ -48,12 +55,14 @@ from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
 from ferro.rest._signature import argument_names, with_parameters
 from ferro.rest.resource import (
+    CHILD_CONTEXT_ARGUMENT,
     CONTEXT_ARGUMENT,
     LIST_PARAMETERS,
     MAX_LIMIT,
     Resource,
     context_refusal,
-    query_filters,
+    page_options,
+    sub_route_column,
 )
 
 
@@ -378,6 +387,9 @@ def install(app: FastAPI) -> None:
                 return
             for router in _served_routers(app):
                 router.resource._refuse_unfiltered_on(router.using)
+                # A sub-route serves the child's resource in the parent's session.
+                for child in router.children.values():
+                    child.resource._refuse_unfiltered_on(router.using)
             served.append(True)
 
     def check_first_request() -> None:
@@ -450,6 +462,37 @@ def _validation_or_problem_response(description: str) -> dict[str, Any]:
     response = _problem_response(description)
     response["model"] = _FastAPIValidationBody.HTTPValidationError
     return response
+
+
+def _list_parameters(
+    resource: Resource[Any], taken: Iterable[str]
+) -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
+    """A list handler's query parameters: its filter arguments, their annotations and defaults.
+
+    Each filter's argument reads its column's query parameter, and is
+    renamed where one of the handler's other arguments, `taken`, has the
+    column's name.
+    """
+    filter_arguments = argument_names(
+        resource.filter_columns, {*taken, *LIST_PARAMETERS}
+    )
+    columns = resource.model.model_fields
+    parameters = {
+        **{
+            arg: Annotated[columns[column].annotation | None, Query(alias=column)]
+            for arg, column in filter_arguments.items()
+        },
+        "sort": Annotated[str | None, Query()],
+        "limit": Annotated[int, Query(ge=1, le=MAX_LIMIT)],
+        "after": Annotated[str | None, Query()],
+    }
+    defaults = {
+        **dict.fromkeys(filter_arguments),
+        "sort": None,
+        "limit": 50,
+        "after": None,
+    }
+    return filter_arguments, parameters, defaults
 
 
 async def _in_route(
@@ -532,11 +575,15 @@ class FastAPIRouter(APIRouter):
     using: str | None
     """The connection of a session the router opens, or `None` for the default one."""
 
+    children: Mapping[str, "FastAPIRouter"]
+    """Each reverse relation served as a sub-route, mapped to the router of its model."""
+
     def __init__(
         self,
         resource: Resource[Any],
         *,
         context: Callable[..., Any] | None = None,
+        children: Mapping[str, "FastAPIRouter"] | None = None,
         require_session: bool = False,
         using: str | None = None,
         **kwargs: Any,
@@ -550,6 +597,18 @@ class FastAPIRouter(APIRouter):
                 request values the resource reads, as
                 `{"author_id": user.id}`. Defaults to `None`: each route
                 hands the resource `{}`.
+            children: A mapping from the name of a reverse relation of the
+                resource's model to the `FastAPIRouter` of the related
+                model, as `{"players": players_router}`. Each is served at
+                `/{<primary key>}/<name>`: `GET`, the related resource's
+                page with the relation's key column fixed to the path's key,
+                when that resource serves `page`; `POST`, its create with
+                the key column filled from the path, when it serves
+                `create`. The parent row is fetched first through this
+                router's resource, so a missing or hidden one answers 404.
+                Each sub-route runs this router's dependencies, then the
+                child router's, and hands each resource its own router's
+                context. Defaults to `None`, none.
             require_session: Refuse a request that reaches a route with no
                 current session. Defaults to `False`: the route opens its own.
             using: The connection a session the router opens runs on.
@@ -559,7 +618,11 @@ class FastAPIRouter(APIRouter):
 
         Raises:
             TypeError: The resource reads request values and no
-                `context` is given; it names the keys to return. On a
+                `context` is given; it names the keys to return. Or a
+                `children` entry is not a `FastAPIRouter`, names no reverse
+                relation of the model, serves another model than the
+                relation's, or serves `create` with a write DTO that lists
+                the relation's key column; each names its fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
                 resource does not scope.
@@ -579,18 +642,21 @@ class FastAPIRouter(APIRouter):
                     "{keys}`",
                 )
             )
+        columns = {
+            name: sub_route_column(FastAPIRouter, resource, name, child)
+            for name, child in (children or {}).items()
+        }
         super().__init__(**kwargs)
         self.resource = resource
         self.context = context
+        self.children = dict(children or {})
         self.require_session = require_session
         self.using = using
         read = resource.read
         key = resource.model.__ferro_pk__
 
-        # Each filter's argument reads its column's query parameter, and is
-        # renamed where the handler's own arguments take the column's name.
-        filter_arguments = argument_names(
-            resource.filter_columns, {"request", CONTEXT_ARGUMENT, *LIST_PARAMETERS}
+        filter_arguments, list_parameters, list_defaults = _list_parameters(
+            resource, {"request", CONTEXT_ARGUMENT}
         )
         # The context is one more dependency of each route, resolved by FastAPI.
         context_parameter = (
@@ -600,46 +666,20 @@ class FastAPIRouter(APIRouter):
         )
 
         async def page(**values: Any) -> Any:
-            request: Request = values["request"]
-            parsed = {column: values[arg] for arg, column in filter_arguments.items()}
-            filters = query_filters(
-                resource.filter_columns, request.query_params, parsed
+            options = page_options(
+                resource, filter_arguments, values["request"].query_params, values
             )
             return await _in_route(
-                request,
+                values["request"],
                 self,
-                lambda: resource.page(
-                    values.get(CONTEXT_ARGUMENT, {}),
-                    sort=values["sort"],
-                    filters=filters,
-                    limit=values["limit"],
-                    after=values["after"],
-                ),
+                lambda: resource.page(values.get(CONTEXT_ARGUMENT, {}), **options),
             )
 
-        columns = resource.model.model_fields
         with_parameters(
             page,
-            {
-                "request": Request,
-                **context_parameter,
-                **{
-                    arg: Annotated[
-                        columns[column].annotation | None, Query(alias=column)
-                    ]
-                    for arg, column in filter_arguments.items()
-                },
-                "sort": Annotated[str | None, Query()],
-                "limit": Annotated[int, Query(ge=1, le=MAX_LIMIT)],
-                "after": Annotated[str | None, Query()],
-            },
+            {"request": Request, **context_parameter, **list_parameters},
             Any,
-            defaults={
-                **dict.fromkeys(filter_arguments),
-                "sort": None,
-                "limit": 50,
-                "after": None,
-            },
+            defaults=list_defaults,
         )
 
         async def get(**values: Any) -> Any:
@@ -781,5 +821,118 @@ class FastAPIRouter(APIRouter):
                 responses={
                     404: _problem_response("No row has this key"),
                     409: _problem_response("Another row's key names this row"),
+                },
+            )
+        for name, child in self.children.items():
+            self._add_sub_routes(name, child, columns[name])
+
+    def _add_sub_routes(self, name: str, child: "FastAPIRouter", column: str) -> None:
+        """Serve the child resource's page and create under one parent row.
+
+        Each handler fetches the parent first, under this router's context,
+        then calls the child resource under the child router's, with
+        `column` fixed to the path's key. FastAPI runs this router's
+        dependencies, then the child router's, which `add_api_route` is
+        given, and resolves a dependency both take once per request.
+        """
+        parent, resource = self.resource, child.resource
+        key = parent.model.__ferro_pk__
+        path_key = {key: Annotated[parent.read.model_fields[key].annotation, Path()]}
+        contexts: dict[str, Any] = {}
+        for argument, function in (
+            (CONTEXT_ARGUMENT, self.context),
+            (CHILD_CONTEXT_ARGUMENT, child.context),
+        ):
+            if function is not None:
+                contexts[argument] = Annotated[dict[str, Any], Depends(function)]
+
+        async def under_parent(
+            values: dict[str, Any], answer: Callable[[dict[str, Any]], Awaitable[Any]]
+        ) -> Any:
+            async def answered() -> Any:
+                await parent.get(values.get(CONTEXT_ARGUMENT, {}), values[key])
+                return await answer({column: values[key]})
+
+            return await _in_route(values["request"], self, answered)
+
+        missing_parent = _problem_response(
+            f"No {parent.model.__name__} row this router serves has this key"
+        )
+        if "page" in resource.routes:
+            filter_arguments, list_parameters, list_defaults = _list_parameters(
+                resource, {"request", key, *contexts}
+            )
+
+            async def page(**values: Any) -> Any:
+                options = page_options(
+                    resource, filter_arguments, values["request"].query_params, values
+                )
+                return await under_parent(
+                    values,
+                    lambda fixed: resource.page(
+                        values.get(CHILD_CONTEXT_ARGUMENT, {}), **options, fixed=fixed
+                    ),
+                )
+
+            with_parameters(
+                page,
+                {"request": Request, **contexts, **path_key, **list_parameters},
+                Any,
+                defaults=list_defaults,
+            )
+            setattr(page, "__ferro_router__", self)
+            self.add_api_route(
+                f"/{{{key}}}/{name}",
+                page,
+                methods=["GET"],
+                response_model=Page[resource.read],
+                dependencies=child.dependencies,
+                responses={
+                    404: missing_parent,
+                    422: _validation_or_problem_response(
+                        "Validation Error, or a sort, query parameter or page "
+                        "cursor this list does not take",
+                    ),
+                },
+            )
+        if "create" in resource.routes:
+
+            async def create(**values: Any) -> Any:
+                return await under_parent(
+                    values,
+                    lambda fixed: resource.create(
+                        values.get(CHILD_CONTEXT_ARGUMENT, {}),
+                        values["body"],
+                        fixed=fixed,
+                    ),
+                )
+
+            with_parameters(
+                create,
+                {
+                    "request": Request,
+                    **contexts,
+                    **path_key,
+                    "body": resource.create_dto,
+                },
+                Any,
+            )
+            setattr(create, "__ferro_router__", self)
+            self.add_api_route(
+                f"/{{{key}}}/{name}",
+                create,
+                methods=["POST"],
+                status_code=201,
+                response_model=resource.read,
+                dependencies=child.dependencies,
+                responses={
+                    404: missing_parent,
+                    409: _problem_response(
+                        "Another row has a unique value, or a key names a row "
+                        "that does not exist"
+                    ),
+                    422: _validation_or_problem_response(
+                        "Validation Error, or a value the database refuses"
+                    ),
                 },
             )
