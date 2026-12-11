@@ -191,7 +191,7 @@ def member_parameter(child: "Resource[Any]") -> str:
 
 
 def sub_route_column(
-    router: type, parent: "Resource[Any]", name: str, child: Any
+    router: type, parent: "Resource[Any]", name: str, child: Any, *, using: str | None
 ) -> str | None:
     """The key column a `children=` entry fixes, refusing an entry the parent router cannot serve.
 
@@ -201,13 +201,16 @@ def sub_route_column(
         name: The entry's name, a reverse or many-to-many relation of the
             parent's model.
         child: The entry's value, a router of the same class.
+        using: The parent router's `using=`, which the child router's must
+            equal, since one sub-route request runs in one session.
 
     Returns:
         The column of the child's model that points back at the parent, or
             `None` for a many-to-many relation, whose membership is served.
 
     Raises:
-        TypeError: `child` is not a `router`; `name` is not a reverse or
+        TypeError: `child` is not a `router`; the two routers' `using=`
+            differ; `name` is not a reverse or
             many-to-many relation of the parent's model, naming its reverse
             and many-to-many relations and the declaration to add; the child
             router serves another model than the relation's; the child's
@@ -240,6 +243,14 @@ def sub_route_column(
             f"and its context. Fix it: pass the {cls} that serves {related}."
         )
     served = child.resource.model
+    if child.using != using:
+        raise TypeError(
+            f"{where}: this router has using={using!r} and the {name} router "
+            f"using={child.using!r}, so the sub-route would fetch the "
+            f"{model.__name__} row on one connection and the {served.__name__} "
+            f"rows on the other. Fix it: give both routers the same using=, or "
+            f"leave {name!r} out of children=."
+        )
     if name in many:
         related = getattr(target, "__name__", target)
         if target is not served:

@@ -417,9 +417,15 @@ def _problem_response(description: str) -> ResponseSpec:
 
 
 async def _in_route(
-    router: "LitestarRouter", answer: Callable[[], Awaitable[Any]]
+    router: "LitestarRouter",
+    answer: Callable[[], Awaitable[Any]],
+    *,
+    child: "LitestarRouter | None" = None,
 ) -> Any:
     """Run a handler's answer in the router's session, refusing an unanswered problem.
+
+    A sub-route passes its `child` router: both routers share one `using=`,
+    and the request needs a session when either router requires one.
 
     Whatever else entering the session or the answer raises, other than an
     HTTP exception or a body the model refused, is the server's to fix (a
@@ -431,7 +437,9 @@ async def _in_route(
     """
     try:
         async with route_session(
-            using=router.using, require_session=router.require_session
+            using=router.using,
+            require_session=router.require_session
+            or (child is not None and child.require_session),
         ):
             return await answer()
     except Problem as problem:
@@ -718,7 +726,10 @@ class LitestarRouter(Router):
                 with the same function, and registers the child's context
                 under the key `ferro_child_context` unless it is this
                 router's own context function. A function the two routers
-                provide under two keys is refused. Defaults to `None`, none.
+                provide under two keys is refused. Each sub-route needs a
+                session when either router has `require_session=True`, and
+                the two routers must name the same `using=`, or this router
+                refuses to be built. Defaults to `None`, none.
             require_session: Refuse a request that reaches a handler with no
                 current session. Defaults to `False`: the handler opens its own.
             using: The connection a session the router opens runs on.
@@ -732,7 +743,8 @@ class LitestarRouter(Router):
                 parameter takes, nor a subclass of one; it names the types
                 it takes. Or the resource reads request values and
                 no `context` is given; it names the keys to return. Or a
-                `children` entry is not a `LitestarRouter`, names no reverse
+                `children` entry is not a `LitestarRouter`, names another
+                `using=` than this router's, names no reverse
                 or many-to-many relation of the model, serves another model
                 than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, serves `create`
@@ -764,7 +776,7 @@ class LitestarRouter(Router):
                 )
             )
         columns = {
-            name: sub_route_column(LitestarRouter, resource, name, child)
+            name: sub_route_column(LitestarRouter, resource, name, child, using=using)
             for name, child in (children or {}).items()
         }
         self.resource = resource
@@ -979,7 +991,7 @@ class LitestarRouter(Router):
                 await parent.get(values[CONTEXT_ARGUMENT], values[key])
                 return await answer(values[key])
 
-            return await _in_route(self, answered)
+            return await _in_route(self, answered, child=child)
 
         path = f"{item}/{name}"
         missing_parent = _problem_response(
@@ -1096,7 +1108,8 @@ class LitestarRouter(Router):
             async def handler(**values: Any) -> None:
                 await _in_route(
                     self,
-                    lambda: change(
+                    child=child,
+                    answer=lambda: change(
                         parent,
                         name,
                         resource,
