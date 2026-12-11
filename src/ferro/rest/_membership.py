@@ -1,15 +1,20 @@
 """Add and remove a member of one row's many-to-many relation, with no web framework in it.
 
 A membership change is a change to the owner row, so it runs as the update
-route does: in `transaction(immediate=True)`, the owner fetched under a row
-lock. Two adds of one member then run one after the other, and the second
-finds the link the first wrote.
+route does: in `transaction(immediate=True)`, under row locks. Both rows of
+the pair are locked, the row of the model that declares the `ManyToMany`
+first, so two changes of one pair queue on one row whichever side each
+route is under, and the second finds the link the first wrote. Locking each
+route's own owner first would let a change through the other side's router
+hold the other row, and on Postgres each link insert would wait on the
+other's lock.
 """
 
 from collections.abc import Mapping
 from typing import Any
 
 from ferro._core import unloaded_instance
+from ferro.base import ManyToManyRelation
 from ferro.exceptions import ModelDoesNotExist
 from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
@@ -26,28 +31,35 @@ async def _locked_members(
     child_context: Mapping[str, Any],
     child_pk: Any,
 ) -> Query[Any]:
-    """The owner's members, once the owner is locked and the child found, each under its scope.
+    """The owner's members, once the owner and the child are locked, each under its scope.
 
     Run it inside `transaction(immediate=True)`.
 
     Raises:
-        Problem: The not-found problem (404) for the owner, or for the child,
-            when no row its resource reaches has that key.
+        Problem: The not-found problem (404) for the owner, or else for the
+            child, when no row its resource reaches has that key.
     """
     owner_model, child_model = owner.model, child.model
     members_descriptor(
         f"{relation} of {owner_model.__name__}", child_model, owner_model, relation
     )
-    locked = owner._reachable_rows(owner_context).where(
+    owner_rows = owner._reachable_rows(owner_context).where(
         _field_eq(owner_model.__ferro_pk__, owner_pk)
     )
-    row = await locked.for_update().first()
-    if row is None:
-        raise not_found(ModelDoesNotExist(owner_model, owner_pk))
-    found = child._reachable_rows(child_context).where(
+    child_rows = child._reachable_rows(child_context).where(
         _field_eq(child_model.__ferro_pk__, child_pk)
     )
-    if not await found.exists():
+    declared_here = isinstance(
+        owner_model.__ferro_relations__.get(relation), ManyToManyRelation
+    )
+    first, second = (
+        (owner_rows, child_rows) if declared_here else (child_rows, owner_rows)
+    )
+    locked = [await first.for_update().first(), await second.for_update().first()]
+    row, member = locked if declared_here else locked[::-1]
+    if row is None:
+        raise not_found(ModelDoesNotExist(owner_model, owner_pk))
+    if member is None:
         raise not_found(ModelDoesNotExist(child_model, child_pk))
     return getattr(row, relation)
 

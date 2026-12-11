@@ -258,11 +258,15 @@ def sub_route_column(
             )
         return None
     if relation is None:
-        listed = (
-            f"its reverse relations are {_joined(list(reverse))}"
-            if reverse
-            else "it declares none"
-        )
+        found = [
+            *(
+                [f"its reverse relations are {_joined(list(reverse))}"]
+                if reverse
+                else []
+            ),
+            *([_many_to_many_listed(model)] if many else []),
+        ]
+        listed = ", and ".join(found) or "it declares none"
         columns = _key_columns_to(served, model)
         line = reverse_line(
             name, served.__name__, columns[0] if columns else "<that column>", None
@@ -274,9 +278,9 @@ def sub_route_column(
             f"{model.__name__}, then declare {line} on {model.__name__}"
         )
         raise TypeError(
-            f"{where}: {model.__name__} has no reverse relation named {name}, "
-            f"and {listed}. Fix it: "
-            f"{'name one of them, or ' if reverse else ''}{declare}."
+            f"{where}: {model.__name__} has no reverse or many-to-many relation "
+            f"named {name}, and {listed}. Fix it: "
+            f"{'name one of them, or ' if found else ''}{declare}."
         )
     related = getattr(target, "__name__", str(relation.to))
     if target is not served:
