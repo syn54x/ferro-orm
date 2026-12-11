@@ -450,11 +450,12 @@ async def test_a_hidden_or_missing_row_on_either_side_is_a_404_and_writes_no_lin
             for t, p, model, pk in cases
             for send in (client.put, client.delete)
         ]
-        answers.append(
+        answers.extend(
             (
-                _answer(client.get("/tournaments/999/players", headers=HEADERS)),
-                (404, PROBLEM, _not_found("MembershipTournament", 999)),
+                _answer(client.get(f"/tournaments/{pk}/players", headers=HEADERS)),
+                (404, PROBLEM, _not_found("MembershipTournament", pk)),
             )
+            for pk in (rows.far, 999)
         )
         writes = [
             record.operation
@@ -572,9 +573,11 @@ async def test_each_routers_check_refuses_every_membership_route(
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
+@pytest.mark.parametrize("second", ["tournament side", "player side"])
 async def test_two_concurrent_adds_of_one_member_both_return_and_leave_one_link(
-    db_url, monkeypatch
+    db_url, monkeypatch, second
 ):
+    """The second add runs through the same relation, or through the player's side of it."""
     rows = await _seed(db_url)
     arrived = 0
     both = asyncio.Event()
@@ -596,19 +599,30 @@ async def test_two_concurrent_adds_of_one_member_both_return_and_leave_one_link(
 
     monkeypatch.setattr(Query, "exists", exists_then_wait)
 
-    async def put() -> None:
-        async with engines.session():
-            await add_member(
-                tournaments,
-                "players",
-                players,
-                owner_context={"region": "east"},
-                owner_pk=rows.open,
-                child_context={"league": "a"},
-                child_pk=rows.di,
-            )
+    from_tournament = {
+        "owner_context": {"region": "east"},
+        "owner_pk": rows.open,
+        "child_context": {"league": "a"},
+        "child_pk": rows.di,
+    }
+    from_player = {
+        "owner_context": {"league": "a"},
+        "owner_pk": rows.di,
+        "child_context": {"region": "east"},
+        "child_pk": rows.open,
+    }
 
-    results = await asyncio.gather(put(), put(), return_exceptions=True)
+    async def put(owner: Any, relation: str, child: Any, keys: Any) -> None:
+        async with engines.session():
+            await add_member(owner, relation, child, **keys)
+
+    results = await asyncio.gather(
+        put(tournaments, "players", players, from_tournament),
+        put(tournaments, "players", players, from_tournament)
+        if second == "tournament side"
+        else put(players, "tournaments", tournaments, from_player),
+        return_exceptions=True,
+    )
 
     assert results == [None, None]
     assert (await _links()).count((rows.open, rows.di)) == 1
@@ -759,3 +773,31 @@ def test_a_parent_key_named_as_the_member_parameter_is_refused(framework):
         f"rename MembershipSeries.membership_player_id, or leave 'players' out "
         f"of children=."
     ), refused.value
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_children_key_naming_no_relation_lists_the_many_to_many_ones(framework):
+    with pytest.raises(TypeError) as refused:
+        if framework == "fastapi":
+            child: Any = FastAPIRouter(
+                players, prefix="/players", context=fastapi_player_context
+            )
+            FastAPIRouter(
+                tournaments,
+                prefix="/tournaments",
+                context=fastapi_tournament_context,
+                children={"playerz": child},
+            )
+        else:
+            child = LitestarRouter(
+                players, path="/players", context=litestar_player_context
+            )
+            LitestarRouter(
+                tournaments,
+                path="/tournaments",
+                context=litestar_tournament_context,
+                children={"playerz": child},
+            )
+    message = str(refused.value)
+    assert "players (to MembershipPlayer)" in message, message
+    assert "Fix it: name one of them" in message, message
