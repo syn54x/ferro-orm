@@ -1599,18 +1599,21 @@ class Query(Generic[T]):
             secret_values=compiled.secret_values,
         )
 
-    async def _delete_through_keys(self) -> int:
-        """Delete the rows the query matches by their keys, its relation paths included.
+    async def _delete_reading_relations(self) -> int:
+        """Delete the rows the query matches, its relation paths included, in one statement.
 
-        The conditions and their joins go into a subquery of the matching
-        rows' primary keys, `DELETE FROM post WHERE post.id IN (SELECT post.id
-        FROM post JOIN ... WHERE ...)`, so no row is read and none locked, and
-        the count is what the database let it delete. Only the REST resource's delete
-        uses it; `delete()` refuses a relation path.
+        A predicate that reads a relation path becomes an `EXISTS` over the
+        related rows, correlated on the deleted row's own columns, and every
+        other predicate stays on that row: `DELETE FROM post WHERE post.id = ?
+        AND EXISTS (SELECT 1 FROM author WHERE author.id = post.author_id AND
+        ...)`. No row is read and none locked, the count is what the database
+        let it delete, and on Postgres a delete that waits on a row another
+        transaction changes checks the row as that transaction left it. Only
+        the REST resource's delete uses it; `delete()` refuses a relation path.
 
         Raises:
             ValueError: The query pages, includes, or runs over a
-                many-to-many relation, which a delete by keys would ignore.
+                many-to-many relation, which this delete would ignore.
         """
         self._refuse_lock("delete()")
         if (
@@ -1622,8 +1625,9 @@ class Query(Generic[T]):
             or self._m2m_context is not None
         ):
             raise ValueError(
-                "a delete through keys deletes every row its conditions match; "
-                "drop the paging, include() or many-to-many owner first"
+                "a delete that reads relation paths deletes every row its "
+                "conditions match; drop the paging, include() or many-to-many "
+                "owner first"
             )
         compiled = compile_query(self, "count")
         route = await self._transaction_or_using()
@@ -1632,7 +1636,7 @@ class Query(Generic[T]):
             compiled.wire_json,
             route,
             secret_values=compiled.secret_values,
-            through_keys=True,
+            relation_paths=True,
         )
 
     @terminal
