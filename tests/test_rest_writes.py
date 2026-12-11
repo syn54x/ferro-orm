@@ -21,6 +21,7 @@ conflict is a 409 problem body naming the field, and a body the model refuses
 stays the framework's own 422 or 400.
 """
 
+import asyncio
 import enum
 import logging
 from collections.abc import Iterator
@@ -823,6 +824,87 @@ async def test_a_delete_inside_the_apps_plain_transaction_deletes_the_row(db_url
         async with transaction():
             await authors.delete({}, 1)
         assert await Author.select().count() == 0
+
+
+# -- a row another transaction moves out of reach while the delete waits ---------------------
+
+
+async def _delete_while_another_transaction_moves_the_row(
+    resource: Resource[Any], context: dict[str, Any], pk: int, move: Any
+) -> Any:
+    """Run `move` in a transaction that holds the row for 0.5 s, and the delete meanwhile.
+
+    The delete starts once the row is moved but not committed, so it waits on
+    the row's lock and then meets the committed row.
+    """
+    moved = asyncio.Event()
+
+    async def mover() -> None:
+        async with engines.session(), transaction():
+            await move()
+            moved.set()
+            await asyncio.sleep(0.5)
+
+    async def deleter() -> None:
+        await moved.wait()
+        async with engines.session():
+            await resource.delete(context, pk)
+
+    _, deleted = await asyncio.gather(mover(), deleter(), return_exceptions=True)
+    return deleted
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("moved_by", ["the scope", "the where"])
+async def test_a_delete_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
+    db_url, moved_by
+):
+    await _seed(db_url)
+    async with engines.session():
+        await Article.create(title="Mine", slug="mine", tenant_id=7, owner_id=3)
+    published = _articles(where=lambda article: article.published == True)  # noqa: E712
+    resource, change = (
+        (articles, {"tenant_id": 8})
+        if moved_by == "the scope"
+        else (published, {"published": False})
+    )
+
+    deleted = await _delete_while_another_transaction_moves_the_row(
+        resource,
+        dict(CONTEXT),
+        1,
+        lambda: Article.where(lambda article: article.id == 1).update(**change),
+    )
+
+    assert isinstance(deleted, Problem) and deleted.status == 404, deleted
+    assert await _slugs() == ["mine"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_delete_waiting_on_a_row_moved_to_a_hidden_related_row_is_404_and_keeps_it(
+    db_url,
+):
+    """The note moves to a retired writer while the delete under `writer.active` waits."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        active = await DeleteWriter.create(active=True)
+        retired = await DeleteWriter.create(active=False)
+        note = await DeleteNote.create(writer_id=active.id)
+
+    deleted = await _delete_while_another_transaction_moves_the_row(
+        notes_by_active_writers,
+        {},
+        note.id,
+        lambda: DeleteNote.where(lambda delete_note: delete_note.id == note.id).update(
+            writer_id=retired.id
+        ),
+    )
+
+    assert isinstance(deleted, Problem) and deleted.status == 404, deleted
+    async with engines.session():
+        assert (await DeleteNote.get(note.id)).writer_id == retired.id
 
 
 # -- a database role with less than every right -----------------------------------------
