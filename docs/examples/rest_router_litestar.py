@@ -133,6 +133,7 @@ articles = Resource(
     Article,
     read=Article.dtos()["ArticleWithAuthor"],
     create=ArticleDraft,
+    update=Article.dtos()["ArticleUpdate"],
     scope={"author_id": "author_id"},
     where=lambda article: article.is_draft == False,
 )
@@ -274,6 +275,16 @@ def main() -> None:
         )
         print(created.status_code, created.json())
         # --8<-- [end:create]
+
+        # --8<-- [start:update]
+        renamed = client.patch(
+            "/articles/1", json={"title": "Notes on the engine"}, headers=ada
+        )
+        print(renamed.status_code, renamed.json())
+
+        unchanged = client.patch("/articles/1", json={}, headers=ada)
+        print(unchanged.status_code, unchanged.json())
+        # --8<-- [end:update]
 
         # --8<-- [start:delete]
         deleted = client.delete("/articles/5", headers=ada)

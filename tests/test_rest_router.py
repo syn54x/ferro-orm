@@ -10,6 +10,7 @@ Each request runs against both apps, and every status, content type and body
 is compared between them as well as with what the request should answer.
 """
 
+import asyncio
 import datetime
 import enum
 import logging
@@ -18,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient as FastAPIClient
@@ -27,9 +29,20 @@ from litestar.exceptions import NotAuthorizedException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.middleware import ASGIMiddleware
 from litestar.testing import TestClient as LitestarClient
+from pydantic import model_validator
 
 import ferro
-from ferro import Field, Forward, Model, Read, Relation, engines, transaction
+from ferro import (
+    Field,
+    Forward,
+    Model,
+    Read,
+    Relation,
+    Update,
+    Write,
+    engines,
+    transaction,
+)
 from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
 import ferro.rest.litestar as litestar_piece
@@ -58,11 +71,15 @@ class Article(Model):
     __ferro_dtos__ = {
         "ArticleWithAuthor": Read(
             lambda article: (article.id, article.title), nested={"author": "AuthorCard"}
-        )
+        ),
+        "ArticleCreate": Write(lambda article: (article.title, article.author_id)),
+        "ArticleUpdate": Update(lambda article: (article.title, article.slug)),
     }
 
     id: int | None = Field(default=None, primary_key=True)
-    title: str
+    title: str = Field(max_length=120)
+    slug: str | None = Field(default=None, unique=True)
+    tenant_id: int | None = None
     author_id: int | None = Field(default=None, foreign_key=Author)
 
     author: Relation[Author | None] = Forward("author_id")
@@ -100,28 +117,42 @@ def no_robots_guard(connection: ASGIConnection, _: BaseRouteHandler) -> None:
         raise NotAuthorizedException("no robots")
 
 
-def _fastapi(*, registered: bool = True, session: Any = None, **router: Any) -> FastAPI:
+def _fastapi(
+    *,
+    registered: bool = True,
+    session: Any = None,
+    resource: Resource[Any] = articles,
+    **router: Any,
+) -> FastAPI:
     app = FastAPI(dependencies=[Depends(session)] if session else [])
-    app.include_router(FastAPIRouter(articles, prefix="/articles", **router))
+    app.include_router(FastAPIRouter(resource, prefix="/articles", **router))
     if registered:
         install(app)
     return app
 
 
 def _litestar(
-    *, registered: bool = True, middleware: Any = None, **router: Any
+    *,
+    registered: bool = True,
+    middleware: Any = None,
+    resource: Resource[Any] = articles,
+    **router: Any,
 ) -> Litestar:
     return Litestar(
-        [LitestarRouter(articles, path="/articles", **router)],
+        [LitestarRouter(resource, path="/articles", **router)],
         plugins=[FerroPlugin()] if registered else [],
         middleware=[middleware] if middleware else [],
     )
 
 
 @contextmanager
-def _client(framework: str, **app: Any) -> Iterator[Any]:
+def _client(
+    framework: str, *, raise_server_exceptions: bool = False, **app: Any
+) -> Iterator[Any]:
     if framework == "fastapi":
-        with FastAPIClient(_fastapi(**app), raise_server_exceptions=False) as client:
+        with FastAPIClient(
+            _fastapi(**app), raise_server_exceptions=raise_server_exceptions
+        ) as client:
             yield client
     else:
         with LitestarClient(app=_litestar(**app)) as client:
@@ -858,3 +889,319 @@ async def test_a_write_request_table_answers_alike_on_both_frameworks(
     assert _answer(gone) == (404, problem, missing)
     assert _answer(deleted_again) == (404, problem, missing)
     assert await writes._slugs() == []
+
+
+# -- update: PATCH under a row lock, answered alike on both frameworks -------------------
+
+
+class Slot(Model):
+    """A model whose rule reads two columns, so two overlapping updates could break it."""
+
+    __ferro_table__ = "router_slot"
+    __ferro_dtos__ = {
+        "SlotCard": Read(lambda slot: (slot.id, slot.starts, slot.ends)),
+        "SlotEdit": Update(lambda slot: (slot.starts, slot.ends)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    starts: int
+    ends: int
+
+    @model_validator(mode="after")
+    def ends_after_start(self) -> "Slot":
+        if self.ends < self.starts:
+            raise ValueError("ends must not be before starts")
+        return self
+
+
+slots = Resource(Slot, read=Slot.dtos()["SlotCard"], update=Slot.dtos()["SlotEdit"])
+ARTICLE_UPDATE = Article.dtos()["ArticleUpdate"]
+editable = Resource(
+    Article,
+    read=Article.dtos()["ArticleWithAuthor"],
+    create=Article.dtos()["ArticleCreate"],
+    update=ARTICLE_UPDATE,
+)
+REFUSED_STATUS = {"fastapi": 422, "litestar": 400}
+PROBLEM = "application/problem+json"
+RENAMED = {"id": 1, "title": "Notes on the engine", "author": ADA}
+
+
+def _slot_app(framework: str) -> Any:
+    if framework == "fastapi":
+        app = FastAPI()
+        app.include_router(FastAPIRouter(slots, prefix="/slots"))
+        install(app)
+        return app
+    return Litestar([LitestarRouter(slots, path="/slots")], plugins=[FerroPlugin()])
+
+
+async def _seed_editable(db_url: str) -> None:
+    """Ada's article 1 and Grace's article 2, whose slug is `taken`."""
+    await _seed(db_url, count=2)
+    async with engines.session():
+        await Article.where(lambda article: article.id == 2).update(slug="taken")
+
+
+async def _stored(pk: int) -> dict[str, Any]:
+    async with engines.session():
+        article = await Article.get(pk)
+    return {"title": article.title, "slug": article.slug}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_an_overlapping_patch_waits_for_the_lock_and_is_answered_against_the_stored_row(
+    db_url, framework
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Slot.create(starts=1, ends=5)
+    locked, go = asyncio.Event(), asyncio.Event()
+
+    async def holder() -> None:
+        async with engines.session():
+            async with transaction(immediate=True):
+                row = await Slot.where(lambda slot: slot.id == 1).for_update().first()
+                assert row is not None
+                locked.set()
+                await go.wait()
+                await row.save(only=row.patch({"starts": 4}))
+
+    held = asyncio.create_task(holder())
+    await locked.wait()
+    transport = httpx.ASGITransport(app=_slot_app(framework))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        sent = asyncio.create_task(client.patch("/slots/1", json={"ends": 2}))
+        await asyncio.sleep(0.3)
+        waited = not sent.done()
+        go.set()
+        await asyncio.wait_for(held, 10)
+        response = await asyncio.wait_for(sent, 10)
+    assert waited
+    assert response.status_code == REFUSED_STATUS[framework], response.text
+    async with engines.session():
+        stored = await Slot.get(1)
+    assert (stored.starts, stored.ends) == (4, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_an_update_request_table_answers_alike_on_both_frameworks(
+    db_url, framework
+):
+    """Each framework against the same expected table, so they answer alike."""
+    await _seed_editable(db_url)
+    with _client(framework, resource=editable) as client:
+        renamed = client.patch("/articles/1", json={"title": "Notes on the engine"})
+        unchanged = client.patch("/articles/1", json={})
+        missing = client.patch("/articles/99", json={"title": "x"})
+        too_long = client.patch("/articles/1", json={"title": "x" * 121})
+        extra = client.patch("/articles/1", json={"author_id": 3})
+        taken = client.patch("/articles/1", json={"slug": "taken"})
+    json = "application/json"
+    assert _answer(renamed) == (200, json, RENAMED)
+    assert _answer(unchanged) == (200, json, RENAMED)
+    assert _answer(missing) == (404, PROBLEM, NOT_FOUND)
+    if framework == "fastapi":
+        assert too_long.status_code == 422, too_long.text
+        assert [e["loc"] for e in too_long.json()["detail"]] == [["body", "title"]]
+        assert extra.status_code == 422, extra.text
+        assert [(e["type"], e["loc"]) for e in extra.json()["detail"]] == [
+            ("extra_forbidden", ["body", "author_id"])
+        ]
+    else:
+        assert too_long.status_code == 400, too_long.text
+        assert [e["key"] for e in too_long.json()["extra"]] == ["title"]
+        assert extra.status_code == 400, extra.text
+        assert "author_id" in str(extra.json()["extra"])
+    assert _answer(taken) == (
+        409,
+        PROBLEM,
+        writes._conflict("Another Article already has this slug.", "slug"),
+    )
+    assert await _stored(1) == {"title": "Notes on the engine", "slug": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_an_update_locks_its_fetch_sets_only_the_sent_column_and_reads_back(
+    db_url, framework, statement_records
+):
+    await _seed_editable(db_url)
+    with _client(framework, resource=editable) as client:
+        statement_records.clear()
+        client.patch("/articles/1", json={"title": "Notes on the engine"})
+        renamed = [r.sql for r in statement_records if r.operation != "catalog"]
+        fetches = [r.sql for r in _fetches(statement_records)]
+        statement_records.clear()
+        client.patch("/articles/1", json={})
+        empty = [r.sql for r in statement_records]
+    [locked, read_back] = fetches
+    [update] = [sql for sql in renamed if sql.startswith("UPDATE")]
+    if db_url.startswith("postgres"):
+        assert locked.endswith(' FOR UPDATE OF "router_article"'), locked
+    else:
+        assert renamed.index("BEGIN IMMEDIATE") < renamed.index(locked)
+    set_clause = update.partition(" SET ")[2].partition(" WHERE ")[0]
+    assert update.startswith('UPDATE "router_article" SET ')
+    assert set_clause in ('"title" = $1', '"title" = ?'), update
+    assert renamed.index(locked) < renamed.index(update) < renamed.index(read_back)
+    assert '"router_author"' in read_back and "FOR UPDATE" not in read_back
+    assert [sql for sql in empty if sql.startswith("UPDATE")] == []
+
+
+async def tenant_one() -> dict[str, Any]:
+    return {"tenant_id": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_patch_of_a_row_the_scope_hides_is_404_and_keeps_the_row(
+    db_url, framework
+):
+    await _seed_editable(db_url)
+    async with engines.session():
+        await Article.where(lambda article: article.id == 1).update(tenant_id=2)
+    scoped = Resource(
+        Article,
+        read=Article.dtos()["ArticleWithAuthor"],
+        update=ARTICLE_UPDATE,
+        scope={"tenant_id": "tenant_id"},
+    )
+    with _client(framework, resource=scoped, context=tenant_one) as client:
+        refused = client.patch("/articles/1", json={"title": "Mine now"})
+    assert _answer(refused) == (
+        404,
+        PROBLEM,
+        {**NOT_FOUND, "detail": "No Article has the id 1."},
+    )
+    assert await _stored(1) == {"title": "Article 1", "slug": None}
+
+
+@contextmanager
+def _transaction_app(framework: str, *, immediate: bool) -> Iterator[Any]:
+    """An app whose own per-request session opens a transaction around every route."""
+    if framework == "fastapi":
+
+        async def session():
+            async with engines.session():
+                async with transaction(immediate=immediate):
+                    yield
+
+        with _client(
+            framework, resource=editable, session=session, raise_server_exceptions=True
+        ) as client:
+            yield client
+    else:
+
+        class Session(ASGIMiddleware):
+            async def handle(self, scope, receive, send, next_app) -> None:
+                async with engines.session():
+                    async with transaction(immediate=immediate):
+                        await next_app(scope, receive, send)
+
+        with _client(framework, resource=editable, middleware=Session()) as client:
+            yield client
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_patch_inside_the_apps_transaction_on_sqlite_needs_it_immediate(
+    db_url, framework
+):
+    await _seed_editable(db_url)
+    body = {"title": "Notes on the engine"}
+    fix = "transaction(immediate=True)"
+    if db_url.startswith("postgres"):
+        with _transaction_app(framework, immediate=False) as client:
+            answered = client.patch("/articles/1", json=body)
+        assert _answer(answered) == (200, "application/json", RENAMED)
+        return
+    if framework == "fastapi":
+        with _transaction_app(framework, immediate=False) as client:
+            with pytest.raises(RuntimeError) as refused:
+                client.patch("/articles/1", json=body)
+        assert fix in str(refused.value)
+    else:
+        with (
+            _logged() as records,
+            _transaction_app(framework, immediate=False) as client,
+        ):
+            answered = client.patch("/articles/1", json=body)
+        assert answered.status_code == 500
+        [record] = records
+        assert fix in record.getMessage()
+    assert await _stored(1) == {"title": "Article 1", "slug": None}
+    with _transaction_app(framework, immediate=True) as client:
+        answered = client.patch("/articles/1", json=body)
+    assert _answer(answered) == (200, "application/json", RENAMED)
+    assert await _stored(1) == {"title": "Notes on the engine", "slug": None}
+
+
+def _document(framework: str, client: Any) -> dict[str, Any]:
+    return client.get(
+        "/openapi.json" if framework == "fastapi" else "/schema/openapi.json"
+    ).json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_patch_is_served_when_the_routes_hold_update_and_is_405_otherwise(
+    db_url, framework
+):
+    await _seed_editable(db_url)
+    read = Article.dtos()["ArticleWithAuthor"]
+    resources = {
+        "update alone": Resource(Article, read=read, update=ARTICLE_UPDATE),
+        "no write DTO": Resource(Article, read=read),
+        "update not routed": Resource(
+            Article, read=read, update=ARTICLE_UPDATE, routes=("page", "get")
+        ),
+    }
+    answered = {}
+    for name, resource in resources.items():
+        with _client(framework, resource=resource) as client:
+            item = _document(framework, client)["paths"]["/articles/{id}"]
+            answered[name] = (
+                client.patch("/articles/1", json={"title": "x"}).status_code,
+                client.post("/articles", json={"title": "x"}).status_code,
+                client.delete("/articles/2").status_code,
+                sorted(set(item) - {"parameters"}),
+            )
+    assert answered == {
+        "update alone": (200, 405, 204, ["delete", "get", "patch"]),
+        "no write DTO": (405, 405, 405, ["get"]),
+        "update not routed": (405, 405, 405, ["get"]),
+    }
+
+
+def test_each_router_documents_its_patch_and_builds_without_a_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # Litestar warns this on its own first import under Python 3.14.
+        warnings.filterwarnings("ignore", "Core Pydantic V1 functionality")
+        documents = {
+            "fastapi": _fastapi(resource=editable).openapi(),
+            "litestar": _litestar(resource=editable).openapi_schema.to_schema(),
+        }
+    for framework, document in documents.items():
+        patched = document["paths"]["/articles/{id}"]["patch"]
+        body = patched["requestBody"]["content"]["application/json"]["schema"]
+        assert body == {"$ref": "#/components/schemas/ArticleUpdate"}, framework
+        responses = patched["responses"]
+        assert list(responses["404"]["content"]) == [PROBLEM], framework
+        assert list(responses["409"]["content"]) == [PROBLEM], framework
+        assert responses["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/ArticleWithAuthor"
+        }, framework
+    assert (
+        documents["fastapi"]["components"]["schemas"]["ArticleUpdate"]
+        == documents["litestar"]["components"]["schemas"]["ArticleUpdate"]
+    )
