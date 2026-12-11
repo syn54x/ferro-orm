@@ -14,7 +14,7 @@ from typing import Annotated, Any
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.testclient import TestClient as FastAPIClient
-from litestar import Litestar
+from litestar import Litestar, Router
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import NotAuthorizedException
 from litestar.params import QueryParameter
@@ -230,3 +230,194 @@ def test_a_filter_column_a_dependency_also_reads_stops_the_app(framework):
         "leave name out of the resource's filters=, or have the dependency read "
         "its query parameter under another name."
     ), error
+
+
+# -- every level a dependency can be given at -----------------------------------------
+#
+# FastAPI runs a dependency given to the app, to `include_router` or to the
+# router on each route under it. Litestar resolves one given at any layer when
+# something takes it, here the router's context function.
+
+LEVELS = ["app", "include", "router"]
+
+
+async def fastapi_require_token(token: str | None = Query(default=None)) -> None:
+    if token != "k":
+        raise HTTPException(status_code=401)
+
+
+def _fastapi_at(level: str, dependency: Any, *, children: bool = True) -> FastAPI:
+    """The widgets router, and its parts sub-route, under one dependency at `level`."""
+    given = [Depends(dependency)]
+    parts_router = FastAPIRouter(
+        parts,
+        prefix="/parts",
+        context=fastapi_context,
+        dependencies=given if level == "router" else None,
+    )
+    widgets_router = FastAPIRouter(
+        widgets,
+        prefix="/widgets",
+        context=fastapi_context,
+        dependencies=given if level == "router" else None,
+        children={"parts": parts_router} if children else None,
+    )
+    app = FastAPI(dependencies=given if level == "app" else None)
+    app.include_router(
+        widgets_router, dependencies=given if level == "include" else None
+    )
+    install(app)
+    return app
+
+
+async def litestar_require_token(
+    token: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
+    if token != "k":
+        raise NotAuthorizedException()
+    return True
+
+
+async def litestar_reads_name(
+    name: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
+    """A dependency that reads ?name=, the name of a filter column."""
+    return True
+
+
+async def litestar_context_taking_check(
+    tenant: Annotated[str, QueryParameter()], checked: NamedDependency[bool]
+) -> dict[str, Any]:
+    return {"tenant": tenant}
+
+
+def _litestar_at(level: str, dependency: Any, *, children: bool = True) -> Litestar:
+    """The widgets router, and its parts sub-route, under one dependency at `level`."""
+    given = {"checked": Provide(dependency)}
+    parts_router = LitestarRouter(
+        parts,
+        path="/parts",
+        context=litestar_context_taking_check,
+        dependencies=given if level == "router" else None,
+    )
+    widgets_router = LitestarRouter(
+        widgets,
+        path="/widgets",
+        context=litestar_context_taking_check,
+        dependencies=given if level == "router" else None,
+        children={"parts": parts_router} if children else None,
+    )
+    included = Router(
+        path="/",
+        route_handlers=[widgets_router],
+        dependencies=given if level == "include" else None,
+    )
+    return Litestar(
+        [included],
+        dependencies=given if level == "app" else None,
+        plugins=[FerroPlugin()],
+    )
+
+
+def _app_at(framework: str, level: str, dependency: str, **options: Any) -> Any:
+    if framework == "fastapi":
+        given = {"token": fastapi_require_token, "name": fastapi_reads_name}
+        return _fastapi_at(level, given[dependency], **options)
+    given = {"token": litestar_require_token, "name": litestar_reads_name}
+    return _litestar_at(level, given[dependency], **options)
+
+
+def _started(framework: str, app: Any) -> Any:
+    if framework == "fastapi":
+        return FastAPIClient(app)
+    return LitestarClient(app=app)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_list_leaves_a_query_parameter_to_a_dependency_given_at_any_level(
+    db_url, framework, level
+):
+    await _seed(db_url)
+    with _started(framework, _app_at(framework, level, "token")) as client:
+        answers = {
+            path: (
+                client.get(path, params={"tenant": "a", "token": "k"}),
+                client.get(path, params={"tenant": "a"}),
+            )
+            for path in ("/widgets", "/widgets/1/parts")
+        }
+    for path, (served, no_token) in answers.items():
+        assert served.status_code == 200, (path, served.text)
+        assert no_token.status_code == 401, (path, no_token.text)
+    assert [card["name"] for card in answers["/widgets"][0].json()["items"]] == ["Gear"]
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_filter_column_a_dependency_reads_stops_the_app_at_any_level(
+    framework, level
+):
+    """The same refusal whichever level the dependency is given at."""
+    app = _app_at(framework, level, "name", children=False)
+    with pytest.raises(BaseException) as info:
+        with _started(framework, app):
+            pass
+    error = info.value
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    assert isinstance(error, TypeError), repr(error)
+    assert str(error) == (
+        "GET /widgets filters DepQueryWidget rows by ?name=, and a dependency "
+        "of the route reads ?name= too, so one value would answer both. Fix it: "
+        "leave name out of the resource's filters=, or have the dependency read "
+        "its query parameter under another name."
+    ), error
+
+
+# -- Litestar: a guard reads the connection, so the list cannot know its reads -------
+
+
+async def litestar_plain_context(
+    tenant: Annotated[str, QueryParameter()],
+) -> dict[str, Any]:
+    return {"tenant": tenant}
+
+
+def require_api_key_guard(connection: Any, _: Any) -> None:
+    if connection.query_params.get("api_key") != "k":
+        raise NotAuthorizedException()
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_query_parameter_a_litestar_guard_reads_is_refused_naming_the_dependency_fix(
+    db_url,
+):
+    await _seed(db_url)
+    widgets_router = LitestarRouter(
+        widgets,
+        path="/widgets",
+        context=litestar_plain_context,
+        guards=[require_api_key_guard],
+    )
+    app = Litestar([widgets_router], plugins=[FerroPlugin()])
+    with LitestarClient(app=app) as client:
+        listed = client.get("/widgets", params={"tenant": "a", "api_key": "k"})
+        one = client.get("/widgets/1", params={"tenant": "a", "api_key": "k"})
+    assert one.status_code == 200, one.text
+    assert listed.status_code == 422, listed.text
+    assert listed.json() == {
+        "type": UNKNOWN,
+        "title": "Unknown query parameter",
+        "status": 422,
+        "detail": (
+            "The query parameter api_key is not one this list reads; it reads "
+            "name, sort, limit and after. If a guard of this route reads it, move "
+            "that check into a dependency the router's context= function takes: a "
+            "list leaves the query parameters its dependencies read to them, and "
+            "cannot see a guard's."
+        ),
+    }

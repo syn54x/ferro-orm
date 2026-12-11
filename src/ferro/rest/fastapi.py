@@ -37,6 +37,14 @@ except ImportError as missing:
         'ferro.rest.fastapi needs FastAPI. Install it with: pip install "ferro-orm[fastapi]"'
     ) from missing
 
+try:
+    # FastAPI 0.165 keeps an included router whole and serves each route under
+    # an include's and the app's dependencies; this walks the routes so.
+    from fastapi.routing import iter_route_contexts
+except ImportError:
+    # Before 0.165, include_router copied each route into the app with them.
+    iter_route_contexts = None
+
 from ferro.model_input import (
     ServerRefusal,
     _ModelBody,
@@ -201,21 +209,46 @@ def _api_routes(
             yield route
 
 
-def _dependency_query(route: APIRoute) -> frozenset[str]:
-    """The query parameters a route's dependencies read, by the name a client sends.
+def _dependency_query(mounted: Any) -> frozenset[str]:
+    """The query parameters a mounted route's dependencies read, by the name a client sends.
 
-    The router's `dependencies=` and each context function are sub-dependants
-    of the route; the endpoint's own filters, sort, limit and cursor are not.
+    `mounted` is the route as the app serves it, whose dependant holds the
+    app's, every include's and the router's `dependencies=`, and each context
+    function; the endpoint's own filters, sort, limit and cursor are not
+    among them.
     """
-    names = getattr(route, "_ferro_dependency_query", None)
+    return frozenset(
+        field.alias
+        for dependency in mounted.dependant.dependencies
+        for field in get_flat_params(dependency)
+        if isinstance(field.field_info, params.Query)
+    )
+
+
+def _mounted_routes(app: FastAPI) -> Iterator[Any]:
+    """Every route as the app serves it, under every dependency it runs."""
+    if iter_route_contexts is None:
+        return _api_routes(app.routes)
+    return iter_route_contexts(app.routes)
+
+
+def _read_elsewhere(request: Request) -> frozenset[str]:
+    """The query parameters the dependencies of the route serving `request` read.
+
+    One router may be included twice under different dependencies, so the
+    names are read from the route as this request reached it, once per
+    mount. FastAPI 0.165 serves an included route through a context holding
+    the include's and the app's dependencies, which it keeps in the scope;
+    before it, the route in the scope held them itself.
+    """
+    route = request.scope["route"]
+    mounted = request.scope.get("fastapi", {}).get("effective_route_context")
+    if getattr(mounted, "original_route", None) is not route:
+        mounted = route
+    names = getattr(mounted, "_ferro_dependency_query", None)
     if names is None:
-        names = frozenset(
-            field.alias
-            for dependency in route.dependant.dependencies
-            for field in get_flat_params(dependency)
-            if isinstance(field.field_info, params.Query)
-        )
-        setattr(route, "_ferro_dependency_query", names)
+        names = _dependency_query(mounted)
+        setattr(mounted, "_ferro_dependency_query", names)
     return names
 
 
@@ -398,16 +431,18 @@ def install(app: FastAPI) -> None:
     served: list[bool] = []
 
     def check_served() -> None:
-        """Refuse, once, a served resource SQLite would answer unfiltered.
+        """Refuse, once, a list whose dependencies read a filter's query parameter, or a served resource SQLite would answer unfiltered.
 
-        It runs after the app's own startup, which is where the app connects.
+        It runs after the app's own startup, which is where the app connects,
+        and reads each list as the app serves it, under the app's, every
+        include's and its router's dependencies.
         """
         if served:
             return
         with lock:
             if served:
                 return
-            for route in _api_routes(app.routes):
+            for route in _mounted_routes(app):
                 listed = getattr(route.endpoint, "__ferro_list__", None)
                 if listed is not None:
                     refuse_filters_read_elsewhere(
@@ -735,7 +770,7 @@ class FastAPIRouter(APIRouter):
                 filter_arguments,
                 request.query_params,
                 values,
-                read_elsewhere=_dependency_query(request.scope["route"]),
+                read_elsewhere=_read_elsewhere(request),
             )
             return await _in_route(
                 values["request"],
@@ -952,7 +987,7 @@ class FastAPIRouter(APIRouter):
                     filter_arguments,
                     request.query_params,
                     values,
-                    read_elsewhere=_dependency_query(request.scope["route"]),
+                    read_elsewhere=_read_elsewhere(request),
                 )
                 return await under_parent(
                     values,
