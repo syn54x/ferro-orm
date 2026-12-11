@@ -709,9 +709,9 @@ class LitestarRouter(Router):
                 router's resource serves `update`, at
                 `/{<primary key>}/<name>/{<related model in snake case>_<its
                 primary key>}` as `PUT`, which links that member, and
-                `DELETE`, which unlinks it, each answering 204 under row
-                locks on both rows. The parent row is fetched first through
-                this router's resource, and a member through the related
+                `DELETE`, which unlinks it, each answering 204 with the
+                parent row locked. The parent row is fetched through this
+                router's resource, and a member read through the related
                 resource's scope, so a missing or hidden one answers 404.
                 Each sub-route handler carries the child router's `guards`
                 and dependencies, leaving to this router a key it provides

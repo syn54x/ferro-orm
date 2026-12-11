@@ -209,10 +209,11 @@ def sub_route_column(
     Raises:
         TypeError: `child` is not a `router`; `name` is not a reverse or
             many-to-many relation of the parent's model, naming its reverse
-            relations and the declaration to add; the child router serves
-            another model than the relation's; the child's resource fills the
-            key column through `scope=` or `server_values=`; the child
-            serves `create` with a write DTO that lists the key column; or,
+            and many-to-many relations and the declaration to add; the child
+            router serves another model than the relation's; the child's
+            resource fills the key column through `scope=` or
+            `server_values=`; the child serves `create` with a write DTO that
+            lists the key column; or,
             for a many-to-many relation whose membership writes are served,
             the parent's primary key has the name of the member's path
             parameter. Each names its fix.

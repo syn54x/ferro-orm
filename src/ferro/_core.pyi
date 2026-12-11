@@ -674,6 +674,7 @@ async def fetch_filtered(
     *,
     secret_values: Iterable[object] = ...,
     for_update: bool = False,
+    no_key_update: bool = False,
 ) -> list[Any]: ...
 async def count_filtered(
     name: str,
@@ -738,6 +739,7 @@ async def render_fetch(
     *,
     secret_values: Iterable[object] = ...,
     for_update: bool = False,
+    no_key_update: bool = False,
 ) -> RenderedParts: ...
 async def render_count(
     name: str,
@@ -768,6 +770,8 @@ async def add_m2m_links(
     source_id: Any,
     target_ids: list[Any],
     route: RouteHandle,
+    *,
+    skip_linked: bool = False,
 ) -> None: ...
 async def remove_m2m_links(
     join_table: str,

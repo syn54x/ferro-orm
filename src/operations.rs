@@ -3586,7 +3586,7 @@ async fn build_fetch(
     name: &str,
     include_paths: Option<&[Vec<QueryJoinHop>]>,
     projected: Option<&[ProjectedField]>,
-    for_update: bool,
+    lock: Option<LockType>,
     engine: &EngineHandle,
     exec: Executor<'_>,
     backend: Dialect,
@@ -3753,8 +3753,8 @@ async fn build_fetch(
         // and Postgres refuses a bare FOR UPDATE on the nullable side of an
         // outer join. SQLite has no row locks; its lock is the write lock
         // `BEGIN IMMEDIATE` took (see `refuse_unlockable_route`).
-        if for_update && matches!(backend, Dialect::Postgres) {
-            select.lock_with_tables(LockType::Update, [Alias::new(&table_name)]);
+        if let Some(lock) = lock.filter(|_| matches!(backend, Dialect::Postgres)) {
+            select.lock_with_tables(lock, [Alias::new(&table_name)]);
         }
         let (sql, values) = sea_query_build_for_backend!(select, backend);
         BuiltStatement::from_sea(sql, &values)
@@ -3765,6 +3765,17 @@ async fn build_fetch(
         schema,
         join_plan,
         include_hops,
+    })
+}
+
+/// The row lock a fetch takes: none, `FOR UPDATE`, or `FOR NO KEY UPDATE`,
+/// which a foreign-key check's `FOR KEY SHARE` on the same row does not wait
+/// on. Only the many-to-many membership routes ask for the weaker lock.
+fn row_lock(for_update: bool, no_key_update: bool) -> Option<LockType> {
+    for_update.then_some(if no_key_update {
+        LockType::NoKeyUpdate
+    } else {
+        LockType::Update
     })
 }
 
@@ -3791,6 +3802,8 @@ async fn build_fetch(
 ///         whose lock is an immediate root's write lock. Refused outside a
 ///         transaction, and on SQLite under a root opened without
 ///         `BEGIN IMMEDIATE` (see [`refuse_unlockable_route`]).
+///     no_key_update (bool): With `for_update`, lock `FOR NO KEY UPDATE OF`
+///         the root table on Postgres instead (see [`row_lock`]).
 ///
 /// Returns:
 ///     list[PyAny]: Hydrated model instances (loaded when included), or
@@ -3798,7 +3811,7 @@ async fn build_fetch(
 #[pyfunction]
 #[pyo3(signature = (
     cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
-    for_update=false
+    for_update=false, no_key_update=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_filtered<'py>(
@@ -3810,7 +3823,9 @@ pub fn fetch_filtered<'py>(
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
     for_update: bool,
+    no_key_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let lock = row_lock(for_update, no_key_update);
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
     let FetchRequest {
@@ -3854,7 +3869,7 @@ pub fn fetch_filtered<'py>(
                 &name,
                 include_paths.as_deref(),
                 projected.as_deref(),
-                for_update,
+                lock,
                 &engine,
                 exec,
                 backend,
@@ -4898,6 +4913,7 @@ macro_rules! render_on_route {
 ///         compiled with, masked in the answer.
 ///     for_update (bool): As for `fetch_filtered`; rendering sends nothing,
 ///         so it needs no transaction.
+///     no_key_update (bool): As for `fetch_filtered`.
 ///
 /// Returns:
 ///     tuple[str, tuple, tuple[bool, ...], str]: The SQL, the parameters
@@ -4909,7 +4925,7 @@ macro_rules! render_on_route {
 #[pyfunction]
 #[pyo3(signature = (
     cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
-    for_update=false
+    for_update=false, no_key_update=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_fetch<'py>(
@@ -4921,7 +4937,9 @@ pub fn render_fetch<'py>(
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
     for_update: bool,
+    no_key_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let lock = row_lock(for_update, no_key_update);
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
     let secrets = query_secret_values(py, &name, &plan, secret_values.as_ref())?;
@@ -4933,7 +4951,7 @@ pub fn render_fetch<'py>(
                 &name,
                 request.include_paths.as_deref(),
                 request.projected.as_deref(),
-                for_update,
+                lock,
                 engine,
                 exec,
                 backend,
@@ -5063,9 +5081,11 @@ pub fn render_delete<'py>(
 ///     target_col (str): FK column for the target model.
 ///     source_id: Source row primary key.
 ///     target_ids: Target row primary keys to link.
-///     tx_id (str | None): Optional active transaction.
-///     using (str | None): Connection override.
-///     session_id (str | None): Session-scoped routing when set.
+///     route (RouteHandle): The resolved route.
+///     skip_linked (bool): Leave a pair that is already linked as it is
+///         (`ON CONFLICT DO NOTHING` over the join table's unique pair)
+///         instead of failing. Only the many-to-many membership routes ask
+///         for it; `add()` refuses a duplicate.
 ///
 /// Returns:
 ///     None
@@ -5073,7 +5093,9 @@ pub fn render_delete<'py>(
 /// # Errors
 /// `PyValueError` when an id is `None` or INSERT values are invalid; `PyRuntimeError` on execute failure.
 #[pyfunction]
-#[pyo3(signature = (join_table, source_col, target_col, source_id, target_ids, route))]
+#[pyo3(signature = (
+    join_table, source_col, target_col, source_id, target_ids, route, *, skip_linked=false
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn add_m2m_links<'py>(
     py: Python<'py>,
@@ -5083,6 +5105,7 @@ pub fn add_m2m_links<'py>(
     source_id: Bound<'py, PyAny>,
     target_ids: Vec<Bound<'py, PyAny>>,
     route: Py<crate::state::RouteHandle>,
+    skip_linked: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let s_id = py_to_json_value(&source_id, &source_col)?;
     let t_ids = target_ids
@@ -5125,6 +5148,13 @@ pub fn add_m2m_links<'py>(
                                 "invalid M2M INSERT values: {e}"
                             ))
                         })?;
+                }
+                if skip_linked {
+                    insert.on_conflict(
+                        OnConflict::columns([Alias::new(&source_col), Alias::new(&target_col)])
+                            .do_nothing()
+                            .to_owned(),
+                    );
                 }
                 sea_query_build_for_backend!(insert, backend)
             };
