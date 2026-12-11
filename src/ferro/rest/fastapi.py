@@ -625,8 +625,10 @@ class FastAPIRouter(APIRouter):
                 `context` is given; it names the keys to return. Or a
                 `children` entry is not a `FastAPIRouter`, names no reverse
                 relation of the model, serves another model than the
-                relation's, or serves `create` with a write DTO that lists
-                the relation's key column; each names its fix. On a
+                relation's, fills the relation's key column through its
+                resource's `scope=` or `server_values=`, or serves `create`
+                with a write DTO that lists that column; each names its
+                fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
                 resource does not scope.

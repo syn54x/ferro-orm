@@ -718,8 +718,10 @@ class LitestarRouter(Router):
                 no `context` is given; it names the keys to return. Or a
                 `children` entry is not a `LitestarRouter`, names no reverse
                 relation of the model, serves another model than the
-                relation's, serves `create` with a write DTO that lists the
-                relation's key column, provides a dependency key this
+                relation's, fills the relation's key column through its
+                resource's `scope=` or `server_values=`, serves `create`
+                with a write DTO that lists that column, provides a
+                dependency key this
                 router provides with another function, or provides a
                 function this router provides under another key; each
                 names its fix. On a
@@ -930,13 +932,14 @@ class LitestarRouter(Router):
         key = parent.model.__ferro_pk__
         key_type = parent.read.model_fields[key].annotation
         dependencies = _carried_dependencies(provided, child, name)
-        own_context = CHILD_CONTEXT_ARGUMENT not in dependencies
+        # The child reads the parent's context, or reads none.
+        shares_parent_context = CHILD_CONTEXT_ARGUMENT not in dependencies
         contexts: dict[str, Any] = {CONTEXT_ARGUMENT: NamedDependency[dict[str, Any]]}
-        if not own_context:
+        if not shares_parent_context:
             contexts[CHILD_CONTEXT_ARGUMENT] = NamedDependency[dict[str, Any]]
 
         def child_context(values: Mapping[str, Any]) -> Any:
-            if not own_context:
+            if not shares_parent_context:
                 return values[CHILD_CONTEXT_ARGUMENT]
             return {} if child.context is None else values[CONTEXT_ARGUMENT]
 
