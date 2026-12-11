@@ -211,9 +211,11 @@ def sub_route_column(
             many-to-many relation of the parent's model, naming its reverse
             relations and the declaration to add; the child router serves
             another model than the relation's; the child's resource fills the
-            key column through `scope=` or `server_values=`; or the child
-            serves `create` with a write DTO that lists the key column. Each
-            names its fix.
+            key column through `scope=` or `server_values=`; the child
+            serves `create` with a write DTO that lists the key column; or,
+            for a many-to-many relation whose membership writes are served,
+            the parent's primary key has the name of the member's path
+            parameter. Each names its fix.
     """
     cls, model = router.__name__, parent.model
     where = f"{cls}(children={{{name!r}: ...}})"
@@ -244,6 +246,15 @@ def sub_route_column(
                 f"{where}: {model.__name__}.{name} relates {related}, and the "
                 f"router given serves {served.__name__}. Fix it: pass the {cls} "
                 f"that serves {related}."
+            )
+        key, member = model.__ferro_pk__, member_parameter(child.resource)
+        if "update" in parent.routes and key == member:
+            raise TypeError(
+                f"{where}: {model.__name__}'s primary key {key} has the name of "
+                f"the path parameter that names one of its {name}, so "
+                f"/{{{key}}}/{name}/{{{member}}} would read one parameter twice. "
+                f"Fix it: rename {model.__name__}.{key}, or leave {name!r} out of "
+                f"children=."
             )
         return None
     if relation is None:

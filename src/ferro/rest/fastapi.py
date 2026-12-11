@@ -642,9 +642,10 @@ class FastAPIRouter(APIRouter):
                 `children` entry is not a `FastAPIRouter`, names no reverse
                 or many-to-many relation of the model, serves another model
                 than the relation's, fills the relation's key column through its
-                resource's `scope=` or `server_values=`, or serves `create`
-                with a write DTO that lists that column; each names its
-                fix. On a
+                resource's `scope=` or `server_values=`, serves `create`
+                with a write DTO that lists that column, or is a
+                many-to-many relation whose member path parameter has the
+                name of this model's primary key; each names its fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
                 resource does not scope.

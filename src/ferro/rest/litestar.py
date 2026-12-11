@@ -736,7 +736,9 @@ class LitestarRouter(Router):
                 or many-to-many relation of the model, serves another model
                 than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, serves `create`
-                with a write DTO that lists that column, provides a
+                with a write DTO that lists that column, is a many-to-many
+                relation whose member path parameter has the name of this
+                model's primary key, provides a
                 dependency key this
                 router provides with another function, or provides a
                 function this router provides under another key; each
