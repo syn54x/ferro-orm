@@ -121,6 +121,7 @@ players = Resource(
     MembershipPlayer,
     read=PlayerCard,
     scope={"league": "league"},
+    filters=lambda membership_player: (membership_player.club_id,),
     sorts=lambda membership_player: (membership_player.rating,),
 )
 tournaments = Resource(
@@ -370,6 +371,23 @@ async def test_a_membership_request_table_answers_alike_on_both_frameworks(
 
         listed = client.get(members, params={"sort": "-rating"}, headers=HEADERS)
         answers.append(_answer(listed))
+        first = client.get(
+            members, params={"sort": "-rating", "limit": 2}, headers=HEADERS
+        ).json()
+        rest = client.get(
+            members,
+            params={"sort": "-rating", "limit": 2, "after": first["next_cursor"]},
+            headers=HEADERS,
+        ).json()
+        in_club = client.get(
+            members, params={"sort": "-rating", "club_id": rows.reds}, headers=HEADERS
+        ).json()
+        async with engines.session():
+            direct = await players.page(
+                {"league": "a"},
+                sort="-rating",
+                member_of=(MembershipTournament, "players", rows.open),
+            )
         for send in (client.put, client.put):
             sent = send(di, headers=HEADERS)
             answers.append((sent.status_code, sent.text))
@@ -391,6 +409,15 @@ async def test_a_membership_request_table_answers_alike_on_both_frameworks(
         (204, ""),
         (204, ""),
     ]
+    assert [card["name"] for card in first["items"] + rest["items"]] == [
+        "Bob",
+        "Cy",
+        "Ada",
+    ]
+    assert rest["next_cursor"] is None
+    assert in_club == {"items": [cy, ada], "next_cursor": None}
+    # A route you write answers what the generated one does.
+    assert [card.model_dump() for card in direct.items] == [bob, cy, ada]
     assert after_put == ["Bob", "Di", "Cy", "Ada"]
     assert links_after_put.count((rows.open, rows.di)) == 1
     assert after_delete == ["Bob", "Cy", "Ada"]
@@ -593,8 +620,11 @@ async def test_two_concurrent_adds_of_one_member_both_return_and_leave_one_link(
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
 @pytest.mark.parametrize("framework", FRAMEWORKS)
+@pytest.mark.parametrize(
+    "option", [{"require_session": True}, {"using": "elsewhere"}], ids=str
+)
 async def test_membership_routes_run_under_the_parent_routers_session_options(
-    db_url, framework
+    db_url, framework, option
 ):
     """The tournaments router's own list and the membership PUT are refused alike."""
     rows = await _seed(db_url)
@@ -604,7 +634,7 @@ async def test_membership_routes_run_under_the_parent_routers_session_options(
         ("put", f"/tournaments/{rows.open}/players/{rows.di}"),
     ]
     options = {
-        "tournament_router": {"require_session": True},
+        "tournament_router": option,
         "player_router": {"require_session": False},
     }
     answers = []
@@ -621,7 +651,8 @@ async def test_membership_routes_run_under_the_parent_routers_session_options(
                 status = getattr(client, method)(path, headers=HEADERS).status_code
                 answers.append((status, [record.getMessage() for record in logged]))
     assert answers[0] == answers[1], answers
-    assert "require_session=True" in str(answers[0])
+    if "require_session" in option:
+        assert "require_session=True" in str(answers[0])
     assert await _links() == before
 
 
