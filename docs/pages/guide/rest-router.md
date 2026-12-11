@@ -577,7 +577,7 @@ It prints:
 404
 ```
 
-The delete goes through the same scope and `where` as the get, so a row the requester cannot read answers 404 with the not-found body and stays in the database. A client cannot delete, or probe for, a row outside its scope.
+The delete goes through the same scope and `where` as the get, so a row the requester cannot read answers 404 with the not-found body and stays in the database. A client cannot delete, or probe for, a row outside its scope. As an update does, the route fetches the row with a row lock in `transaction(immediate=True)`, then deletes it by its key alone, so a `where` that reads a related model's column serves a delete too. On SQLite, a transaction your app opens around the route must be opened with `transaction(immediate=True)`.
 
 ### Conflicts
 

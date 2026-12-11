@@ -1267,8 +1267,12 @@ class Resource(Generic[R]):
     async def delete(self, context: Mapping[str, Any], pk: Any) -> None:
         """Delete the row whose primary key is `pk`, when the context may reach it.
 
-        The row is deleted through the query `get` reads through, in one
-        transaction, a savepoint inside one already open.
+        In one `transaction(immediate=True)`, a savepoint inside one already
+        open, the row is fetched with a lock under the scope and the `where`,
+        as `update` fetches it, then deleted by its primary key alone, so a
+        `where` that reads a related model's column serves a delete too. On
+        SQLite, a transaction your app opened around the call must be opened
+        with `transaction(immediate=True)`.
 
         Args:
             context: The request's values, the dict the router's `context=`
@@ -1285,6 +1289,9 @@ class Resource(Generic[R]):
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
                 scope; it names the fixes.
+            RuntimeError: On SQLite, the call runs inside a transaction that
+                was not opened with `transaction(immediate=True)`, naming
+                it. Nothing is read or deleted.
 
         Examples:
             ```python {test=compile reason="needs a resource built with create= and an open session"}
@@ -1293,15 +1300,16 @@ class Resource(Generic[R]):
         """
         reachable = self._reachable_rows(context)
         try:
-            async with transaction():
-                deleted = await reachable.where(_field_eq(self._key, pk)).delete()
+            async with transaction(immediate=True):
+                locked = reachable.where(_field_eq(self._key, pk)).for_update()
+                if await locked.first() is None:
+                    raise not_found(ModelDoesNotExist(self.model, pk))
+                await self.model.where(_field_eq(self._key, pk)).delete()
         except FerroError as error:
             problem = problem_for(error, model=self.model, from_delete=True)
             if problem is None:
                 raise
             raise problem from error
-        if deleted == 0:
-            raise not_found(ModelDoesNotExist(self.model, pk))
 
     async def count(self, context: Mapping[str, Any]) -> int:
         """Count the rows the context may reach, under the scope and the `where`.
