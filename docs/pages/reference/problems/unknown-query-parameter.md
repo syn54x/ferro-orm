@@ -23,18 +23,22 @@ It prints:
 }
 ```
 
-The body is sent as `application/problem+json`, the same on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: the resource's filter columns, then `sort`, `limit` and `after`.
+The body is sent as `application/problem+json`, with the same members on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: the resource's filter columns, then `sort`, `limit` and `after`. On Litestar the `detail` then names the fix for a parameter a guard reads, which the list cannot see:
+
+```text
+If a guard of this route reads it, move that check into a dependency the router's context= function takes: a list leaves the query parameters its dependencies read to them, and cannot see a guard's.
+```
 
 | Member | Value |
 | --- | --- |
 | `type` | `https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/` |
 | `title` | `Unknown query parameter` |
 | `status` | `422` |
-| `detail` | The parameter the list does not read, and the parameters it reads. |
+| `detail` | The parameter the list does not read, and the parameters it reads; on Litestar, then the fix for a parameter a guard reads. |
 
 ## When Ferro answers it
 
-- `GET` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the request sends a query parameter other than the resource's filter columns, `sort`, `limit` and `after`, and other than one the route's own dependencies or `context=` function read.
+- `GET` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the request sends a query parameter other than the resource's filter columns, `sort`, `limit` and `after`, and other than one the route's dependencies read: on FastAPI those given to the app, to `include_router` or to the router, and the `context=` function; on Litestar those the `context=` function takes, at any layer. A Litestar guard's reads are not among them, so on Litestar a check that reads a query parameter is a dependency, not a guard.
 - [`Resource.page`][ferro.rest.Resource.page] raises it as a [`Problem`][ferro.rest.Problem] for a `filters` name the resource's `filters=` does not list, before any statement is sent, so a route you write that calls it answers the same body.
 
 Send only the parameters the `detail` lists. To filter on another column, add it to the resource's `filters=`, as the guide's [sorting and filtering](../../guide/rest-router.md#sorting-and-filtering) section shows.

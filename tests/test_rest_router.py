@@ -727,6 +727,16 @@ UNKNOWN_QUERY_PARAMETER = {
         "author_id, sort, limit and after."
     ),
 }
+# Litestar's list adds the fix for a parameter a guard reads, which it cannot see.
+LITESTAR_UNKNOWN_QUERY_PARAMETER = {
+    **UNKNOWN_QUERY_PARAMETER,
+    "detail": UNKNOWN_QUERY_PARAMETER["detail"]
+    + (
+        " If a guard of this route reads it, move that check into a dependency "
+        "the router's context= function takes: a list leaves the query parameters "
+        "its dependencies read to them, and cannot see a guard's."
+    ),
+}
 
 
 @pytest.mark.asyncio
@@ -762,7 +772,12 @@ async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
     assert [
         (r.status_code, r.headers["content-type"], r.json()["type"]) for r in bad_sorts
     ] == [(422, problem, INVALID_SORT["type"])] * 3
-    assert _answer(typo) == (422, problem, UNKNOWN_QUERY_PARAMETER)
+    unknown = (
+        UNKNOWN_QUERY_PARAMETER
+        if framework == "fastapi"
+        else LITESTAR_UNKNOWN_QUERY_PARAMETER
+    )
+    assert _answer(typo) == (422, problem, unknown)
     if framework == "fastapi":
         assert wrong_type.status_code == 422
         assert wrong_type.json()["detail"][0]["loc"] == ["query", "author_id"]
