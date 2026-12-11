@@ -138,13 +138,16 @@ async def litestar_context(
     return {"tenant": tenant}
 
 
-async def litestar_reads_name(
-    name: Annotated[str | None, QueryParameter()] = None,
-) -> bool:
-    return True
+async def litestar_context_reading_name(
+    tenant: Annotated[str, QueryParameter()],
+    name: Annotated[str | None, QueryParameter()],
+    key_checked: NamedDependency[bool],
+) -> dict[str, Any]:
+    """A context function that reads ?name=, the name of a filter column."""
+    return {"tenant": tenant}
 
 
-def _litestar(widget_dependencies: dict[str, Any] | None = None) -> Litestar:
+def _litestar(widget_context: Any = None) -> Litestar:
     checked = {"key_checked": Provide(litestar_require_key)}
     parts_router = LitestarRouter(
         parts, path="/parts", context=litestar_context, dependencies=checked
@@ -152,8 +155,8 @@ def _litestar(widget_dependencies: dict[str, Any] | None = None) -> Litestar:
     widgets_router = LitestarRouter(
         widgets,
         path="/widgets",
-        context=litestar_context,
-        dependencies=widget_dependencies or checked,
+        context=widget_context or litestar_context,
+        dependencies=checked,
         children={"parts": parts_router},
     )
     return Litestar([widgets_router, parts_router], plugins=[FerroPlugin()])
@@ -211,12 +214,19 @@ def test_a_filter_column_a_dependency_also_reads_stops_the_app(framework):
         app: Any = _fastapi(widget_dependencies=[Depends(fastapi_reads_name)])
         client: Any = FastAPIClient(app)
     else:
-        app = _litestar(
-            widget_dependencies={"key_checked": Provide(litestar_reads_name)}
-        )
+        # Litestar resolves a dependency only when something takes it.
+        app = _litestar(widget_context=litestar_context_reading_name)
         client = LitestarClient(app=app)
-    with pytest.raises(TypeError) as refused, client:
-        pass
-    message = str(refused.value)
-    assert "name" in message and "DepQueryWidget" in message, message
-    assert "filters=" in message and "Fix it:" in message, message
+    with pytest.raises(BaseException) as info:
+        with client:
+            pass
+    error = info.value
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    assert isinstance(error, TypeError), repr(error)
+    assert str(error) == (
+        "GET /widgets filters DepQueryWidget rows by ?name=, and a dependency "
+        "of the route reads ?name= too, so one value would answer both. Fix it: "
+        "leave name out of the resource's filters=, or have the dependency read "
+        "its query parameter under another name."
+    ), error
