@@ -1221,4 +1221,5 @@ Single-context — `GLOSSARY.md` at repo root, ADRs in `docs/adr/`. See `docs/ag
 - Priority: none
 - Upstream feedback: detailed
 - Laws: GLOSSARY.md, AGENTS.md, CONTRIBUTING.md, docs/adr/, docs/solutions/
+- Review race: all
 <!-- /sdd-routing -->
