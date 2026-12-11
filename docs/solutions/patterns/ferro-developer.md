@@ -85,6 +85,7 @@ with a message that names the difference and the fix, never silently (I-6,
 10. **A list route refuses a query parameter it does not read.** FastAPI and Litestar ignore an undeclared query parameter, so `?stauts=published` would answer the whole list unfiltered; a Ferro list route answers 422 `unknown-query-parameter` naming the parameters it reads. Refused: #863, #1151.
 11. **A router's `using=` that names another connection than the request's session is refused, not overridden.** One developer expects the router to open its own session on that connection, another expects it to join the request's session, so either silent choice surprises one of them. Refused: #1155.
 12. **A route's request values come from the app's own dependencies.** `context=` is a function FastAPI's `Depends` or Litestar's `Provide` resolves, so the app's `current_user` dependency is reused as is, and access checks are the router's own `dependencies=` or `guards=`. Honoured: ADR-0073, #1152.
+13. **A router's checks guard its model wherever Ferro serves it.** `require_coach` on `players_router` guards `GET /teams/3/players` as it guards `GET /players`, since a sub-route carries the child router's `dependencies=` / `guards=` and its context. Honoured: ADR-0075, #1156.
 
 The list grows. When a decision keeps or breaks something a Pydantic or
 framework user would assume, the pull request that makes it adds a line here

@@ -542,6 +542,10 @@ class FastAPIRouter(APIRouter):
     route hands the resource, so a scoped resource reads the request's own
     rows. Access checks are the router's own `dependencies=`.
 
+    `children=` serves a reverse relation of the model under each row, as
+    `GET` and `POST /{<primary key>}/<name>`, from the related model's own
+    router, whose checks and context the sub-route carries.
+
     A missing row, a sort or query parameter the list does not take, a
     cursor it did not give out and a write's conflict are answered as
     problem bodies by [`install`][ferro.rest.fastapi.install], and a body

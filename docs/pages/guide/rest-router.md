@@ -657,6 +657,118 @@ async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
 
 `create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`.
 
+## Relations
+
+A team has players, and a client reading a team often wants its players. The router serves them under the team as a sub-route, `GET /teams/1/players`, which is the players resource's own list with the team's key fixed. The models declare the relation on both sides:
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/rest_router_relations.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/rest_router_relations_annotated.py:models"
+    ```
+
+`Team.players` is a reverse relation over `Player.team_id`, and `PlayerCreate` lists `name` but not `team_id`. Each model gets its own resource and its own router, and `children=` on the teams router names the players router under the relation's name:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_fastapi.py:relations"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_litestar.py:relations"
+    ```
+
+The teams router now serves `GET /teams/{id}/players`, because the players resource serves `page`, and `POST /teams/{id}/players`, because it serves `create`. A route the players resource does not serve is not added under the team either, so a players resource without `create=` gets no `POST` there.
+
+Ask for team 1's players two at a time as a coach, then add one:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:sub-routes"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:sub-routes -->
+```text
+{
+  "items": [
+    {
+      "id": 1,
+      "name": "Ada",
+      "team_id": 1
+    },
+    {
+      "id": 2,
+      "name": "Bea",
+      "team_id": 1
+    }
+  ],
+  "next_cursor": "eyJzb3J0IjpbImlkIl0sInBvc2l0aW9uIjpbMl19"
+}
+201 {'id': 5, 'name': 'Grace', 'team_id': 1}
+```
+
+The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be.
+
+The team is fetched first, through the teams resource's own get, so a team that does not exist, or one the teams resource's scope hides, answers 404 before any player is read:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:sub-route-missing"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:sub-route-missing -->
+```text
+404 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+  "title": "Not found",
+  "status": 404,
+  "detail": "No Team has the id 99."
+}
+```
+
+A sub-route runs the checks of both routers. It sits in the teams router, so the teams router's `dependencies=` or `guards=` run as on its other routes, and it carries the players router's own, so `require_coach` guards players under a team as it guards `/players`:
+
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:sub-route-check"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:sub-route-check -->
+```text
+403 {'detail': 'Coaches only'}
+403 {'detail': 'Coaches only'}
+```
+
+The context works the same way: the teams resource reads the dict the teams router's `context=` returns, and the players resource the one the players router's returns, so each side reads its rows under its own scope. A dependency both context functions take, such as `current_user`, runs once per request. Only the players router's own checks are carried: a check on a router or app that includes the players router guards `/players`, not the sub-route. On Litestar, both routers may provide a dependency under one key only with the same provider, and the teams router refuses to be built otherwise, naming the key.
+
+A related model with its own access rules gets its own router, and is served under its parent through `children=`, whose checks follow it there. Nesting a forward relation in a read DTO (`nested=`, as `ArticleWithAuthor` nests the author) is a convenience for a display card: it reads the nested row in the parent's one statement, under the parent's rules, with no checks of its own.
+
+A route you write serves players under a team the same way, with `fixed=`, which `page` and `create` take beside the context:
+
+```python {test=compile reason="needs the app above"}
+@app.get("/teams/{team_id}/roster")
+async def roster(team_id: int) -> list[str]:
+    async with engines.session():
+        await teams.get({}, team_id)
+        page = await players.page({}, fixed={"team_id": team_id})
+    return [card.name for card in page.items]
+```
+
+`page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns.
+
 ## See also
 
 - [API reference](../api/rest.md) for `Resource`, `Page`, `Problem`, `FastAPIRouter` and `LitestarRouter`.
