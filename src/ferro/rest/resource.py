@@ -122,6 +122,33 @@ def refuse_filters_read_elsewhere(
             )
 
 
+_ROUTER_FIX = (
+    " If a check of this route reads it, declare it as a query parameter of a "
+    "dependency the router's context= function takes: a list leaves the query "
+    "parameters its dependencies declare to them."
+)
+"""The fix a router's list names for an unknown query parameter, which a check may read undeclared."""
+
+
+def unknown_query_parameter(
+    resource: "Resource[Any]", name: str, fix: str = ""
+) -> Problem:
+    """The unknown-query-parameter problem for `name`, which the resource's list does not read.
+
+    `fix` follows the detail: a router's list names the dependency fix,
+    while `Resource.page`, which sees only the filters its caller passes,
+    names none.
+    """
+    reads = _joined([*resource.filter_columns, *LIST_PARAMETERS])
+    return Problem(
+        UNKNOWN_QUERY_PARAMETER,
+        "Unknown query parameter",
+        422,
+        f"The query parameter {name} is not one this list reads; it reads "
+        f"{reads}.{fix}",
+    )
+
+
 def page_options(
     resource: "Resource[Any]",
     filter_arguments: Mapping[str, str],
@@ -134,14 +161,18 @@ def page_options(
 
     `filter_arguments` maps each handler argument to the filter column it
     reads, `query` is the request's query parameters, and `read_elsewhere`
-    the ones the route's dependencies read, which are theirs.
+    the ones the route's dependencies read, which are theirs. A handler
+    calls it inside its session, so the unknown-query-parameter problem it
+    raises, naming the router's fix, is answered as `page`'s would be.
     """
     parsed = {column: values[arg] for arg, column in filter_arguments.items()}
+    filters = query_filters(resource.filter_columns, query, parsed, read_elsewhere)
+    for name in filters:
+        if name not in resource.filter_columns:
+            raise unknown_query_parameter(resource, name, _ROUTER_FIX)
     return {
         "sort": values["sort"],
-        "filters": query_filters(
-            resource.filter_columns, query, parsed, read_elsewhere
-        ),
+        "filters": filters,
         "limit": values["limit"],
         "after": values["after"],
     }
@@ -1034,14 +1065,7 @@ class Resource(Generic[R]):
         filters = filters or {}
         for name in filters:
             if name not in self.filter_columns:
-                reads = _joined([*self.filter_columns, *LIST_PARAMETERS])
-                raise Problem(
-                    UNKNOWN_QUERY_PARAMETER,
-                    "Unknown query parameter",
-                    422,
-                    f"The query parameter {name} is not one this list reads; it "
-                    f"reads {reads}.",
-                )
+                raise unknown_query_parameter(self, name)
         order = self._order(sort)
         query = self.read._query(source=reachable)
         for name, value in filters.items():
