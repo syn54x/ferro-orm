@@ -34,6 +34,7 @@ from .._core import (
     clear_m2m_links,
     count_filtered,
     delete_filtered,
+    delete_reading_relations,
     fetch_filtered,
     remove_m2m_links,
     render_count,
@@ -680,6 +681,8 @@ class Query(Generic[T]):
         self._m2m_context: M2mContext | None = None
         self._m2m_label = ""  # "post.tags": names the relation in refusals
         self._for_update = False
+        # With _for_update, lock FOR NO KEY UPDATE on Postgres: membership only.
+        self._no_key_update = False
         # Relation paths that must render a join, insertion-ordered (full path
         # tuple -> registered join_type). Populated by where()/order_by()
         # traversal ("inner") and by the explicit join()/left_join() chainers
@@ -1159,6 +1162,18 @@ class Query(Generic[T]):
         new._for_update = True
         return new
 
+    def _for_no_key_update(self) -> Self:
+        """Lock as `for_update()` does, `FOR NO KEY UPDATE` on Postgres.
+
+        A foreign-key check takes `FOR KEY SHARE` on the row a new reference
+        points at, which waits on `FOR UPDATE` and not on this lock. The
+        many-to-many membership routes lock their owner row this way, so a
+        link written to it by another transaction never waits on them.
+        """
+        new = self.for_update()
+        new._no_key_update = True
+        return new
+
     def _refuse_lock(self, verb: str) -> None:
         """Refuse `verb` on a locked query: it returns no model instance to save."""
         if self._for_update:
@@ -1427,6 +1442,7 @@ class Query(Generic[T]):
             hop_classes=compiled.hop_classes,
             secret_values=compiled.secret_values,
             for_update=self._for_update,
+            no_key_update=self._no_key_update,
         )
         if self._before is not None:
             rows.reverse()
@@ -1584,6 +1600,45 @@ class Query(Generic[T]):
             secret_values=compiled.secret_values,
         )
 
+    async def _delete_reading_relations(self) -> int:
+        """Delete the rows the query matches, its relation paths included, in one statement.
+
+        A predicate that reads a relation path becomes an `EXISTS` over the
+        related rows, correlated on the deleted row's own columns, and every
+        other predicate stays on that row: `DELETE FROM post WHERE post.id = ?
+        AND EXISTS (SELECT 1 FROM author WHERE author.id = post.author_id AND
+        ...)`. No row is read and none locked, the count is what the database
+        let it delete, and on Postgres a delete that waits on a row another
+        transaction changes checks the row as that transaction left it. Only
+        the REST resource's delete uses it; `delete()` refuses a relation path.
+
+        Raises:
+            ValueError: The query pages, includes, or runs over a
+                many-to-many relation, which this delete would ignore.
+        """
+        self._refuse_lock("delete()")
+        if (
+            self._limit is not None
+            or self._offset is not None
+            or self._after is not None
+            or self._before is not None
+            or self._includes
+            or self._m2m_context is not None
+        ):
+            raise ValueError(
+                "a delete that reads relation paths deletes every row its "
+                "conditions match; drop the paging, include() or many-to-many "
+                "owner first"
+            )
+        compiled = compile_query(self, "count")
+        route = await self._transaction_or_using()
+        return await delete_reading_relations(
+            model_identity(self.model_cls),
+            compiled.wire_json,
+            route,
+            secret_values=compiled.secret_values,
+        )
+
     @terminal
     async def exists(self: "Query[T]") -> bool:
         """Return whether any row matches.
@@ -1667,22 +1722,33 @@ class Query(Generic[T]):
             ValueError: An instance or the owner has no primary key yet. Save
                 it first.
         """
-        if not self._m2m_context:
+        await self._link(instances, skip_linked=False)
+
+    async def _link(self, instances: tuple[Any, ...], *, skip_linked: bool) -> None:
+        """Link `instances` to the owner; with `skip_linked`, leave a linked pair as it is.
+
+        `skip_linked` writes the link with `ON CONFLICT DO NOTHING` over the
+        join table's unique pair, so two transactions linking one pair at
+        once both succeed and leave one link. Only the many-to-many
+        membership routes pass it; `add()` refuses a duplicate.
+        """
+        context = self._m2m_context
+        if not context:
             raise RuntimeError(
                 "'.add()' can only be used on Many-to-Many relationships"
             )
-
-        owner = self._m2m_owner_key("add", self._m2m_context)
+        owner = self._m2m_owner_key("add", context)
         ids = self._m2m_keys("add", instances)
 
         route = await self._transaction_or_using()
         await add_m2m_links(
-            self._m2m_context.join_table,
-            self._m2m_context.source_col,
-            self._m2m_context.target_col,
+            context.join_table,
+            context.source_col,
+            context.target_col,
             owner,
             ids,
             route,
+            skip_linked=skip_linked,
         )
 
     async def remove(self, *instances: Any) -> None:

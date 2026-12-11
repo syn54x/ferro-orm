@@ -6,7 +6,7 @@
 use crate::backend::{
     EngineBindValue, EngineHandle, EngineRow, EngineValue, NullKind, StorageClass, TableCatalog,
 };
-use crate::query::{JoinPlan, QueryPlan};
+use crate::query::{JoinPlan, JoinRender, QueryPlan};
 use crate::session_settings::{
     OperationScope, SessionSetting, begin_on_pinned, begin_transaction_with_settings,
     deliver_changed_settings, discard_connection_slot, ensure_postgres_for_settings,
@@ -343,24 +343,27 @@ fn query_condition_with_joins(
         .map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// The SQL join a relation edge renders as, from its type, `"inner"` or
+/// `"left"`: an unknown type is a loud error, never a mis-render.
+fn relation_join_type(edge: &JoinRender) -> PyResult<JoinType> {
+    match edge.join_type.as_str() {
+        "inner" => Ok(JoinType::InnerJoin),
+        "left" => Ok(JoinType::LeftJoin),
+        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unsupported join_type {other:?} while rendering relation joins"
+        ))),
+    }
+}
+
 /// Render a [`JoinPlan`]'s edges onto a SELECT as aliased INNER/LEFT joins.
 ///
 /// Each edge emits `<join> <to_table> AS <alias> ON
-/// <prev_alias>.<from_column> = <alias>.<to_column>`; the join type is validated
-/// (`"inner"`/`"left"`), so an unknown type is a loud error, never a mis-render.
+/// <prev_alias>.<from_column> = <alias>.<to_column>`, its join type read by
+/// [`relation_join_type`].
 fn apply_relation_joins(select: &mut SelectStatement, join_plan: &JoinPlan) -> PyResult<()> {
     for edge in &join_plan.renders {
-        let join_type = match edge.join_type.as_str() {
-            "inner" => JoinType::InnerJoin,
-            "left" => JoinType::LeftJoin,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported join_type {other:?} while rendering relation joins"
-                )));
-            }
-        };
         select.join_as(
-            join_type,
+            relation_join_type(edge)?,
             Alias::new(&edge.to_table),
             Alias::new(&edge.alias),
             Expr::col((Alias::new(&edge.prev_alias), Alias::new(&edge.from_column)))
@@ -3586,7 +3589,7 @@ async fn build_fetch(
     name: &str,
     include_paths: Option<&[Vec<QueryJoinHop>]>,
     projected: Option<&[ProjectedField]>,
-    for_update: bool,
+    lock: Option<LockType>,
     engine: &EngineHandle,
     exec: Executor<'_>,
     backend: Dialect,
@@ -3753,8 +3756,8 @@ async fn build_fetch(
         // and Postgres refuses a bare FOR UPDATE on the nullable side of an
         // outer join. SQLite has no row locks; its lock is the write lock
         // `BEGIN IMMEDIATE` took (see `refuse_unlockable_route`).
-        if for_update && matches!(backend, Dialect::Postgres) {
-            select.lock_with_tables(LockType::Update, [Alias::new(&table_name)]);
+        if let Some(lock) = lock.filter(|_| matches!(backend, Dialect::Postgres)) {
+            select.lock_with_tables(lock, [Alias::new(&table_name)]);
         }
         let (sql, values) = sea_query_build_for_backend!(select, backend);
         BuiltStatement::from_sea(sql, &values)
@@ -3765,6 +3768,17 @@ async fn build_fetch(
         schema,
         join_plan,
         include_hops,
+    })
+}
+
+/// The row lock a fetch takes: none, `FOR UPDATE`, or `FOR NO KEY UPDATE`,
+/// which a foreign-key check's `FOR KEY SHARE` on the same row does not wait
+/// on. Only the many-to-many membership routes ask for the weaker lock.
+fn row_lock(for_update: bool, no_key_update: bool) -> Option<LockType> {
+    for_update.then_some(if no_key_update {
+        LockType::NoKeyUpdate
+    } else {
+        LockType::Update
     })
 }
 
@@ -3791,6 +3805,8 @@ async fn build_fetch(
 ///         whose lock is an immediate root's write lock. Refused outside a
 ///         transaction, and on SQLite under a root opened without
 ///         `BEGIN IMMEDIATE` (see [`refuse_unlockable_route`]).
+///     no_key_update (bool): With `for_update`, lock `FOR NO KEY UPDATE OF`
+///         the root table on Postgres instead (see [`row_lock`]).
 ///
 /// Returns:
 ///     list[PyAny]: Hydrated model instances (loaded when included), or
@@ -3798,7 +3814,7 @@ async fn build_fetch(
 #[pyfunction]
 #[pyo3(signature = (
     cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
-    for_update=false
+    for_update=false, no_key_update=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn fetch_filtered<'py>(
@@ -3810,7 +3826,9 @@ pub fn fetch_filtered<'py>(
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
     for_update: bool,
+    no_key_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let lock = row_lock(for_update, no_key_update);
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
     let FetchRequest {
@@ -3854,7 +3872,7 @@ pub fn fetch_filtered<'py>(
                 &name,
                 include_paths.as_deref(),
                 projected.as_deref(),
-                for_update,
+                lock,
                 &engine,
                 exec,
                 backend,
@@ -4552,14 +4570,27 @@ pub fn delete_record(
 
 /// Parse and check a query delete's plan.
 ///
+/// With `relation_paths` the plan is a count's, whose conditions may read
+/// relation paths: [`build_delete`] renders them as a correlated `EXISTS`.
+///
 /// # Errors
-/// `PyValueError` for a plan a delete cannot run: paging, a traversal, a
-/// projection or a `SET`.
-fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
+/// `PyValueError` for a plan a delete cannot run: paging, a traversal (but
+/// with `relation_paths`), a many-to-many owner, a projection or a `SET`.
+fn delete_plan(query_ir_json: &str, relation_paths: bool) -> PyResult<QueryPlan> {
     let plan = query_plan_from_ir_json(query_ir_json)?;
     validate_set_shape(&plan, "delete")?;
-    validate_paging_shape(&plan, "delete")?;
-    reject_traversal_on_mutation(&plan, "delete")?;
+    if relation_paths {
+        validate_paging_shape(&plan, "count")?;
+        if plan.m2m.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "a delete that reads relation paths cannot run over a many-to-many \
+                 relation; unlink its rows with remove() or clear() instead",
+            ));
+        }
+    } else {
+        validate_paging_shape(&plan, "delete")?;
+        reject_traversal_on_mutation(&plan, "delete")?;
+    }
     reject_unsupported_materialization(&plan, "delete")?;
     Ok(plan)
 }
@@ -4568,6 +4599,17 @@ fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
 /// [`delete_filtered`] and [`render_delete`] share. On Postgres it reads
 /// the table's cached catalog.
 ///
+/// With `relation_paths`, which only [`delete_reading_relations`] passes, a
+/// predicate that reads a relation path is a
+/// correlated `EXISTS` over the related rows (see [`related_rows`]), and
+/// every other predicate stays on the row the statement deletes:
+/// `DELETE FROM note WHERE note.id = $1 AND note.tenant_id = $2 AND EXISTS
+/// (SELECT 1 FROM writer AS j1_writer WHERE j1_writer.id = note.writer_id
+/// AND j1_writer.active = $3)`. One statement reads no other column and
+/// takes no lock, and on Postgres a delete that waits on a row another
+/// transaction changes evaluates the whole WHERE again on the row as that
+/// transaction left it.
+///
 /// # Errors
 /// `PyRuntimeError` for an unregistered model or a failed catalog probe;
 /// `PyTypeError` / `PyValueError` for a value or relation path the plan
@@ -4575,6 +4617,7 @@ fn delete_plan(query_ir_json: &str) -> PyResult<QueryPlan> {
 async fn build_delete(
     plan: &mut QueryPlan,
     name: &str,
+    relation_paths: bool,
     engine: &EngineHandle,
     exec: Executor<'_>,
     backend: Dialect,
@@ -4584,22 +4627,100 @@ async fn build_delete(
         .await?
         .enum_udt
         .clone();
-    let (sql, values) = {
-        let mut delete = Query::delete();
-        // Qualified by the root table alias (#269): both dialects accept
-        // `table.column` in `DELETE ... WHERE`, and uniform qualification across
-        // every walker avoids retrofitting the mutating paths when joins reach
-        // them later.
-        delete
-            .from_table(Alias::new(&table_name))
-            .cond_where(query_condition_for_backend(
+    // The relation joins, resolved before any statement is built: a
+    // sea-query statement is not `Send`, so none may live across an await.
+    let joined = if relation_paths {
+        let join_plan = query_join_plan(plan, &table_name, &[])?;
+        populate_hop_bind_context(plan, &join_plan, engine, exec, backend).await?;
+        Some(join_plan).filter(|join_plan| !join_plan.renders.is_empty())
+    } else {
+        None
+    };
+    let (sql, values) = delete_statement(plan, &table_name, joined.as_ref(), backend)?;
+    Ok(BuiltStatement::from_sea(sql, &values))
+}
+
+/// The `DELETE` [`build_delete`] sends, once the plan's catalog and relation
+/// joins are resolved: `joined` is the join plan of a plan that reads
+/// relation paths, `None` for one that reads its own columns alone.
+fn delete_statement(
+    plan: &QueryPlan,
+    table_name: &str,
+    joined: Option<&JoinPlan>,
+    backend: Dialect,
+) -> PyResult<(String, sea_query::Values)> {
+    let mut delete = Query::delete();
+    delete.from_table(Alias::new(table_name));
+    // Qualified by the root table alias (#269): both dialects accept
+    // `table.column` in `DELETE ... WHERE`, and uniform qualification
+    // across every walker avoids retrofitting the mutating paths when
+    // joins reach them later.
+    match joined {
+        Some(join_plan) => {
+            let (own, related) = plan.split_by_relation_path();
+            let mut condition = query_condition_for_backend(&own, backend, Some(table_name))?;
+            if !related.where_clause.is_empty() {
+                condition = condition.add(Expr::exists(related_rows(
+                    &related, backend, table_name, join_plan,
+                )?));
+            }
+            delete.cond_where(condition);
+        }
+        None => {
+            delete.cond_where(query_condition_for_backend(
                 plan,
                 backend,
-                Some(&table_name),
+                Some(table_name),
             )?);
-        sea_query_build_for_backend!(delete, backend)
-    };
-    Ok(BuiltStatement::from_sea(sql, &values))
+        }
+    }
+    Ok(sea_query_build_for_backend!(delete, backend))
+}
+
+/// The related rows a delete's relation-path predicates read, as a subquery
+/// correlated on the deleted row's own columns: the first hop matches the
+/// root's foreign-key column, and a root leaf reads the root row itself, so
+/// the subquery is evaluated again for each row version the delete meets.
+///
+/// # Errors
+/// `PyValueError` for a left-joined hop, whose missing row an `EXISTS`
+/// cannot stand for, or a predicate the plan cannot render.
+fn related_rows(
+    plan: &QueryPlan,
+    backend: Dialect,
+    root_table: &str,
+    join_plan: &JoinPlan,
+) -> PyResult<SelectStatement> {
+    let mut rows = Query::select();
+    rows.expr(Expr::cust("1"));
+    let mut condition = Condition::all();
+    for (i, edge) in join_plan.renders.iter().enumerate() {
+        if relation_join_type(edge)? != JoinType::InnerJoin {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "a delete reads a relation path through an inner join only, and \
+                 this query left-joins {}; filter on the relation with where() \
+                 instead of left_join()",
+                edge.to_table
+            )));
+        }
+        let on = Expr::col((Alias::new(&edge.alias), Alias::new(&edge.to_column)))
+            .equals((Alias::new(&edge.prev_alias), Alias::new(&edge.from_column)));
+        if i == 0 {
+            rows.from_as(Alias::new(&edge.to_table), Alias::new(&edge.alias));
+            condition = condition.add(on);
+        } else {
+            rows.join_as(
+                JoinType::InnerJoin,
+                Alias::new(&edge.to_table),
+                Alias::new(&edge.alias),
+                on,
+            );
+        }
+    }
+    rows.cond_where(condition.add(query_condition_with_joins(
+        plan, backend, root_table, join_plan,
+    )?));
+    Ok(rows)
 }
 
 /// Delete rows matching a filtered query.
@@ -4607,9 +4728,9 @@ async fn build_delete(
 /// Args:
 ///     name (str): Model class name.
 ///     query_ir_json (str): Serialized Query IR envelope JSON.
-///     tx_id (str | None): Optional active transaction.
-///     using (str | None): Connection override.
-///     session_id (str | None): Session-scoped routing when set.
+///     route (RouteHandle): The resolved route.
+///     secret_values (Iterable[object]): The secret-typed literals the query
+///         compiled with, masked in the log.
 ///
 /// Returns:
 ///     int: Rows deleted.
@@ -4625,7 +4746,49 @@ pub fn delete_filtered<'py>(
     route: Py<crate::state::RouteHandle>,
     secret_values: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut plan = delete_plan(&query_ir_json)?;
+    send_delete(py, name, query_ir_json, route, secret_values, false)
+}
+
+/// Delete rows matching a count's query, whose conditions may read relation
+/// paths: each such predicate is a correlated `EXISTS` (see
+/// [`build_delete`]). Only the REST resource's delete calls it.
+///
+/// Args:
+///     name (str): Model class name.
+///     query_ir_json (str): Serialized Query IR envelope JSON of a count.
+///     route (RouteHandle): The resolved route.
+///     secret_values (Iterable[object]): The secret-typed literals the query
+///         compiled with, masked in the log.
+///
+/// Returns:
+///     int: Rows deleted.
+///
+/// # Errors
+/// `PyRuntimeError` on planning or execute failure; `PyValueError` for a
+/// paged query, a many-to-many owner or a left-joined relation path.
+#[pyfunction]
+#[pyo3(signature = (name, query_ir_json, route, *, secret_values=None))]
+pub fn delete_reading_relations<'py>(
+    py: Python<'py>,
+    name: String,
+    query_ir_json: String,
+    route: Py<crate::state::RouteHandle>,
+    secret_values: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    send_delete(py, name, query_ir_json, route, secret_values, true)
+}
+
+/// Send the `DELETE` [`build_delete`] builds, with or without
+/// `relation_paths`, and clear the model from the identity map.
+fn send_delete<'py>(
+    py: Python<'py>,
+    name: String,
+    query_ir_json: String,
+    route: Py<crate::state::RouteHandle>,
+    secret_values: Option<Bound<'py, PyAny>>,
+    relation_paths: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut plan = delete_plan(&query_ir_json, relation_paths)?;
     let log = operation_log(py, "delete", &route.get().connection_name, |py| {
         query_secret_values(py, &name, &plan, secret_values.as_ref())
     })?;
@@ -4646,7 +4809,8 @@ pub fn delete_filtered<'py>(
         let exec = Executor::new(scope.connection(), &engine);
 
         let outcome = async {
-            let statement = build_delete(&mut plan, &name, &engine, exec, backend).await?;
+            let statement =
+                build_delete(&mut plan, &name, relation_paths, &engine, exec, backend).await?;
             let rows_affected = exec
                 .execute(&statement.sql, &statement.binds)
                 .await
@@ -4898,6 +5062,7 @@ macro_rules! render_on_route {
 ///         compiled with, masked in the answer.
 ///     for_update (bool): As for `fetch_filtered`; rendering sends nothing,
 ///         so it needs no transaction.
+///     no_key_update (bool): As for `fetch_filtered`.
 ///
 /// Returns:
 ///     tuple[str, tuple, tuple[bool, ...], str]: The SQL, the parameters
@@ -4909,7 +5074,7 @@ macro_rules! render_on_route {
 #[pyfunction]
 #[pyo3(signature = (
     cls, query_ir_json, route, record_cls=None, hop_classes=None, *, secret_values=None,
-    for_update=false
+    for_update=false, no_key_update=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn render_fetch<'py>(
@@ -4921,7 +5086,9 @@ pub fn render_fetch<'py>(
     hop_classes: Option<Bound<'py, pyo3::types::PyDict>>,
     secret_values: Option<Bound<'py, PyAny>>,
     for_update: bool,
+    no_key_update: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let lock = row_lock(for_update, no_key_update);
     let name = crate::state::model_identity(&cls)?;
     let (mut plan, request) = fetch_request(&query_ir_json, record_cls, hop_classes)?;
     let secrets = query_secret_values(py, &name, &plan, secret_values.as_ref())?;
@@ -4933,7 +5100,7 @@ pub fn render_fetch<'py>(
                 &name,
                 request.include_paths.as_deref(),
                 request.projected.as_deref(),
-                for_update,
+                lock,
                 engine,
                 exec,
                 backend,
@@ -5044,12 +5211,12 @@ pub fn render_delete<'py>(
     route: Py<crate::state::RouteHandle>,
     secret_values: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let mut plan = delete_plan(&query_ir_json)?;
+    let mut plan = delete_plan(&query_ir_json, false)?;
     let secrets = query_secret_values(py, &name, &plan, secret_values.as_ref())?;
     let log = operation_log(py, "delete", &route.get().connection_name, no_secrets)?;
     let rendering = async move {
         render_on_route!(route, secrets, |engine, exec, backend| build_delete(
-            &mut plan, &name, engine, exec, backend
+            &mut plan, &name, false, engine, exec, backend
         ))
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, rendering))
@@ -5063,9 +5230,11 @@ pub fn render_delete<'py>(
 ///     target_col (str): FK column for the target model.
 ///     source_id: Source row primary key.
 ///     target_ids: Target row primary keys to link.
-///     tx_id (str | None): Optional active transaction.
-///     using (str | None): Connection override.
-///     session_id (str | None): Session-scoped routing when set.
+///     route (RouteHandle): The resolved route.
+///     skip_linked (bool): Leave a pair that is already linked as it is
+///         (`ON CONFLICT DO NOTHING` over the join table's unique pair)
+///         instead of failing. Only the many-to-many membership routes ask
+///         for it; `add()` refuses a duplicate.
 ///
 /// Returns:
 ///     None
@@ -5073,7 +5242,9 @@ pub fn render_delete<'py>(
 /// # Errors
 /// `PyValueError` when an id is `None` or INSERT values are invalid; `PyRuntimeError` on execute failure.
 #[pyfunction]
-#[pyo3(signature = (join_table, source_col, target_col, source_id, target_ids, route))]
+#[pyo3(signature = (
+    join_table, source_col, target_col, source_id, target_ids, route, *, skip_linked=false
+))]
 #[allow(clippy::too_many_arguments)]
 pub fn add_m2m_links<'py>(
     py: Python<'py>,
@@ -5083,6 +5254,7 @@ pub fn add_m2m_links<'py>(
     source_id: Bound<'py, PyAny>,
     target_ids: Vec<Bound<'py, PyAny>>,
     route: Py<crate::state::RouteHandle>,
+    skip_linked: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let s_id = py_to_json_value(&source_id, &source_col)?;
     let t_ids = target_ids
@@ -5125,6 +5297,13 @@ pub fn add_m2m_links<'py>(
                                 "invalid M2M INSERT values: {e}"
                             ))
                         })?;
+                }
+                if skip_linked {
+                    insert.on_conflict(
+                        OnConflict::columns([Alias::new(&source_col), Alias::new(&target_col)])
+                            .do_nothing()
+                            .to_owned(),
+                    );
                 }
                 sea_query_build_for_backend!(insert, backend)
             };
@@ -8143,7 +8322,9 @@ mod mutation_qualification_tests {
     //! `query_condition_for_backend(.., Some(&table_name))`) and assert the rendered
     //! SQL qualifies the WHERE column on both dialects.
 
-    use super::{query_condition_for_backend, query_plan_from_ir_json};
+    use super::{
+        delete_statement, query_condition_for_backend, query_join_plan, query_plan_from_ir_json,
+    };
     use crate::state::Dialect;
     use sea_query::{Alias, PostgresQueryBuilder, Query, SqliteQueryBuilder, UpdateStatement};
 
@@ -8187,6 +8368,122 @@ mod mutation_qualification_tests {
             assert!(
                 sql.contains("\"widget\".\"name\"") || sql.contains("`widget`.`name`"),
                 "DELETE WHERE column must be root-qualified on {backend:?}: {sql}"
+            );
+        }
+    }
+
+    /// A `transaction` delete whose `where` reads `memo` and the relation
+    /// paths of `joins`, with each table it reaches registered the way the
+    /// walker resolves it before rendering.
+    fn related_delete_plan(
+        predicate: serde_json::Value,
+        joins: serde_json::Value,
+    ) -> crate::query::QueryPlan {
+        let mut plan = query_plan_from_ir_json(
+            &serde_json::json!({
+                "ir_kind": "query",
+                "ir_version": 16,
+                "payload": {
+                    "set": [],
+                    "model_name": "Transaction",
+                    "where": predicate,
+                    "order_by": [],
+                    "limit": null, "offset": null, "m2m": null,
+                    "materialization": {"kind": "root_instances"},
+                    "joins": joins
+                }
+            })
+            .to_string(),
+        )
+        .expect("v2 envelope parses");
+        for table in ["account", "owner"] {
+            plan.hop_registrations.insert(
+                table.to_string(),
+                crate::state::RegisteredModel::new_for_test(
+                    serde_json::json!({
+                        "properties": {"label": {"type": "string"}, "name": {"type": "string"}}
+                    }),
+                    table.to_string(),
+                ),
+            );
+            plan.hop_enum_udt
+                .insert(table.to_string(), std::collections::HashMap::new());
+        }
+        plan
+    }
+
+    fn leaf(column: &str, value: &str, path: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "node_kind": "leaf", "operator": "==", "column": column,
+            "value": {"kind": "string", "value": value}, "path": path
+        })
+    }
+
+    fn rendered_delete(plan: &crate::query::QueryPlan, backend: Dialect) -> (String, usize) {
+        let join_plan = query_join_plan(plan, "transaction", &[]).expect("join plan");
+        let (sql, values) =
+            delete_statement(plan, "transaction", Some(&join_plan), backend).expect("renders");
+        (sql, values.0.len())
+    }
+
+    /// A two-hop path is an `EXISTS` whose first hop is correlated on the
+    /// deleted row's foreign key and whose second is joined to the first;
+    /// the root's own column stays on the deleted row.
+    #[test]
+    fn delete_reading_a_two_hop_path_is_a_correlated_exists_on_both_dialects() {
+        let plan = related_delete_plan(
+            serde_json::json!([
+                leaf("memo", "rent", &[]),
+                leaf("name", "Ada", &["account", "owner"])
+            ]),
+            serde_json::json!([{"join_type": "inner", "path": [
+                {"relation": "account", "from_column": "account_id",
+                 "to_table": "account", "to_column": "id"},
+                {"relation": "owner", "from_column": "owner_id",
+                 "to_table": "owner", "to_column": "id"}
+            ]}]),
+        );
+        let shape = "DELETE FROM \"transaction\" WHERE \"transaction\".\"memo\" = {1} AND \
+             EXISTS(SELECT 1 FROM \"account\" AS \"j1_account\" \
+             INNER JOIN \"owner\" AS \"j2_owner\" ON \"j2_owner\".\"id\" = \"j1_account\".\"owner_id\" \
+             WHERE \"j1_account\".\"id\" = \"transaction\".\"account_id\" AND \"j2_owner\".\"name\" = {2})";
+        for (backend, first, second) in
+            [(Dialect::Postgres, "$1", "$2"), (Dialect::Sqlite, "?", "?")]
+        {
+            assert_eq!(
+                rendered_delete(&plan, backend),
+                (shape.replace("{1}", first).replace("{2}", second), 2),
+                "{backend:?}"
+            );
+        }
+    }
+
+    /// An `or` that reads a root column and a related one moves whole into
+    /// the `EXISTS`, the root column still read from the deleted row.
+    #[test]
+    fn delete_with_an_or_of_a_root_and_a_related_column_is_one_exists_on_both_dialects() {
+        let plan = related_delete_plan(
+            serde_json::json!([{
+                "node_kind": "compound", "operator": "OR",
+                "left": leaf("memo", "rent", &[]),
+                "right": leaf("label", "a1", &["account"])
+            }]),
+            serde_json::json!([{"join_type": "inner", "path": [
+                {"relation": "account", "from_column": "account_id",
+                 "to_table": "account", "to_column": "id"}
+            ]}]),
+        );
+        let shape = "DELETE FROM \"transaction\" WHERE \
+             EXISTS(SELECT 1 FROM \"account\" AS \"j1_account\" \
+             WHERE \"j1_account\".\"id\" = \"transaction\".\"account_id\" \
+             AND (\"transaction\".\"memo\" = {1} OR \"j1_account\".\"label\" = {2}))";
+        for (backend, first, second) in
+            [(Dialect::Postgres, "$1", "$2"), (Dialect::Sqlite, "?", "?")]
+        {
+            assert_eq!(
+                rendered_delete(&plan, backend),
+                (shape.replace("{1}", first).replace("{2}", second), 2),
+                "{backend:?}"
             );
         }
     }

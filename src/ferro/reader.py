@@ -188,13 +188,25 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
 
     @classmethod
     def _query(
-        cls, *, using: str | None = None, session: Session | None = None
+        cls,
+        *,
+        using: str | None = None,
+        session: Session | None = None,
+        source: Query[Any] | None = None,
     ) -> Query[Self]:
-        """The model's query projected to the reader's columns, filling reader rows."""
+        """The model's query projected to the reader's columns, filling reader rows.
+
+        `source`, a query of the model's rows its caller has already
+        filtered, is projected in place of a fresh one.
+        """
         # The model's own select(), so a model a migration data step swapped
         # out refuses its readers as it refuses itself.
         model = cls.dto_model
-        query = model.select(*cls.dto_columns, session=session)
+        query = (
+            model.select(*cls.dto_columns, session=session)
+            if source is None
+            else source.select(*cls.dto_columns)
+        )
         for index, (relation, reader) in enumerate(cls.__ferro_nested__.items()):
             key = reader.dto_model.__ferro_pk__
             forward = _relations(model)[relation]
