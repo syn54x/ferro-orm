@@ -708,3 +708,54 @@ def test_a_many_to_many_entry_over_another_models_router_is_refused(framework):
         f"relates MembershipPlayer, and the router given serves MembershipClub. "
         f"Fix it: pass the {router} that serves MembershipPlayer."
     )
+
+
+class MembershipSeries(Model):
+    """A model whose own key has the name of the players' member parameter."""
+
+    __ferro_table__ = "membership_series"
+    __ferro_dtos__ = {
+        "SeriesCard": Read(
+            lambda membership_series: (
+                membership_series.membership_player_id,
+                membership_series.name,
+            )
+        ),
+        "SeriesEdit": Update(lambda membership_series: (membership_series.name,)),
+    }
+
+    membership_player_id: int | None = Field(default=None, primary_key=True)
+    name: str
+
+    players: Relation[list[MembershipPlayer]] = ManyToMany(
+        through="membership_series_players"
+    )
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_parent_key_named_as_the_member_parameter_is_refused(framework):
+    series = Resource(
+        MembershipSeries,
+        read=MembershipSeries.dtos()["SeriesCard"],
+        update=MembershipSeries.dtos()["SeriesEdit"],
+    )
+    with pytest.raises(TypeError) as refused:
+        if framework == "fastapi":
+            child: Any = FastAPIRouter(
+                players, prefix="/players", context=fastapi_player_context
+            )
+            FastAPIRouter(series, prefix="/series", children={"players": child})
+        else:
+            child = LitestarRouter(
+                players, path="/players", context=litestar_player_context
+            )
+            LitestarRouter(series, path="/series", children={"players": child})
+    router = "FastAPIRouter" if framework == "fastapi" else "LitestarRouter"
+    assert str(refused.value) == (
+        f"{router}(children={{'players': ...}}): MembershipSeries's primary key "
+        f"membership_player_id has the name of the path parameter that names one "
+        f"of its players, so /{{membership_player_id}}/players/"
+        f"{{membership_player_id}} would read one parameter twice. Fix it: "
+        f"rename MembershipSeries.membership_player_id, or leave 'players' out "
+        f"of children=."
+    ), refused.value
