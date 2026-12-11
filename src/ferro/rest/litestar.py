@@ -77,7 +77,6 @@ from ferro.rest.resource import (
     CONTEXT_ARGUMENT,
     LIST_PARAMETERS,
     MAX_LIMIT,
-    UNKNOWN_QUERY_PARAMETER,
     Resource,
     context_refusal,
     member_parameter,
@@ -91,13 +90,6 @@ __all__ = ["FerroPlugin", "LitestarRouter"]
 
 _SERVED: ContextVar[bool] = ContextVar("ferro_rest_litestar_served", default=False)
 """Set while a request runs under an app that lists `FerroPlugin`."""
-
-GUARD_READS = (
-    "If a guard of this route reads it, move that check into a dependency the "
-    "router's context= function takes: a list leaves the query parameters its "
-    "dependencies read to them, and cannot see a guard's."
-)
-"""The fix the unknown-query-parameter detail names: a guard reads the connection, not a declared parameter."""
 
 _logger = logging.getLogger("ferro.rest")
 
@@ -464,9 +456,6 @@ async def _in_route(
     `children=`: it runs on the connection either router names, and the
     request needs a session when either router requires one.
 
-    A list's unknown-query-parameter problem gains the fix for a parameter a
-    guard reads, which the list cannot see.
-
     Whatever else entering the session or the answer raises, other than an
     HTTP exception or a body the model refused, is the server's to fix (a
     `require_session` or `using=` refusal, a context without a key the
@@ -498,14 +487,6 @@ async def _in_route(
                 ),
                 problem,
             )
-        if problem.type == UNKNOWN_QUERY_PARAMETER:
-            raise Problem(
-                problem.type,
-                problem.title,
-                problem.status,
-                f"{problem.detail} {GUARD_READS}",
-                problem.field,
-            ) from None
         raise
     except (HTTPException, ValidationError):
         raise

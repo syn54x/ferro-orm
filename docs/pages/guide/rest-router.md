@@ -248,15 +248,15 @@ It prints:
   "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
   "title": "Unknown query parameter",
   "status": 422,
-  "detail": "The query parameter auther_id is not one this list reads; it reads is_draft, author_id, sort, limit and after."
+  "detail": "The query parameter auther_id is not one this list reads; it reads is_draft, author_id, sort, limit and after. If a check of this route reads it, declare it as a query parameter of a dependency: a list leaves the query parameters its dependencies declare to them."
 }
 ```
 
 A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
 
-A query parameter the route's own dependencies read is theirs, not an unknown one: an `?api_key=` a dependency checks, or a `?tenant=` the router's `context=` function reads, reaches them and is never refused, on a sub-route's list too. On FastAPI that holds for a dependency given to the app, to `include_router` or to the router alike. On Litestar it holds for a dependency at any layer that the router's `context=` function takes, since Litestar runs only the dependencies something takes. A filter column with the name of such a parameter would read the same value, so the app refuses to start, naming the route and the parameter, whichever level the dependency is given at.
+A query parameter the route's own dependencies read is theirs, not an unknown one: an `?api_key=` a dependency checks, or a `?tenant=` the router's `context=` function reads, reaches them and is never refused, on a sub-route's list too. On FastAPI that holds for a dependency given to the app, to `include_router` or to the router alike, and for a security scheme FastAPI reads from the query string, such as `APIKeyQuery(name="api_key")`. On Litestar it holds for a dependency at any layer that the router's `context=` function takes, since Litestar runs only the dependencies something takes. A filter column with the name of such a parameter would read the same value, so the app refuses to start, naming the route and the parameter, whichever level the dependency is given at.
 
-A Litestar guard reads the request itself, not a declared parameter, so a list cannot know which query parameters a guard reads, and answers the unknown-query-parameter problem for them, naming the fix. On Litestar, a check that reads a query parameter is a dependency the router's `context=` function takes, not a guard.
+A check that reads the request's query string itself declares no parameter, so a list cannot know it reads one, and answers the unknown-query-parameter problem for it, the same on both frameworks, naming the fix: declare the value as a query parameter of a dependency. That covers a FastAPI dependency that reads `request.query_params` and a Litestar guard. On Litestar, a check that reads a query parameter is a dependency the router's `context=` function takes, not a guard.
 
 ## Request context
 

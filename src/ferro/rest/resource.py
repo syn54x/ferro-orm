@@ -1040,7 +1040,9 @@ class Resource(Generic[R]):
                     "Unknown query parameter",
                     422,
                     f"The query parameter {name} is not one this list reads; it "
-                    f"reads {reads}.",
+                    f"reads {reads}. If a check of this route reads it, declare it "
+                    f"as a query parameter of a dependency: a list leaves the query "
+                    f"parameters its dependencies declare to them.",
                 )
         order = self._order(sort)
         query = self.read._query(source=reachable)
