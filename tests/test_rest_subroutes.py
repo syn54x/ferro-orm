@@ -1020,3 +1020,65 @@ async def test_page_and_create_fix_a_column_on_top_of_the_scope(db_url):
         row = await SubroutePlayer.get(created.id)
     assert [card.name for card in page.items] == ["Ada", "Bea"]
     assert (created.team_id, row.team_id, row.club_id) == (1, 1, "c1")
+
+
+# -- the path key never overrides a column the server fills ------------------------------
+
+
+def _filling_key_column(option: str) -> Resource[Any]:
+    """A players resource whose `option` fills the key column from the context key 'team'."""
+    return Resource(
+        SubroutePlayer,
+        read=PlayerCard,
+        create=PlayerCreate,
+        **{option: {"team_id": "team"}},
+    )
+
+
+@pytest.mark.parametrize("option", ["scope", "server_values"])
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_child_resource_that_fills_the_key_column_itself_stops_the_parent_router(
+    framework, option
+):
+    """Building a router touches no database, so this runs once, not per backend."""
+    filled = _filling_key_column(option)
+    with pytest.raises(TypeError) as refused:
+        if framework == "fastapi":
+            child: Any = FastAPIRouter(
+                filled, prefix="/players", context=auth.fastapi_context
+            )
+            FastAPIRouter(teams, prefix="/teams", children={"players": child})
+        else:
+            child = LitestarRouter(
+                filled, path="/players", context=auth.litestar_context
+            )
+            LitestarRouter(teams, path="/teams", children={"players": child})
+    assert str(refused.value) == (
+        f"Resource(SubroutePlayer, {option}={{'team_id': 'team'}}) fills team_id "
+        f"from the request context key 'team', and the players sub-route fills "
+        f"it from the path key 'id', so one would overwrite the other. Fix it: "
+        f"leave team_id out of {option}=, or leave 'players' out of children=."
+    ), refused.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("option", ["scope", "server_values"])
+async def test_create_refuses_a_fixed_value_for_a_column_the_server_fills(
+    db_url, option
+):
+    await _seed(db_url)
+    filled = _filling_key_column(option)
+    async with engines.session():
+        with pytest.raises(TypeError) as refused:
+            await filled.create(
+                {"team": 1}, PlayerCreate(name="Mallory"), fixed={"team_id": 2}
+            )
+        names = [player.name for player in await SubroutePlayer.select().all()]
+    assert str(refused.value) == (
+        f"Resource(SubroutePlayer, {option}={{'team_id': 'team'}}) fills team_id "
+        f"from the request context key 'team', and create(fixed=) gives it a "
+        f"value, so one would overwrite the other. Fix it: leave team_id out "
+        f"of {option}=, or leave it out of fixed=."
+    ), refused.value
+    assert "Mallory" not in names
