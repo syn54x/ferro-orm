@@ -44,6 +44,7 @@ try:
     from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
     from litestar.utils.predicates import is_async_callable
+    from litestar.utils.sync import AsyncCallable
 except ImportError as missing:
     raise ImportError(
         'ferro.rest.litestar needs Litestar. Install it with: pip install "ferro-orm[litestar]"'
@@ -499,6 +500,13 @@ def _list_parameters(
     return filter_arguments, parameters, defaults
 
 
+def _provider_function(provider: Any) -> Any:
+    """The function a router's dependency calls, given as the function or as `Provide` of it."""
+    function = provider.dependency if isinstance(provider, Provide) else provider
+    # `Provide(sync_function, sync_to_thread=True)` holds the function wrapped.
+    return function.func if isinstance(function, AsyncCallable) else function
+
+
 def _carried_dependencies(
     parent: Mapping[str, Any], child: "LitestarRouter", name: str
 ) -> dict[str, Any]:
@@ -507,8 +515,9 @@ def _carried_dependencies(
     Litestar refuses a provider equal to one another layer of the handler
     already provides, under any key, so the child's context key is left out
     (the sub-route registers the child's context under its own key), and so
-    is a key the parent provides with an equal provider, which the parent
-    resolves once for both sides.
+    is a key the parent provides with the same function, given as the
+    function or as `Provide` of it, which the parent resolves once for both
+    sides.
 
     Raises:
         TypeError: The parent provides a key of the child's with a different
@@ -519,13 +528,13 @@ def _carried_dependencies(
         if key == CONTEXT_ARGUMENT:
             continue
         if key in parent:
-            if parent[key] == provider:
+            if _provider_function(parent[key]) is _provider_function(provider):
                 continue
             raise TypeError(
                 f"LitestarRouter(children={{{name!r}: ...}}): both routers provide "
-                f"the dependency {key!r}, with different providers, and a "
+                f"the dependency {key!r}, each with its own function, and a "
                 f"sub-route resolves one key one way. Fix it: register one of "
-                f"the two providers under another key, and name that key in the "
+                f"the two functions under another key, and name that key in the "
                 f"functions that take it."
             )
         carried[key] = provider
@@ -667,7 +676,7 @@ class LitestarRouter(Router):
                 router's resource, so a missing or hidden one answers 404.
                 Each sub-route handler carries the child router's `guards`
                 and dependencies, leaving to this router a key it provides
-                with an equal provider, and registers the child's context
+                with the same function, and registers the child's context
                 under the key `ferro_child_context` unless it is this
                 router's own context function. Defaults to `None`, none.
             require_session: Refuse a request that reaches a handler with no
@@ -687,7 +696,7 @@ class LitestarRouter(Router):
                 relation of the model, serves another model than the
                 relation's, serves `create` with a write DTO that lists the
                 relation's key column, or provides a dependency key this
-                router provides with a different provider; each names its
+                router provides with another function; each names its
                 fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the

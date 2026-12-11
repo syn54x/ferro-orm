@@ -182,7 +182,9 @@ def sub_route_column(
     create = child.resource.create_dto
     if "create" in child.resource.routes and create is not None:
         # The path's key is one more server-filled column of the child's create.
-        Resource._refuse_server_filled(create, {column: model.__ferro_pk__})
+        Resource._refuse_server_filled(
+            create, {column: model.__ferro_pk__}, from_path=name
+        )
     return column
 
 
@@ -578,31 +580,47 @@ class Resource(Generic[R]):
 
     @staticmethod
     def _refuse_server_filled(
-        dto: type[_ModelBody[Any]], server_filled: Mapping[str, str]
+        dto: type[_ModelBody[Any]],
+        server_filled: Mapping[str, str],
+        *,
+        from_path: str | None = None,
     ) -> None:
         """Refuse a write or update DTO that lists a column the server fills.
 
         A column `scope=` or `server_values=` fills comes from the request
-        context, so a client that could send it could set it.
+        context, and a sub-route's key column from its path, so a client
+        that could send it could set it.
 
         Args:
             dto: The write or update DTO class.
             server_filled: Each column the server fills, mapped to the
-                context key holding its value.
+                context key holding its value, or to the path key when
+                `from_path` is given.
+            from_path: The `children=` entry whose sub-route fills the
+                columns from its path, as `"players"`. Defaults to `None`:
+                the request context fills them.
 
         Raises:
             TypeError: `dto` lists a column of `server_filled`, naming the
-                column and both fixes.
+                column, what fills it and both fixes.
         """
         for column in dto.dto_columns:
-            if column in server_filled:
+            if column not in server_filled:
+                continue
+            key, name = server_filled[column], dto.__name__
+            if from_path is not None:
                 raise TypeError(
-                    f"{dto.__name__} lists {column}, which the resource fills "
-                    f"from the request context key {server_filled[column]!r}, so "
-                    f"a client could set it. Fix it: leave {column} out of "
-                    f"{dto.__name__}, or out of server_values= or scope=, "
-                    f"whichever fills it."
+                    f"{name} lists {column}, which the {from_path} sub-route "
+                    f"fills from the path key {key!r}, so a client could set "
+                    f"it. Fix it: leave {column} out of {name}, or leave "
+                    f"{from_path!r} out of children=."
                 )
+            raise TypeError(
+                f"{name} lists {column}, which the resource fills from the "
+                f"request context key {key!r}, so a client could set it. Fix "
+                f"it: leave {column} out of {name}, or out of server_values= or "
+                f"scope=, whichever fills it."
+            )
 
     def _refuse_unfiltered_on(self, using: str | None) -> None:
         """Refuse to serve on SQLite rows that row security would hide on Postgres.

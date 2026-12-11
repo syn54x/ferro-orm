@@ -42,9 +42,11 @@ handler, in `_carried_dependencies` and `LitestarRouter._sub_routes`:
 
 - the child's `ferro_context` is left out, since the child's context is
   registered under `ferro_child_context`;
-- a key the parent provides with an equal provider is left to the parent,
-  which resolves it once for both sides;
-- a key the parent provides with a different provider is refused with a
+- a key the parent provides with the same function, given as the function
+  or as `Provide` of it, is left to the parent, which resolves it once for
+  both sides (`_provider_function` compares the functions, since Litestar
+  wraps a plain function in `Provide` only when it resolves it);
+- a key the parent provides with another function is refused with a
   `TypeError` naming the key, since one key would resolve two ways;
 - the child's context function is registered under `ferro_child_context` only
   when it is not the parent's own, so a function both routers share runs once
