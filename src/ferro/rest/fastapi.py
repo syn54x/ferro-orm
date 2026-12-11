@@ -20,7 +20,8 @@ from typing import Annotated, Any, get_args
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 try:
-    from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request
+    from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request, params
+    from fastapi.dependencies.utils import get_flat_params
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
     from fastapi.openapi.utils import (
@@ -64,6 +65,7 @@ from ferro.rest.resource import (
     context_refusal,
     member_parameter,
     page_options,
+    refuse_filters_read_elsewhere,
     sub_route_column,
 )
 
@@ -197,6 +199,24 @@ def _api_routes(
             yield from _api_routes(included.routes, documented_only=documented_only)
         elif isinstance(route, APIRoute):
             yield route
+
+
+def _dependency_query(route: APIRoute) -> frozenset[str]:
+    """The query parameters a route's dependencies read, by the name a client sends.
+
+    The router's `dependencies=` and each context function are sub-dependants
+    of the route; the endpoint's own filters, sort, limit and cursor are not.
+    """
+    names = getattr(route, "_ferro_dependency_query", None)
+    if names is None:
+        names = frozenset(
+            field.alias
+            for dependency in route.dependant.dependencies
+            for field in get_flat_params(dependency)
+            if isinstance(field.field_info, params.Query)
+        )
+        setattr(route, "_ferro_dependency_query", names)
+    return names
 
 
 def _served_routers(app: FastAPI) -> list["FastAPIRouter"]:
@@ -387,6 +407,12 @@ def install(app: FastAPI) -> None:
         with lock:
             if served:
                 return
+            for route in _api_routes(app.routes):
+                listed = getattr(route.endpoint, "__ferro_list__", None)
+                if listed is not None:
+                    refuse_filters_read_elsewhere(
+                        listed, _dependency_query(route), f"GET {route.path}"
+                    )
             for router in _served_routers(app):
                 router.resource._refuse_unfiltered_on(router.using)
                 # A sub-route serves the child's resource in the parent's session.
@@ -703,8 +729,13 @@ class FastAPIRouter(APIRouter):
         )
 
         async def page(**values: Any) -> Any:
+            request = values["request"]
             options = page_options(
-                resource, filter_arguments, values["request"].query_params, values
+                resource,
+                filter_arguments,
+                request.query_params,
+                values,
+                read_elsewhere=_dependency_query(request.scope["route"]),
             )
             return await _in_route(
                 values["request"],
@@ -793,6 +824,8 @@ class FastAPIRouter(APIRouter):
         # The app's startup check finds the router, and its resource, from here.
         for endpoint in (page, get, create, update, delete):
             setattr(endpoint, "__ferro_router__", self)
+        # The list whose query parameters the app's startup check compares.
+        setattr(page, "__ferro_list__", resource)
         if "page" in routes:
             self.add_api_route(
                 "",
@@ -913,8 +946,13 @@ class FastAPIRouter(APIRouter):
             )
 
             async def page(**values: Any) -> Any:
+                request = values["request"]
                 options = page_options(
-                    resource, filter_arguments, values["request"].query_params, values
+                    resource,
+                    filter_arguments,
+                    request.query_params,
+                    values,
+                    read_elsewhere=_dependency_query(request.scope["route"]),
                 )
                 return await under_parent(
                     values,
@@ -932,6 +970,7 @@ class FastAPIRouter(APIRouter):
                 defaults=list_defaults,
             )
             setattr(page, "__ferro_router__", self)
+            setattr(page, "__ferro_list__", resource)
             self.add_api_route(
                 f"/{{{key}}}/{name}",
                 page,

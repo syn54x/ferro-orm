@@ -34,7 +34,7 @@ The body is sent as `application/problem+json`, the same on FastAPI and Litestar
 
 ## When Ferro answers it
 
-- `GET` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the request sends a query parameter other than the resource's filter columns, `sort`, `limit` and `after`.
+- `GET` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the request sends a query parameter other than the resource's filter columns, `sort`, `limit` and `after`, and other than one the route's own dependencies or `context=` function read.
 - [`Resource.page`][ferro.rest.Resource.page] raises it as a [`Problem`][ferro.rest.Problem] for a `filters` name the resource's `filters=` does not list, before any statement is sent, so a route you write that calls it answers the same body.
 
 Send only the parameters the `detail` lists. To filter on another column, add it to the resource's `filters=`, as the guide's [sorting and filtering](../../guide/rest-router.md#sorting-and-filtering) section shows.

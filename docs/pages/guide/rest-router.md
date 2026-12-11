@@ -254,6 +254,8 @@ It prints:
 
 A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
 
+A query parameter the route's own dependencies read is theirs, not an unknown one: an `?api_key=` a router dependency checks, or a `?tenant=` the router's `context=` function reads, reaches them and is never refused, on a sub-route's list too. A filter column with the name of such a parameter would read the same value, so the app refuses to start, naming the route and the parameter.
+
 ## Request context
 
 A route often needs values from the request, such as the signed-in author whose articles it serves. The router takes them from `context=`, a function your framework resolves the way it resolves any dependency, returning a dict. The app in this section and the next two serves each author their own published articles, and its context function reads the author from the app's own `current_user` dependency:
