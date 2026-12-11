@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from dtos import Author
 from ferro import ModelInput, engines
+from rest_router_relations import Player, Team, add_teams
 
 # --8<-- [start:app]
 from contextlib import asynccontextmanager
@@ -149,6 +150,37 @@ install(app)
 # --8<-- [end:writes]
 
 
+# The relations section serves a fourth app; `writes_app` keeps the one above.
+writes_app = app
+
+
+# --8<-- [start:relations]
+async def require_coach(x_coach: str | None = Header(default=None)) -> None:
+    if x_coach != "yes":
+        raise HTTPException(403, "Coaches only")
+
+
+players = Resource(
+    Player,
+    read=Player.dtos()["PlayerCard"],
+    create=Player.dtos()["PlayerCreate"],
+)
+teams = Resource(Team, read=Team.dtos()["TeamCard"])
+
+players_router = FastAPIRouter(
+    players, prefix="/players", dependencies=[Depends(require_coach)]
+)
+teams_router = FastAPIRouter(
+    teams, prefix="/teams", children={"players": players_router}
+)
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(teams_router)
+app.include_router(players_router)
+install(app)
+# --8<-- [end:relations]
+
+
 async def add_articles() -> None:
     """The two authors and four articles of the DTOs guide."""
     from dtos import Author
@@ -256,7 +288,7 @@ def main() -> None:
         # --8<-- [end:check-request]
 
     reset_engine()
-    with TestClient(app) as client:
+    with TestClient(writes_app) as client:
         client.portal.call(add_articles)
 
         # --8<-- [start:create]
@@ -311,6 +343,32 @@ def main() -> None:
         )
         print(refused.status_code, [error["loc"] for error in refused.json()["detail"]])
         # --8<-- [end:refused-body]
+
+    reset_engine()
+    with TestClient(app) as client:
+        client.portal.call(add_teams)
+
+        # --8<-- [start:sub-routes]
+        coach = {"x-coach": "yes"}
+        first = client.get("/teams/1/players", params={"limit": 2}, headers=coach)
+        print(json.dumps(first.json(), indent=2))
+
+        created = client.post("/teams/1/players", json={"name": "Grace"}, headers=coach)
+        print(created.status_code, created.json())
+        # --8<-- [end:sub-routes]
+
+        # --8<-- [start:sub-route-missing]
+        missing = client.get("/teams/99/players", headers=coach)
+        print(missing.status_code, missing.headers["content-type"])
+        print(json.dumps(missing.json(), indent=2))
+        # --8<-- [end:sub-route-missing]
+
+        # --8<-- [start:sub-route-check]
+        own = client.get("/players")
+        print(own.status_code, own.json())
+        refused = client.get("/teams/1/players")
+        print(refused.status_code, refused.json())
+        # --8<-- [end:sub-route-check]
 
 
 if __name__ == "__main__":

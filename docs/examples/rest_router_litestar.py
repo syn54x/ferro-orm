@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from litestar import Request, get
 from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency, Provide
-from litestar.exceptions import NotAuthorizedException
+from litestar.exceptions import NotAuthorizedException, PermissionDeniedException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.testing import TestClient
 
 from dtos import Author
 from ferro import ModelInput, engines
+from rest_router_relations import Player, Team, add_teams
 
 # --8<-- [start:app]
 from litestar import Litestar
@@ -156,6 +157,36 @@ app = Litestar(
 # --8<-- [end:writes]
 
 
+# The relations section serves a fourth app; `writes_app` keeps the one above.
+writes_app = app
+
+
+# --8<-- [start:relations]
+def require_coach(connection: ASGIConnection, _: BaseRouteHandler) -> None:
+    if connection.headers.get("x-coach") != "yes":
+        raise PermissionDeniedException("Coaches only")
+
+
+players = Resource(
+    Player,
+    read=Player.dtos()["PlayerCard"],
+    create=Player.dtos()["PlayerCreate"],
+)
+teams = Resource(Team, read=Team.dtos()["TeamCard"])
+
+players_router = LitestarRouter(players, path="/players", guards=[require_coach])
+teams_router = LitestarRouter(
+    teams, path="/teams", children={"players": players_router}
+)
+
+app = Litestar(
+    [teams_router, players_router],
+    on_startup=[connect_ferro],
+    plugins=[FerroPlugin()],
+)
+# --8<-- [end:relations]
+
+
 async def add_articles() -> None:
     """The two authors and four articles of the DTOs guide."""
     from dtos import Author
@@ -263,7 +294,7 @@ def main() -> None:
         # --8<-- [end:check-request]
 
     reset_engine()
-    with TestClient(app=app) as client:
+    with TestClient(app=writes_app) as client:
         client.blocking_portal.call(add_articles)
 
         # --8<-- [start:create]
@@ -318,6 +349,32 @@ def main() -> None:
         )
         print(refused.status_code, [error["key"] for error in refused.json()["extra"]])
         # --8<-- [end:refused-body]
+
+    reset_engine()
+    with TestClient(app=app) as client:
+        client.blocking_portal.call(add_teams)
+
+        # --8<-- [start:sub-routes]
+        coach = {"x-coach": "yes"}
+        first = client.get("/teams/1/players", params={"limit": 2}, headers=coach)
+        print(json.dumps(first.json(), indent=2))
+
+        created = client.post("/teams/1/players", json={"name": "Grace"}, headers=coach)
+        print(created.status_code, created.json())
+        # --8<-- [end:sub-routes]
+
+        # --8<-- [start:sub-route-missing]
+        missing = client.get("/teams/99/players", headers=coach)
+        print(missing.status_code, missing.headers["content-type"])
+        print(json.dumps(missing.json(), indent=2))
+        # --8<-- [end:sub-route-missing]
+
+        # --8<-- [start:sub-route-check]
+        own = client.get("/players")
+        print(own.status_code, own.json())
+        refused = client.get("/teams/1/players")
+        print(refused.status_code, refused.json())
+        # --8<-- [end:sub-route-check]
 
 
 if __name__ == "__main__":

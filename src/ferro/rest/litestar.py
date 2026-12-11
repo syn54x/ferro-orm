@@ -44,6 +44,7 @@ try:
     from litestar.types import ASGIApp, Receive, Scope, Send
     from litestar.typing import FieldDefinition
     from litestar.utils.predicates import is_async_callable
+    from litestar.utils.sync import AsyncCallable
 except ImportError as missing:
     raise ImportError(
         'ferro.rest.litestar needs Litestar. Install it with: pip install "ferro-orm[litestar]"'
@@ -70,12 +71,14 @@ from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session
 from ferro.rest._signature import argument_names, with_parameters
 from ferro.rest.resource import (
+    CHILD_CONTEXT_ARGUMENT,
     CONTEXT_ARGUMENT,
     LIST_PARAMETERS,
     MAX_LIMIT,
     Resource,
     context_refusal,
-    query_filters,
+    page_options,
+    sub_route_column,
 )
 
 __all__ = ["FerroPlugin", "LitestarRouter"]
@@ -388,6 +391,9 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                     router = getattr(handler.fn, "__ferro_router__", None)
                     if router is not None:
                         router.resource._refuse_unfiltered_on(router.using)
+                        # A sub-route serves the child's resource in the parent's session.
+                        for child in router.children.values():
+                            child.resource._refuse_unfiltered_on(router.using)
 
         app_config.on_startup = [*app_config.on_startup, check_document, check_served]
         return app_config
@@ -449,6 +455,113 @@ async def _in_route(
 async def _no_context() -> dict[str, Any]:
     """The context of a router built with no `context=`."""
     return {}
+
+
+def _provided(context: Callable[..., Any] | None) -> Provide:
+    """The provider of a router's context, `{}` for none."""
+    if context is None:
+        return Provide(_no_context)
+    # `sync_to_thread` on an async function warns.
+    if is_async_callable(context):
+        return Provide(context)
+    return Provide(context, sync_to_thread=False)
+
+
+def _list_parameters(
+    resource: Resource[Any], taken: set[str]
+) -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
+    """A list handler's query parameters: its filter arguments, their annotations and defaults.
+
+    Each filter's argument reads its column's query parameter, and is
+    renamed where Litestar reserves the column's name, as `state`, or one of
+    the handler's other arguments, `taken`, has it.
+    """
+    filter_arguments = argument_names(
+        resource.filter_columns, {*RESERVED_KWARGS, *taken, *LIST_PARAMETERS}
+    )
+    columns = resource.model.model_fields
+    parameters = {
+        **{
+            arg: Annotated[
+                columns[column].annotation | None, _query_parameter(arg, column)
+            ]
+            for arg, column in filter_arguments.items()
+        },
+        "sort": Annotated[str | None, Parameter()],
+        "limit": Annotated[int, Parameter(ge=1, le=MAX_LIMIT)],
+        "after": Annotated[str | None, Parameter()],
+    }
+    defaults = {
+        **dict.fromkeys(filter_arguments),
+        "sort": None,
+        "limit": 50,
+        "after": None,
+    }
+    return filter_arguments, parameters, defaults
+
+
+def _provider_function(provider: Any) -> Any:
+    """The function a router's dependency calls, given as the function or as `Provide` of it."""
+    function = provider.dependency if isinstance(provider, Provide) else provider
+    # `Provide(sync_function, sync_to_thread=True)` holds the function wrapped.
+    return function.func if isinstance(function, AsyncCallable) else function
+
+
+def _carried_dependencies(
+    parent: Mapping[str, Any], child: "LitestarRouter", name: str
+) -> dict[str, Any]:
+    """The child router's dependencies a sub-route handler the parent owns provides.
+
+    Litestar refuses a provider equal to one another layer of the handler
+    already provides under another key, and resolves a key one way. So a
+    key the parent provides with the same function, given as the function
+    or as `Provide` of it, is left to the parent, which resolves it once
+    for both sides, and so is the child's context when it is the parent's.
+    Another child context is carried under `ferro_child_context`. Functions
+    are compared with `==`, since each read of a method such as
+    `auth.current_user` is a new bound method object, equal to the last.
+
+    Raises:
+        TypeError: The parent provides a key of the child's with another
+            function, or the child's function under another key; it names
+            the keys.
+    """
+
+    def label(key: str) -> str:
+        return "its context=" if key == CONTEXT_ARGUMENT else f"the key {key!r}"
+
+    parents = {key: _provider_function(given) for key, given in parent.items()}
+    carried: dict[str, Any] = {}
+    for key, provider in child.dependencies.items():
+        function = _provider_function(provider)
+        if key == CONTEXT_ARGUMENT:
+            if child.context is None or parents[key] == function:
+                continue
+        elif key in parents:
+            if parents[key] == function:
+                continue
+            raise TypeError(
+                f"LitestarRouter(children={{{name!r}: ...}}): both routers provide "
+                f"the dependency {key!r}, each with its own function, and a "
+                f"sub-route resolves one key one way. Fix it: register one of "
+                f"the two functions under another key, and name that key in the "
+                f"functions that take it."
+            )
+        twin = next(
+            (other for other, given in parents.items() if given == function), None
+        )
+        if twin is not None:
+            shown = getattr(function, "__qualname__", repr(function))
+            raise TypeError(
+                f"LitestarRouter(children={{{name!r}: ...}}): this router provides "
+                f"{shown} as {label(twin)} and the {name} router as {label(key)}, "
+                f"and a sub-route resolves one function under one key. Fix it: "
+                f"provide it under one key on both routers and name that key in "
+                f"the functions that take it, or give one of the two a function "
+                f"of its own that calls it."
+            )
+        carried[CHILD_CONTEXT_ARGUMENT if key == CONTEXT_ARGUMENT else key] = provider
+    return carried
 
 
 _PATH_TYPES: dict[type, str] = {
@@ -515,6 +628,10 @@ class LitestarRouter(Router):
     scoped resource reads the request's own rows. Access checks are the
     router's own `guards=`.
 
+    `children=` serves a reverse relation of the model under each row, as
+    `GET` and `POST /{<primary key>}/<name>`, from the related model's own
+    router, whose checks and context the sub-route carries.
+
     A missing row, a sort or query parameter the list does not take, a
     cursor it did not give out and a write's conflict are answered as
     problem bodies by [`FerroPlugin`][ferro.rest.litestar.FerroPlugin], and a
@@ -547,11 +664,15 @@ class LitestarRouter(Router):
     using: str | None
     """The connection of a session the router opens, or `None` for the default one."""
 
+    children: Mapping[str, "LitestarRouter"]
+    """Each reverse relation served as a sub-route, mapped to the router of its model."""
+
     def __init__(
         self,
         resource: Resource[Any],
         *,
         context: Callable[..., Any] | None = None,
+        children: Mapping[str, "LitestarRouter"] | None = None,
         require_session: bool = False,
         using: str | None = None,
         **kwargs: Any,
@@ -567,6 +688,21 @@ class LitestarRouter(Router):
                 registered in the router's `dependencies` under the key
                 `ferro_context`, beside any `dependencies=` given. Defaults to
                 `None`: each handler hands the resource `{}`.
+            children: A mapping from the name of a reverse relation of the
+                resource's model to the `LitestarRouter` of the related
+                model, as `{"players": players_router}`. Each is served at
+                `/{<primary key>}/<name>`: `GET`, the related resource's
+                page with the relation's key column fixed to the path's key,
+                when that resource serves `page`; `POST`, its create with
+                the key column filled from the path, when it serves
+                `create`. The parent row is fetched first through this
+                router's resource, so a missing or hidden one answers 404.
+                Each sub-route handler carries the child router's `guards`
+                and dependencies, leaving to this router a key it provides
+                with the same function, and registers the child's context
+                under the key `ferro_child_context` unless it is this
+                router's own context function. A function the two routers
+                provide under two keys is refused. Defaults to `None`, none.
             require_session: Refuse a request that reaches a handler with no
                 current session. Defaults to `False`: the handler opens its own.
             using: The connection a session the router opens runs on.
@@ -579,7 +715,14 @@ class LitestarRouter(Router):
             TypeError: The primary key's type is not one a Litestar path
                 parameter takes, nor a subclass of one; it names the types
                 it takes. Or the resource reads request values and
-                no `context` is given; it names the keys to return. On a
+                no `context` is given; it names the keys to return. Or a
+                `children` entry is not a `LitestarRouter`, names no reverse
+                relation of the model, serves another model than the
+                relation's, serves `create` with a write DTO that lists the
+                relation's key column, provides a dependency key this
+                router provides with another function, or provides a
+                function this router provides under another key; each
+                names its fix. On a
                 request, the session runs on SQLite and the resource's model,
                 or one its read DTO nests, declares row security the
                 resource does not scope; Litestar answers it as a 500.
@@ -600,8 +743,13 @@ class LitestarRouter(Router):
                     "{keys}`",
                 )
             )
+        columns = {
+            name: sub_route_column(LitestarRouter, resource, name, child)
+            for name, child in (children or {}).items()
+        }
         self.resource = resource
         self.context = context
+        self.children = dict(children or {})
         self.require_session = require_session
         self.using = using
         read = resource.read
@@ -618,67 +766,31 @@ class LitestarRouter(Router):
                 f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
             )
 
-        # Each filter's argument reads its column's query parameter, and is
-        # renamed where Litestar reserves the column's name, as `state`.
-        filter_arguments = argument_names(
-            resource.filter_columns,
-            {*RESERVED_KWARGS, CONTEXT_ARGUMENT, *LIST_PARAMETERS},
+        filter_arguments, list_parameters, list_defaults = _list_parameters(
+            resource, {CONTEXT_ARGUMENT}
         )
         # Registered even with no context=, or the handlers' argument would
-        # become a query parameter. `sync_to_thread` on an async function warns.
+        # become a query parameter.
         kwargs["dependencies"] = {
             **(kwargs.get("dependencies") or {}),
-            CONTEXT_ARGUMENT: (
-                Provide(_no_context)
-                if context is None
-                else Provide(context)
-                if is_async_callable(context)
-                else Provide(context, sync_to_thread=False)
-            ),
+            CONTEXT_ARGUMENT: _provided(context),
         }
         # A bare `dict` annotation warns that the dependency is inferred.
         context_parameter = {CONTEXT_ARGUMENT: NamedDependency[dict[str, Any]]}
 
         async def page(**values: Any) -> Any:
-            request: Request[Any, Any, Any] = values["request"]
-            parsed = {column: values[arg] for arg, column in filter_arguments.items()}
-            filters = query_filters(
-                resource.filter_columns, request.query_params, parsed
+            options = page_options(
+                resource, filter_arguments, values["request"].query_params, values
             )
             return await _in_route(
-                self,
-                lambda: resource.page(
-                    values[CONTEXT_ARGUMENT],
-                    sort=values["sort"],
-                    filters=filters,
-                    limit=values["limit"],
-                    after=values["after"],
-                ),
+                self, lambda: resource.page(values[CONTEXT_ARGUMENT], **options)
             )
 
-        columns = resource.model.model_fields
         with_parameters(
             page,
-            {
-                "request": Request[Any, Any, Any],
-                **context_parameter,
-                **{
-                    arg: Annotated[
-                        columns[column].annotation | None, _query_parameter(arg, column)
-                    ]
-                    for arg, column in filter_arguments.items()
-                },
-                "sort": Annotated[str | None, Parameter()],
-                "limit": Annotated[int, Parameter(ge=1, le=MAX_LIMIT)],
-                "after": Annotated[str | None, Parameter()],
-            },
+            {"request": Request[Any, Any, Any], **context_parameter, **list_parameters},
             Page[read],
-            defaults={
-                **dict.fromkeys(filter_arguments),
-                "sort": None,
-                "limit": 50,
-                "after": None,
-            },
+            defaults=list_defaults,
         )
 
         async def one(**values: Any) -> Any:
@@ -779,9 +891,146 @@ class LitestarRouter(Router):
                 },
             )(remove),
         }
+        sub_routes = [
+            handler
+            for name, child in self.children.items()
+            for handler in self._sub_routes(
+                name, child, columns[name], item, kwargs["dependencies"]
+            )
+        ]
         super().__init__(
             route_handlers=[
-                handler() for name, handler in served.items() if name in resource.routes
+                *(
+                    handler()
+                    for name, handler in served.items()
+                    if name in resource.routes
+                ),
+                *sub_routes,
             ],
             **kwargs,
         )
+
+    def _sub_routes(
+        self,
+        name: str,
+        child: "LitestarRouter",
+        column: str,
+        item: str,
+        provided: Mapping[str, Any],
+    ) -> list[Any]:
+        """The handlers serving the child resource's page and create under one parent row.
+
+        Each handler fetches the parent first, under this router's context,
+        then calls the child resource under the child router's, with
+        `column` fixed to the path's key. Litestar resolves guards and
+        dependencies per layer and the handler belongs to this router, so it
+        carries the child router's own guards and dependencies.
+        """
+        parent, resource = self.resource, child.resource
+        key = parent.model.__ferro_pk__
+        key_type = parent.read.model_fields[key].annotation
+        dependencies = _carried_dependencies(provided, child, name)
+        own_context = CHILD_CONTEXT_ARGUMENT not in dependencies
+        contexts: dict[str, Any] = {CONTEXT_ARGUMENT: NamedDependency[dict[str, Any]]}
+        if not own_context:
+            contexts[CHILD_CONTEXT_ARGUMENT] = NamedDependency[dict[str, Any]]
+
+        def child_context(values: Mapping[str, Any]) -> Any:
+            if not own_context:
+                return values[CHILD_CONTEXT_ARGUMENT]
+            return {} if child.context is None else values[CONTEXT_ARGUMENT]
+
+        async def under_parent(
+            values: Mapping[str, Any],
+            answer: Callable[[dict[str, Any]], Awaitable[Any]],
+        ) -> Any:
+            async def answered() -> Any:
+                await parent.get(values[CONTEXT_ARGUMENT], values[key])
+                return await answer({column: values[key]})
+
+            return await _in_route(self, answered)
+
+        path = f"{item}/{name}"
+        missing_parent = _problem_response(
+            f"No {parent.model.__name__} row this router serves has this key"
+        )
+        handlers: list[Any] = []
+        if "page" in resource.routes:
+            filter_arguments, list_parameters, list_defaults = _list_parameters(
+                resource, {key, *contexts}
+            )
+
+            async def page(**values: Any) -> Any:
+                options = page_options(
+                    resource, filter_arguments, values["request"].query_params, values
+                )
+                return await under_parent(
+                    values,
+                    lambda fixed: resource.page(
+                        child_context(values), **options, fixed=fixed
+                    ),
+                )
+
+            with_parameters(
+                page,
+                {
+                    "request": Request[Any, Any, Any],
+                    **contexts,
+                    key: Annotated[key_type, Parameter()],
+                    **list_parameters,
+                },
+                Page[resource.read],
+                defaults=list_defaults,
+            )
+            setattr(page, "__ferro_router__", self)
+            handlers.append(
+                get(
+                    path,
+                    guards=list(child.guards),
+                    dependencies=dependencies,
+                    responses={
+                        404: missing_parent,
+                        422: _problem_response(
+                            "A sort, query parameter or page cursor this list "
+                            "does not take"
+                        ),
+                    },
+                )(page)
+            )
+        if "create" in resource.routes:
+
+            async def create(**values: Any) -> Any:
+                return await under_parent(
+                    values,
+                    lambda fixed: resource.create(
+                        child_context(values), values["data"], fixed=fixed
+                    ),
+                )
+
+            with_parameters(
+                create,
+                {
+                    **contexts,
+                    key: Annotated[key_type, Parameter()],
+                    "data": Annotated[resource.create_dto, Body()],  # ty: ignore[invalid-type-form]
+                },
+                resource.read,
+            )
+            setattr(create, "__ferro_router__", self)
+            handlers.append(
+                post(
+                    path,
+                    status_code=201,
+                    guards=list(child.guards),
+                    dependencies=dependencies,
+                    responses={
+                        404: missing_parent,
+                        409: _problem_response(
+                            "Another row has a unique value, or a key names a row "
+                            "that does not exist"
+                        ),
+                        422: _problem_response("A value the database refuses"),
+                    },
+                )(create)
+            )
+        return handlers

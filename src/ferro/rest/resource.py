@@ -7,6 +7,7 @@ from typing import Any, Generic, TypeVar
 from pydantic import TypeAdapter
 
 from ferro._core import connection_backend
+from ferro.base import ReverseRelation
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotExist
@@ -15,6 +16,7 @@ from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
 from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
+from ferro.relations import _key_columns_to, _resolve_target, reverse_line
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
 from ferro.rest._problems import (
     Problem,
@@ -44,6 +46,9 @@ UNKNOWN_QUERY_PARAMETER = (
 
 CONTEXT_ARGUMENT = "ferro_context"
 """The handler argument a router hands the context in, and its Litestar dependency key."""
+
+CHILD_CONTEXT_ARGUMENT = "ferro_child_context"
+"""The handler argument a sub-route hands the child router's context in, and its Litestar dependency key."""
 
 ROUTES = ("page", "get", "create", "update", "delete")
 """The names of the routes a resource can serve, as `routes=` lists them."""
@@ -85,6 +90,102 @@ def query_filters(
         for name in dict.fromkeys(query)
         if name not in LIST_PARAMETERS
     }
+
+
+def page_options(
+    resource: "Resource[Any]",
+    filter_arguments: Mapping[str, str],
+    query: Mapping[str, str],
+    values: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The keywords a list handler hands `page`, from the values the framework parsed.
+
+    `filter_arguments` maps each handler argument to the filter column it
+    reads, and `query` is the request's query parameters.
+    """
+    parsed = {column: values[arg] for arg, column in filter_arguments.items()}
+    return {
+        "sort": values["sort"],
+        "filters": query_filters(resource.filter_columns, query, parsed),
+        "limit": values["limit"],
+        "after": values["after"],
+    }
+
+
+def sub_route_column(
+    router: type, parent: "Resource[Any]", name: str, child: Any
+) -> str:
+    """The key column a `children=` entry fixes, refusing an entry the parent router cannot serve.
+
+    Args:
+        router: The router class, `FastAPIRouter` or `LitestarRouter`.
+        parent: The parent router's resource.
+        name: The entry's name, a reverse relation of the parent's model.
+        child: The entry's value, a router of the same class.
+
+    Returns:
+        The column of the child's model that points back at the parent.
+
+    Raises:
+        TypeError: `child` is not a `router`; `name` is not a reverse
+            relation of the parent's model, naming its reverse relations and
+            the declaration to add; the child router serves another model
+            than the relation's; or the child serves `create` with a write
+            DTO that lists the key column. Each names its fix.
+    """
+    cls, model = router.__name__, parent.model
+    where = f"{cls}(children={{{name!r}: ...}})"
+    reverse = {
+        field: relation
+        for field, relation in getattr(model, "__ferro_relations__", {}).items()
+        if isinstance(relation, ReverseRelation)
+    }
+    relation = reverse.get(name)
+    target = None if relation is None else _resolve_target(relation.to, final=False)
+    if not isinstance(child, router):
+        related = "the related model" if target is None else target.__name__
+        raise TypeError(
+            f"{where} maps {name} to a {type(child).__name__}, which is not a "
+            f"{cls}: a sub-route carries the related model's router, its checks "
+            f"and its context. Fix it: pass the {cls} that serves {related}."
+        )
+    served = child.resource.model
+    if relation is None:
+        listed = (
+            f"its reverse relations are {_joined(list(reverse))}"
+            if reverse
+            else "it declares none"
+        )
+        columns = _key_columns_to(served, model)
+        line = reverse_line(
+            name, served.__name__, columns[0] if columns else "<that column>", None
+        )
+        declare = (
+            f"declare {line} on {model.__name__}"
+            if columns
+            else f"give {served.__name__} a foreign-key column to "
+            f"{model.__name__}, then declare {line} on {model.__name__}"
+        )
+        raise TypeError(
+            f"{where}: {model.__name__} has no reverse relation named {name}, "
+            f"and {listed}. Fix it: "
+            f"{'name one of them, or ' if reverse else ''}{declare}."
+        )
+    related = getattr(target, "__name__", str(relation.to))
+    if target is not served:
+        raise TypeError(
+            f"{where}: {model.__name__}.{name} reads {related} rows, and the "
+            f"router given serves {served.__name__}. Fix it: pass the {cls} "
+            f"that serves {related}."
+        )
+    column = relation.attribute
+    create = child.resource.create_dto
+    if "create" in child.resource.routes and create is not None:
+        # The path's key is one more server-filled column of the child's create.
+        Resource._refuse_server_filled(
+            create, {column: model.__ferro_pk__}, from_path=name
+        )
+    return column
 
 
 def _listed_columns(model: type[Any], option: str, columns: Any) -> tuple[str, ...]:
@@ -479,31 +580,47 @@ class Resource(Generic[R]):
 
     @staticmethod
     def _refuse_server_filled(
-        dto: type[_ModelBody[Any]], server_filled: Mapping[str, str]
+        dto: type[_ModelBody[Any]],
+        server_filled: Mapping[str, str],
+        *,
+        from_path: str | None = None,
     ) -> None:
         """Refuse a write or update DTO that lists a column the server fills.
 
         A column `scope=` or `server_values=` fills comes from the request
-        context, so a client that could send it could set it.
+        context, and a sub-route's key column from its path, so a client
+        that could send it could set it.
 
         Args:
             dto: The write or update DTO class.
             server_filled: Each column the server fills, mapped to the
-                context key holding its value.
+                context key holding its value, or to the path key when
+                `from_path` is given.
+            from_path: The `children=` entry whose sub-route fills the
+                columns from its path, as `"players"`. Defaults to `None`:
+                the request context fills them.
 
         Raises:
             TypeError: `dto` lists a column of `server_filled`, naming the
-                column and both fixes.
+                column, what fills it and both fixes.
         """
         for column in dto.dto_columns:
-            if column in server_filled:
+            if column not in server_filled:
+                continue
+            key, name = server_filled[column], dto.__name__
+            if from_path is not None:
                 raise TypeError(
-                    f"{dto.__name__} lists {column}, which the resource fills "
-                    f"from the request context key {server_filled[column]!r}, so "
-                    f"a client could set it. Fix it: leave {column} out of "
-                    f"{dto.__name__}, or out of server_values= or scope=, "
-                    f"whichever fills it."
+                    f"{name} lists {column}, which the {from_path} sub-route "
+                    f"fills from the path key {key!r}, so a client could set "
+                    f"it. Fix it: leave {column} out of {name}, or leave "
+                    f"{from_path!r} out of children=."
                 )
+            raise TypeError(
+                f"{name} lists {column}, which the resource fills from the "
+                f"request context key {key!r}, so a client could set it. Fix "
+                f"it: leave {column} out of {name}, or out of server_values= or "
+                f"scope=, whichever fills it."
+            )
 
     def _refuse_unfiltered_on(self, using: str | None) -> None:
         """Refuse to serve on SQLite rows that row security would hide on Postgres.
@@ -622,6 +739,7 @@ class Resource(Generic[R]):
         filters: Mapping[str, Any] | None = None,
         limit: int = 50,
         after: str | None = None,
+        fixed: Mapping[str, Any] | None = None,
     ) -> Page[R]:
         """Answer one page of rows, in the order `sort` asks for.
 
@@ -639,6 +757,11 @@ class Resource(Generic[R]):
             limit: The most rows to answer, from 1 to 100. Defaults to 50.
             after: The page cursor a previous page gave as `next_cursor`,
                 under the same `sort`. Defaults to `None`, the first page.
+            fixed: A mapping from a column of the model to the value every
+                row must hold, on top of the scope, the `where` and
+                `filters`, as `{"team_id": 3}` for one team's players. The
+                column need not be one `filters=` lists. Defaults to
+                `None`, none.
 
         Returns:
             The page's rows, and the cursor of the next page, or `None` on
@@ -671,6 +794,8 @@ class Resource(Generic[R]):
             ```
         """
         reachable = self._reachable_rows(context)
+        for column, value in (fixed or {}).items():
+            reachable = reachable.where(_field_eq(column, value))
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(
                 f"limit must be from 1 to {MAX_LIMIT}, got {limit}: a page answers "
@@ -753,7 +878,11 @@ class Resource(Generic[R]):
         return row
 
     async def create(
-        self, context: Mapping[str, Any], body: _ModelBody[Any] | Mapping[str, Any]
+        self,
+        context: Mapping[str, Any],
+        body: _ModelBody[Any] | Mapping[str, Any],
+        *,
+        fixed: Mapping[str, Any] | None = None,
     ) -> R:
         """Create a row from a client's body, filling the server's columns from the context.
 
@@ -767,6 +896,11 @@ class Resource(Generic[R]):
                 function returns; `{}` for a resource that reads none.
             body: An instance of the `create` DTO, or a mapping of what the
                 client sent, built into one first so its keys are checked.
+            fixed: A mapping from a column of the model to the value the new
+                row is filled with, beside the `scope` and `server_values`
+                columns, as `{"team_id": 3}` for a player of one team. The
+                `create` DTO may not list the column. Defaults to `None`,
+                none.
 
         Returns:
             The new row, read back through the read DTO.
@@ -808,7 +942,10 @@ class Resource(Generic[R]):
         )
         filled = {**self.scope, **self.server_values}
         row = accepted.create_instance(
-            **{column: context[key] for column, key in filled.items()}
+            **{
+                **{column: context[key] for column, key in filled.items()},
+                **(fixed or {}),
+            }
         )
         written: FerroError | None = None
         try:
