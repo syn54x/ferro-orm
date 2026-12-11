@@ -58,7 +58,7 @@ JSON = "application/json"
 PROBLEM = "application/problem+json"
 
 
-class Team(Model):
+class SubrouteTeam(Model):
     __ferro_table__ = "subroute_team"
     __ferro_dtos__ = {"TeamCard": Read(lambda team: (team.id, team.name))}
 
@@ -66,11 +66,11 @@ class Team(Model):
     name: str
     league_id: str | None = None
 
-    players: Relation[list["Player"]] = Reverse("team_id")
-    badges: Relation[list["Badge"]] = Reverse("team_id")
+    players: Relation[list["SubroutePlayer"]] = Reverse("team_id")
+    badges: Relation[list["SubrouteBadge"]] = Reverse("team_id")
 
 
-class Player(Model):
+class SubroutePlayer(Model):
     __ferro_table__ = "subroute_player"
     __ferro_dtos__ = {
         "PlayerCard": Read(lambda player: (player.id, player.name, player.team_id)),
@@ -80,13 +80,13 @@ class Player(Model):
 
     id: int | None = Field(default=None, primary_key=True)
     name: str
-    team_id: int = Field(foreign_key=Team)
+    team_id: int = Field(foreign_key=SubrouteTeam)
     club_id: str | None = None
 
-    team: Relation[Team] = Forward("team_id")
+    team: Relation[SubrouteTeam] = Forward("team_id")
 
 
-class Article(Model):
+class SubrouteArticle(Model):
     __ferro_table__ = "subroute_article"
     __ferro_dtos__ = {"ArticleCard": Read(lambda article: (article.id, article.title))}
 
@@ -94,7 +94,7 @@ class Article(Model):
     title: str
 
 
-class Badge(Model):
+class SubrouteBadge(Model):
     """A model with row security, which SQLite would serve unfiltered."""
 
     __ferro_table__ = "subroute_badge"
@@ -105,19 +105,19 @@ class Badge(Model):
 
     id: int | None = Field(default=None, primary_key=True)
     tenant_id: int
-    team_id: int = Field(foreign_key=Team)
+    team_id: int = Field(foreign_key=SubrouteTeam)
 
 
-TeamCard = Team.dtos()["TeamCard"]
-PlayerCard = Player.dtos()["PlayerCard"]
-PlayerCreate = Player.dtos()["PlayerCreate"]
-PlayerSigned = Player.dtos()["PlayerSigned"]
+TeamCard = SubrouteTeam.dtos()["TeamCard"]
+PlayerCard = SubroutePlayer.dtos()["PlayerCard"]
+PlayerCreate = SubroutePlayer.dtos()["PlayerCreate"]
+PlayerSigned = SubroutePlayer.dtos()["PlayerSigned"]
 
-teams = Resource(Team, read=TeamCard)
-players = Resource(Player, read=PlayerCard, create=PlayerCreate)
-scoped_teams = Resource(Team, read=TeamCard, scope={"league_id": "league"})
+teams = Resource(SubrouteTeam, read=TeamCard)
+players = Resource(SubroutePlayer, read=PlayerCard, create=PlayerCreate)
+scoped_teams = Resource(SubrouteTeam, read=TeamCard, scope={"league_id": "league"})
 scoped_players = Resource(
-    Player, read=PlayerCard, create=PlayerCreate, scope={"club_id": "club"}
+    SubroutePlayer, read=PlayerCard, create=PlayerCreate, scope={"club_id": "club"}
 )
 
 
@@ -142,15 +142,18 @@ async def _seed(db_url: str) -> None:
     """Teams 1 (league l1) and 2 (league l2); Ada, Bea (club c1) and Cy (c2) in team 1, Dee in team 2."""
     await ferro.connect(db_url, auto_migrate=True)
     async with engines.session():
-        await Team.bulk_create(
-            [Team(name="Owls", league_id="l1"), Team(name="Hawks", league_id="l2")]
-        )
-        await Player.bulk_create(
+        await SubrouteTeam.bulk_create(
             [
-                Player(name="Ada", team_id=1, club_id="c1"),
-                Player(name="Bea", team_id=1, club_id="c1"),
-                Player(name="Cy", team_id=1, club_id="c2"),
-                Player(name="Dee", team_id=2, club_id="c1"),
+                SubrouteTeam(name="Owls", league_id="l1"),
+                SubrouteTeam(name="Hawks", league_id="l2"),
+            ]
+        )
+        await SubroutePlayer.bulk_create(
+            [
+                SubroutePlayer(name="Ada", team_id=1, club_id="c1"),
+                SubroutePlayer(name="Bea", team_id=1, club_id="c1"),
+                SubroutePlayer(name="Cy", team_id=1, club_id="c2"),
+                SubroutePlayer(name="Dee", team_id=2, club_id="c1"),
             ]
         )
 
@@ -419,10 +422,12 @@ async def test_a_sub_route_request_table_answers_alike_on_both_frameworks(
     assert isinstance(body["next_cursor"], str)
     assert _answer(rest) == (200, JSON, {"items": [cy], "next_cursor": None})
     assert _answer(created) == (201, JSON, {"id": 5, "name": "Grace", "team_id": 1})
-    assert _answer(missing_list) == (404, PROBLEM, _not_found("Team", 99))
-    assert _answer(missing_create) == (404, PROBLEM, _not_found("Team", 99))
+    assert _answer(missing_list) == (404, PROBLEM, _not_found("SubrouteTeam", 99))
+    assert _answer(missing_create) == (404, PROBLEM, _not_found("SubrouteTeam", 99))
     async with engines.session():
-        names = [player.name for player in await Player.select().order_by("id").all()]
+        names = [
+            player.name for player in await SubroutePlayer.select().order_by("id").all()
+        ]
     assert names == ["Ada", "Bea", "Cy", "Dee", "Grace"]
 
 
@@ -590,7 +595,7 @@ async def test_each_side_reads_its_own_context_and_scope(
     assert listed_calls.count("current_user") == 1, listed_calls
     # One fetch, on the team table, and no statement on the players table.
     assert refused == [
-        ((404, PROBLEM, _not_found("Team", pk)), [("fetch", True)], 1)
+        ((404, PROBLEM, _not_found("SubrouteTeam", pk)), [("fetch", True)], 1)
         for pk in (2, 2, 99, 99)
     ]
 
@@ -602,10 +607,13 @@ async def test_each_side_reads_its_own_context_and_scope(
 @pytest.mark.parametrize(
     ("child", "absent", "present"),
     [
-        (Resource(Player, read=PlayerCard), "post", "get"),
+        (Resource(SubroutePlayer, read=PlayerCard), "post", "get"),
         (
             Resource(
-                Player, read=PlayerCard, create=PlayerCreate, routes=("create", "get")
+                SubroutePlayer,
+                read=PlayerCard,
+                create=PlayerCreate,
+                routes=("create", "get"),
             ),
             "get",
             "post",
@@ -682,8 +690,12 @@ def test_each_children_entry_the_router_cannot_serve_is_refused_naming_the_fix(
         return router(resource, **{root: "/x"}, **options)
 
     players_router = build(players)
-    articles_router = build(Resource(Article, read=Article.dtos()["ArticleCard"]))
-    signed_router = build(Resource(Player, read=PlayerCard, create=PlayerSigned))
+    articles_router = build(
+        Resource(SubrouteArticle, read=SubrouteArticle.dtos()["ArticleCard"])
+    )
+    signed_router = build(
+        Resource(SubroutePlayer, read=PlayerCard, create=PlayerSigned)
+    )
 
     with pytest.raises(TypeError) as roster:
         build(teams, children={"roster": players_router})
@@ -700,9 +712,13 @@ def test_each_children_entry_the_router_cannot_serve_is_refused_naming_the_fix(
 
     assert "roster" in str(roster.value)
     assert "its reverse relations are players and badges" in str(roster.value)
-    assert 'roster: Relation[list[Player]] = Reverse("team_id")' in str(roster.value)
-    assert "Player" in str(article.value) and "Article" in str(article.value)
-    assert f"the {router.__name__} that serves Player" in str(article.value)
+    assert 'roster: Relation[list[SubroutePlayer]] = Reverse("team_id")' in str(
+        roster.value
+    )
+    assert "SubroutePlayer" in str(article.value) and "SubrouteArticle" in str(
+        article.value
+    )
+    assert f"the {router.__name__} that serves SubroutePlayer" in str(article.value)
     assert router.__name__ in str(resource.value)
     assert "Resource" in str(resource.value)
     # The one server-filled check, naming the path key and fixes that work for it.
@@ -754,12 +770,89 @@ class Auth:
         calls.append("current_user")
         return {"league": request.headers.get("x-league"), "club": "c1"}
 
+    async def litestar_context(self, request: Request) -> dict[str, Any]:
+        calls.append("shared_context")
+        return {"league": request.headers.get("x-league"), "club": "c1"}
+
+    async def fastapi_context(
+        self, x_league: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        calls.append("shared_context")
+        return {"league": x_league, "club": "c1"}
+
 
 auth = Auth()
 
 
 async def other_async_user(request: Request) -> dict[str, Any]:
     return {"league": "l1", "club": "c2"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_one_bound_method_given_to_both_routers_as_context_runs_once(
+    db_url, framework
+):
+    await _seed(db_url)
+    # Each read of `auth.<name>` makes a new bound method object.
+    name = f"{framework}_context"
+    app = {
+        "teams_resource": scoped_teams,
+        "players_resource": scoped_players,
+        "team_router": {"context": getattr(auth, name)},
+        "player_router": {"context": getattr(auth, name)},
+    }
+    with _client(framework, **app) as client:
+        calls.clear()
+        served = client.get("/teams/1/players", headers={"x-league": "l1"})
+        served_calls = list(calls)
+    assert served.status_code == 200, served.text
+    assert [card["name"] for card in served.json()["items"]] == ["Ada", "Bea"]
+    assert served_calls.count("shared_context") == 1, served_calls
+
+
+# Each case: the teams router's keywords, the players router's, and the keys the refusal names.
+TWO_KEYS = {
+    "two dependencies": (
+        {"dependencies": {"user": Provide(litestar_async_user)}},
+        {"dependencies": {"current_user": auth.current_user}},
+        "Auth.current_user",
+    ),
+    "a dependency and the context": (
+        {"context": litestar_user_context},
+        {"dependencies": {"scope": Provide(litestar_user_context)}},
+        "litestar_user_context",
+    ),
+    "the context and a dependency": (
+        {"dependencies": {"scope": litestar_user_context}},
+        {"context": litestar_user_context},
+        "litestar_user_context",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(TWO_KEYS))
+def test_a_litestar_function_both_routers_provide_under_two_keys_is_refused(case):
+    team_router, player_router, function = TWO_KEYS[case]
+    if case == "two dependencies":
+        # The same method, read on each router, so equal and not identical.
+        team_router = {"dependencies": {"user": Provide(auth.current_user)}}
+    players_router = LitestarRouter(players, path="/players", **player_router)
+    with pytest.raises(TypeError) as refused:
+        LitestarRouter(
+            teams,
+            path="/teams",
+            children={"players": players_router},
+            **team_router,
+        )
+    message = str(refused.value)
+    assert function in message, message
+    assert "Fix it:" in message, message
+    if case == "two dependencies":
+        assert "'user'" in message and "'current_user'" in message, message
+    else:
+        assert "'scope'" in message and "context=" in message, message
 
 
 # Each case: the teams router's `current_user`, the players router's, and whether it is refused.
@@ -879,7 +972,7 @@ def test_a_child_resource_sqlite_would_serve_unfiltered_stops_the_app(
     db_url, framework
 ):
     """Only the teams router is served; its sub-route serves the badges resource."""
-    badges = Resource(Badge, read=Badge.dtos()["BadgeCard"])
+    badges = Resource(SubrouteBadge, read=SubrouteBadge.dtos()["BadgeCard"])
 
     @asynccontextmanager
     async def lifespan(app: Any):
@@ -909,7 +1002,7 @@ def test_a_child_resource_sqlite_would_serve_unfiltered_stops_the_app(
     while isinstance(error, BaseExceptionGroup):
         error = error.exceptions[0]
     assert isinstance(error, TypeError), repr(error)
-    assert "Badge, which declares row security" in str(error)
+    assert "SubrouteBadge, which declares row security" in str(error)
 
 
 # -- the resource's own fixed= -------------------------------------------------------------
@@ -924,6 +1017,6 @@ async def test_page_and_create_fix_a_column_on_top_of_the_scope(db_url):
         created = await scoped_players.create(
             {"club": "c1"}, PlayerCreate(name="Lin"), fixed={"team_id": 1}
         )
-        row = await Player.get(created.id)
+        row = await SubroutePlayer.get(created.id)
     assert [card.name for card in page.items] == ["Ada", "Bea"]
     assert (created.team_id, row.team_id, row.club_id) == (1, 1, "c1")
