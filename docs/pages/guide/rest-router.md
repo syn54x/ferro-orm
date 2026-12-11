@@ -769,6 +769,91 @@ async def roster(team_id: int) -> list[str]:
 
 `page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
 
+### Many-to-many membership
+
+A many-to-many relation listed in `children=` is served as its membership: the list of one row's members, and a route to add or remove one. Players enter tournaments in the models of the [Relationships guide](relationships.md#many-to-many):
+
+=== "Assignment"
+
+    ```python
+    --8<-- "docs/examples/relationships.py:models"
+    ```
+
+=== "Annotated"
+
+    ```python
+    --8<-- "docs/examples/relationships_annotated.py:models"
+    ```
+
+`Player.tournaments` is the many-to-many relation and `Tournament.players` reads it from the other side. Either side may be named in `children=`. The tournaments router names the players router under `players`:
+
+=== "FastAPI"
+
+    ```python
+    --8<-- "docs/examples/rest_router_membership_fastapi.py:app"
+    ```
+
+=== "Litestar"
+
+    ```python
+    --8<-- "docs/examples/rest_router_membership_litestar.py:app"
+    ```
+
+The tournaments router now serves three routes under each tournament: `GET /tournaments/{id}/players`, the players resource's page of the tournament's members; `PUT /tournaments/{id}/players/{player_id}`, which adds a player; and `DELETE` at the same path, which removes one. The player's path parameter is the related model's name in snake case and its primary key, `player_id`.
+
+List the Open's players, add Cy twice, remove Ada, then add a player who does not exist:
+
+```python
+--8<-- "docs/examples/rest_router_membership_fastapi.py:requests"
+```
+
+It prints:
+
+<!-- prints: rest_router_membership_fastapi.py:requests -->
+```text
+{
+  "items": [
+    {
+      "id": 2,
+      "name": "Bob"
+    },
+    {
+      "id": 1,
+      "name": "Ada"
+    }
+  ],
+  "next_cursor": null
+}
+204 ''
+204 ''
+204 ''
+['Bob', 'Cy']
+404 application/problem+json
+{
+  "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+  "title": "Not found",
+  "status": 404,
+  "detail": "No Player has the id 99."
+}
+```
+
+The list is the players resource's own page, with its read DTO, sorts, filters and page cursor, holding only the Open's players. `PUT` answers 204 with no body, and a second `PUT` of the same player answers 204 and leaves one link. `DELETE` answers 204 whether or not the player was a member. A tournament or player that does not exist, or that its own resource's scope hides, answers 404 and no link is written, so a client cannot add a player it may not read by guessing its key.
+
+`PUT` and `DELETE` are served only when the tournaments resource serves `update`, because adding a member changes the tournament: a tournaments resource with no `update=` gets no membership writes. The list is served only when the players resource serves `page`, as the list under a reverse relation is. Each membership route runs both routers' checks and reads each side under its own router's context, as a sub-route does. Adding or removing a member locks the tournament's row in `transaction(immediate=True)` as an update does, so two requests adding one player at once both answer 204 and leave one link.
+
+A route you write pages one row's members with `member_of=`, which `page` takes beside `fixed=`: the model that holds the relation, the relation's name and the row's key:
+
+```python {test=compile reason="needs the app above"}
+@app.get("/tournaments/{tournament_id}/entrants")
+async def entrants(tournament_id: int) -> list[str]:
+    async with engines.session():
+        await tournaments.get({}, tournament_id)
+        page = await players.page({}, member_of=(Tournament, "players", tournament_id))
+    return [card.name for card in page.items]
+```
+
+`member_of=` adds the relation's join table to the rows the players resource reaches. A relation that is not a many-to-many relation of that model, or one that relates another model than the resource's, is refused with a `TypeError` naming the model's many-to-many relations.
+
 ## See also
 
 - [API reference](../api/rest.md) for `Resource`, `Page`, `Problem`, `FastAPIRouter` and `LitestarRouter`.
