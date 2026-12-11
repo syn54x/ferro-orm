@@ -25,6 +25,7 @@ It prints:
 
 The body is sent as `application/problem+json`, with the same members on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: the resource's filter columns, then `sort`, `limit` and `after`. On Litestar the `detail` then names the fix for a parameter a guard reads, which the list cannot see:
 
+<!-- shows: the sentence a Litestar list adds to the detail -->
 ```text
 If a guard of this route reads it, move that check into a dependency the router's context= function takes: a list leaves the query parameters its dependencies read to them, and cannot see a guard's.
 ```
