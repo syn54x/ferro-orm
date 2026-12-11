@@ -24,12 +24,14 @@ try:
     from fastapi.dependencies.utils import get_flat_params
     from fastapi.exception_handlers import request_validation_exception_handler
     from fastapi.exceptions import RequestValidationError
+    from fastapi.openapi.models import APIKeyIn
     from fastapi.openapi.utils import (
         validation_error_definition,
         validation_error_response_definition,
     )
     from fastapi.responses import JSONResponse, Response
     from fastapi.routing import APIRoute
+    from fastapi.security.base import SecurityBase
     from starlette.routing import BaseRoute
     from starlette.types import ASGIApp, Receive, Scope, Send
 except ImportError as missing:
@@ -216,14 +218,29 @@ def _dependency_query(mounted: Any) -> frozenset[str]:
     `mounted` is the route as the app serves it, whose dependant holds the
     app's, every include's and the router's `dependencies=`, and each context
     function; the endpoint's own filters, sort, limit and cursor are not
-    among them.
+    among them. A security scheme FastAPI reads from the query string, such
+    as `APIKeyQuery`, declares no parameter field, so its name is read from
+    the scheme.
     """
-    return frozenset(
+    declared = (
         field.alias
         for dependency in mounted.dependant.dependencies
         for field in get_flat_params(dependency)
         if isinstance(field.field_info, params.Query)
     )
+    return frozenset([*declared, *_security_query(mounted.dependant)])
+
+
+def _security_query(dependant: Any) -> Iterator[str]:
+    """The query parameter names of every security scheme under `dependant`, nested ones too."""
+    for dependency in dependant.dependencies:
+        scheme = getattr(dependency.call, "model", None)
+        if (
+            isinstance(dependency.call, SecurityBase)
+            and getattr(scheme, "in_", None) == APIKeyIn.query
+        ):
+            yield scheme.name
+        yield from _security_query(dependency)
 
 
 def _mounted_routes(app: FastAPI) -> Iterator[Any]:
