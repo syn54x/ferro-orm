@@ -17,7 +17,7 @@ each side's rows under that side's own context.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, ClassVar
 
@@ -29,6 +29,7 @@ from litestar.connection import ASGIConnection
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import NotAuthorizedException, PermissionDeniedException
 from litestar.handlers.base import BaseRouteHandler
+from litestar.middleware import ASGIMiddleware
 from litestar.testing import TestClient as LitestarClient
 
 import ferro
@@ -632,48 +633,116 @@ def test_a_route_the_child_does_not_serve_is_not_added(
     assert set(document["paths"]["/teams/{id}/players"]) == {present}
 
 
-# -- the session the parent router opens ------------------------------------------------
+# -- the session a sub-route runs in -----------------------------------------------------
+
+SUB_ROUTE_REQUESTS = [
+    ("get", "/teams/1/players", {}),
+    ("post", "/teams/1/players", {"json": {"name": "Hal"}}),
+]
 
 
-@pytest.mark.parametrize("framework", FRAMEWORKS)
-@pytest.mark.parametrize(
-    "option", [{"require_session": True}, {"using": "elsewhere"}], ids=str
-)
-def test_a_sub_route_runs_under_the_parent_routers_session_options(framework, option):
-    """The teams router's own list and both sub-routes are refused alike."""
-    requests = [
-        ("get", "/teams", {}),
-        ("get", "/teams/1/players", {}),
-        ("post", "/teams/1/players", {"json": {"name": "Hal"}}),
-    ]
+def _per_request_session(framework: str) -> dict[str, Any]:
+    """The app's keywords that open `engines.session()` around every request."""
+    if framework == "fastapi":
+
+        async def request_session() -> AsyncIterator[None]:
+            async with engines.session():
+                yield
+
+        return {"dependencies": [Depends(request_session)]}
+
+    class RequestSession(ASGIMiddleware):
+        async def handle(self, scope: Any, receive: Any, send: Any, next_app: Any):
+            async with engines.session():
+                await next_app(scope, receive, send)
+
+    return {"middleware": [RequestSession()]}
+
+
+def _refusals(framework: str, **app: Any) -> list[str]:
+    """Each sub-route request's server error: raised on FastAPI, logged on Litestar."""
     answers = []
     if framework == "fastapi":
-        with _client(
-            framework,
-            raise_server_exceptions=True,
-            team_router=option,
-            player_router={"require_session": False},
-        ) as client:
-            for method, path, body in requests:
-                with pytest.raises(Exception) as raised:
+        with _client(framework, raise_server_exceptions=True, **app) as client:
+            for method, path, body in SUB_ROUTE_REQUESTS:
+                with pytest.raises(RuntimeError) as raised:
                     getattr(client, method)(path, **body)
-                answers.append((type(raised.value), str(raised.value)))
-    else:
-        with (
-            _errors_logged() as logged,
-            _client(
-                framework,
-                team_router=option,
-                player_router={"require_session": False},
-            ) as client,
-        ):
-            for method, path, body in requests:
-                logged.clear()
-                status = getattr(client, method)(path, **body).status_code
-                answers.append((status, [record.getMessage() for record in logged]))
-    assert answers[0] == answers[1] == answers[2], answers
-    if "require_session" in option:
-        assert "require_session=True" in str(answers[0])
+                answers.append(str(raised.value))
+        return answers
+    with _errors_logged() as logged, _client(framework, **app) as client:
+        for method, path, body in SUB_ROUTE_REQUESTS:
+            logged.clear()
+            answer = getattr(client, method)(path, **body)
+            assert answer.status_code == 500, answer.text
+            answers.append(" ".join(record.getMessage() for record in logged))
+    return answers
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("required_on", ["teams", "players"])
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_sub_route_requires_a_session_when_either_router_does(
+    db_url, framework, required_on
+):
+    await _seed(db_url)
+    routers = {
+        "team_router": {"require_session": required_on == "teams"},
+        "player_router": {"require_session": required_on == "players"},
+    }
+    refused = _refusals(framework, **routers)
+    with _client(framework, app=_per_request_session(framework), **routers) as client:
+        listed = client.get("/teams/1/players")
+        created = client.post("/teams/1/players", json={"name": "Hal"})
+    assert len(refused) == 2, refused
+    assert all("require_session=True" in answer for answer in refused), refused
+    assert listed.status_code == 200, listed.text
+    assert [card["name"] for card in listed.json()["items"]] == ["Ada", "Bea", "Cy"]
+    assert created.status_code == 201, created.text
+
+
+@pytest.mark.parametrize(
+    ("teams_on", "players_on"),
+    [(None, "tenant_rw"), ("tenant_rw", None), ("reports", "tenant_rw")],
+)
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_routers_on_two_connections_are_refused_when_the_parent_router_is_built(
+    framework, teams_on, players_on
+):
+    """Building a router touches no database, so this runs once, not per backend."""
+    with pytest.raises(TypeError) as refused:
+        _app(
+            framework,
+            team_router={"using": teams_on},
+            player_router={"using": players_on},
+        )
+    router = "FastAPIRouter" if framework == "fastapi" else "LitestarRouter"
+    assert str(refused.value) == (
+        f"{router}(children={{'players': ...}}): this router has "
+        f"using={teams_on!r} and the players router using={players_on!r}, so "
+        f"the sub-route would fetch the SubrouteTeam row on one connection and "
+        f"the SubroutePlayer rows on the other. Fix it: give both routers the "
+        f"same using=, or leave 'players' out of children=."
+    ), refused.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_routers_on_one_connection_serve_the_sub_route_on_it(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    await ferro.connect(db_url, name="reports")
+    on_reports = {"using": "reports"}
+    statement_records.clear()
+    with _client(framework, team_router=on_reports, player_router=on_reports) as client:
+        listed = client.get("/teams/1/players")
+        created = client.post("/teams/1/players", json={"name": "Hal"})
+    assert listed.status_code == 200, listed.text
+    assert created.status_code == 201, created.text
+    assert statement_records
+    assert {record.connection for record in statement_records} == {"reports"}
 
 
 # -- refusals when the parent router is built --------------------------------------------

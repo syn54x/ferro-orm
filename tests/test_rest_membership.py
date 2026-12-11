@@ -748,7 +748,8 @@ async def test_a_member_whose_table_the_role_can_only_read_is_linked_and_unlinke
     await ferro.connect(_role_url(db_url, role), name="reader")
     path = f"/tournaments/{rows.cup}/players/{rows.ada}"
 
-    with _client(framework, tournament_router={"using": "reader"}) as client:
+    reader = {"using": "reader"}
+    with _client(framework, tournament_router=reader, player_router=reader) as client:
         added = client.put(path, headers=HEADERS)
         linked = await _links()
         removed = client.delete(path, headers=HEADERS)
@@ -758,46 +759,45 @@ async def test_a_member_whose_table_the_role_can_only_read_is_linked_and_unlinke
     assert (rows.cup, rows.ada) not in await _links()
 
 
-# -- the session the parent router opens ------------------------------------------------
+# -- the session a membership route runs in ---------------------------------------------
 
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-@pytest.mark.parametrize(
-    "option", [{"require_session": True}, {"using": "elsewhere"}], ids=str
-)
-async def test_membership_routes_run_under_the_parent_routers_session_options(
-    db_url, framework, option
+@pytest.mark.parametrize("required_on", ["tournaments", "players"])
+async def test_membership_routes_require_a_session_when_either_router_does(
+    db_url, framework, required_on
 ):
-    """The tournaments router's own list and the membership PUT are refused alike."""
+    """A membership PUT with no session is refused whichever router requires one."""
     rows = await _seed(db_url)
     before = await _links()
-    requests = [
-        ("get", "/tournaments"),
-        ("put", f"/tournaments/{rows.open}/players/{rows.di}"),
-    ]
+    path = f"/tournaments/{rows.open}/players/{rows.di}"
     options = {
-        "tournament_router": option,
-        "player_router": {"require_session": False},
+        "tournament_router": {"require_session": required_on == "tournaments"},
+        "player_router": {"require_session": required_on == "players"},
     }
-    answers = []
     if framework == "fastapi":
         with _client(framework, raise_server_exceptions=True, **options) as client:
-            for method, path in requests:
-                with pytest.raises(Exception) as raised:
-                    getattr(client, method)(path, headers=HEADERS)
-                answers.append((type(raised.value), str(raised.value)))
+            with pytest.raises(RuntimeError) as raised:
+                client.put(path, headers=HEADERS)
+        refused = str(raised.value)
     else:
         with _errors_logged() as logged, _client(framework, **options) as client:
-            for method, path in requests:
-                logged.clear()
-                status = getattr(client, method)(path, headers=HEADERS).status_code
-                answers.append((status, [record.getMessage() for record in logged]))
-    assert answers[0] == answers[1], answers
-    if "require_session" in option:
-        assert "require_session=True" in str(answers[0])
+            status = client.put(path, headers=HEADERS).status_code
+        assert status == 500
+        refused = " ".join(record.getMessage() for record in logged)
+    assert "require_session=True" in refused, refused
     assert await _links() == before
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_membership_routers_on_two_connections_are_refused_when_built(framework):
+    with pytest.raises(TypeError) as refused:
+        _app(framework, tournament_router={"using": "elsewhere"})
+    assert "using='elsewhere' and the players router using=None" in str(
+        refused.value
+    ), refused.value
 
 
 # -- refusals -----------------------------------------------------------------------------
