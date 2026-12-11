@@ -21,11 +21,13 @@ conflict is a 409 problem body naming the field, and a body the model refuses
 stays the framework's own 422 or 400.
 """
 
+import asyncio
 import enum
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import quote, urlparse, urlunparse
 
 import pytest
 from fastapi import APIRouter, Depends, FastAPI
@@ -33,7 +35,7 @@ from fastapi.testclient import TestClient as FastAPIClient
 from litestar import Litestar
 from litestar.middleware import ASGIMiddleware
 from litestar.testing import TestClient as LitestarClient
-from pydantic import field_validator
+from pydantic import BaseModel, SecretBytes, field_validator
 
 import ferro
 from ferro import (
@@ -41,15 +43,18 @@ from ferro import (
     DataError,
     Field,
     FerroError,
+    Forward,
     Model,
     ModelInput,
     ModelUpdate,
     OperationalError,
     Read,
+    Relation,
     Write,
     engines,
     transaction,
 )
+from ferro.raw import execute, fetch_one
 from ferro.rest import Problem, Resource, problem_for
 from ferro.rest.fastapi import FastAPIRouter, install
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
@@ -647,6 +652,331 @@ async def test_a_delete_another_rows_key_blocks_is_409_with_no_field(
     async with engines.session():
         assert (await model.get(1)).id == 1
     assert logged == []
+
+
+class DeleteWriter(Model):
+    __ferro_table__ = "writes_delete_writer"
+
+    id: int | None = Field(default=None, primary_key=True)
+    active: bool
+
+
+class DeleteNote(Model):
+    """A note whose resource serves only notes by an active writer: its `where=` reads a related column."""
+
+    __ferro_table__ = "writes_delete_note"
+    __ferro_dtos__ = {"NoteCard": Read(lambda delete_note: (delete_note.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    writer_id: int = Field(foreign_key=DeleteWriter)
+
+    writer: Relation[DeleteWriter] = Forward("writer_id")
+
+
+notes_by_active_writers = Resource(
+    DeleteNote,
+    read=DeleteNote.dtos()["NoteCard"],
+    routes=("page", "get", "delete"),
+    where=lambda delete_note: delete_note.writer.active == True,  # noqa: E712
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_delete_under_a_where_over_a_related_column_deletes_only_what_it_serves(
+    db_url, framework
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        active = await DeleteWriter.create(active=True)
+        retired = await DeleteWriter.create(active=False)
+        served = await DeleteNote.create(writer_id=active.id)
+        hidden = await DeleteNote.create(writer_id=retired.id)
+    with (
+        _errors_logged() as logged,
+        _client(framework, notes_by_active_writers, "/notes") as client,
+    ):
+        deleted = client.delete(f"/notes/{served.id}")
+        refused = client.delete(f"/notes/{hidden.id}")
+
+    assert deleted.status_code == 204, deleted.text
+    assert _answer(refused) == (
+        404,
+        PROBLEM,
+        {
+            "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+            "title": "Not found",
+            "status": 404,
+            "detail": f"No DeleteNote has the id {hidden.id}.",
+        },
+    )
+    async with engines.session():
+        assert [note.id for note in await DeleteNote.select().all()] == [hidden.id]
+    assert logged == []
+
+
+def _not_found_body(model: str, pk: int) -> dict[str, Any]:
+    return {
+        "type": "https://ferro-orm.x54.sh/reference/problems/not-found/",
+        "title": "Not found",
+        "status": 404,
+        "detail": f"No {model} has the id {pk}.",
+    }
+
+
+class DeleteShade(BaseModel):
+    width: int
+
+    @field_validator("width")
+    @classmethod
+    def positive(cls, width: int) -> int:
+        if width <= 0:
+            raise ValueError("a shade has a width")
+        return width
+
+
+class DeleteLamp(Model):
+    """A lamp whose stored shade the model's validator no longer accepts."""
+
+    __ferro_table__ = "writes_delete_lamp"
+    __ferro_dtos__ = {"LampCard": Read(lambda delete_lamp: (delete_lamp.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    shade: DeleteShade
+
+
+class DeleteToken(Model):
+    """A token whose secret column is still text on Postgres."""
+
+    __ferro_table__ = "writes_delete_token"
+    __ferro_dtos__ = {"TokenCard": Read(lambda delete_token: (delete_token.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    secret: SecretBytes
+
+
+lamps = Resource(
+    DeleteLamp, read=DeleteLamp.dtos()["LampCard"], routes=("page", "get", "delete")
+)
+tokens = Resource(
+    DeleteToken, read=DeleteToken.dtos()["TokenCard"], routes=("page", "get", "delete")
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_delete_of_a_row_whose_stored_json_no_longer_validates_deletes_it(
+    db_url, framework
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await execute(
+            'INSERT INTO "writes_delete_lamp" ("id", "shade") '
+            """VALUES (1, '{"width": -3}')"""
+        )
+    with _errors_logged() as logged, _client(framework, lamps, "/lamps") as client:
+        deleted = client.delete("/lamps/1")
+
+    assert deleted.status_code == 204, deleted.text
+    async with engines.session():
+        assert (await fetch_one('SELECT count(*) AS n FROM "writes_delete_lamp"'))[
+            "n"
+        ] == 0
+    assert logged == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_delete_of_a_row_with_a_text_column_declared_bytes_deletes_it(
+    db_url, framework
+):
+    """The delete selects no column, so the bytes-over-text refusal of a fetch is not its answer."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await execute('DROP TABLE "writes_delete_token"')
+        await execute(
+            'CREATE TABLE "writes_delete_token" '
+            '("id" integer PRIMARY KEY, "secret" varchar NOT NULL)'
+        )
+        await execute(
+            """INSERT INTO "writes_delete_token" ("id", "secret") VALUES (1, 'x')"""
+        )
+    ferro.reset_engine()
+    await ferro.connect(db_url)
+    with _client(framework, tokens, "/tokens") as client:
+        deleted = client.delete("/tokens/1")
+
+    assert deleted.status_code == 204, deleted.text
+    async with engines.session():
+        assert (await fetch_one('SELECT count(*) AS n FROM "writes_delete_token"'))[
+            "n"
+        ] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_a_delete_inside_the_apps_plain_transaction_deletes_the_row(db_url):
+    await _seed(db_url)
+    async with engines.session():
+        async with transaction():
+            await authors.delete({}, 1)
+        assert await Author.select().count() == 0
+
+
+# -- a row another transaction moves out of reach while a write waits -----------------------
+
+
+async def _while_another_transaction_moves_the_row(write: Any, move: Any) -> Any:
+    """Run `move` in a transaction that holds the row for 0.5 s, and `write` meanwhile.
+
+    The write starts once the row is moved but not committed, so it waits on
+    the row's lock and then meets the committed row. Returns what `write`
+    returned or raised.
+    """
+    moved = asyncio.Event()
+
+    async def mover() -> None:
+        async with engines.session(), transaction():
+            await move()
+            moved.set()
+            await asyncio.sleep(0.5)
+
+    async def writer() -> Any:
+        await moved.wait()
+        async with engines.session():
+            return await write()
+
+    _, written = await asyncio.gather(mover(), writer(), return_exceptions=True)
+    return written
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("write", ["delete", "update"])
+@pytest.mark.parametrize("moved_by", ["the scope", "the where"])
+async def test_a_write_waiting_on_a_row_moved_out_of_reach_is_404_and_keeps_it(
+    db_url, write, moved_by
+):
+    await _seed(db_url)
+    async with engines.session():
+        await Article.create(title="Mine", slug="mine", tenant_id=7, owner_id=3)
+    if moved_by == "the scope":
+        resource, change = _articles(update=ArticleEdit), {"tenant_id": 8}
+    else:
+        resource = _articles(
+            update=ArticleEdit,
+            where=lambda article: article.published == True,  # noqa: E712
+        )
+        change = {"published": False}
+
+    written = await _while_another_transaction_moves_the_row(
+        lambda: (
+            resource.delete(dict(CONTEXT), 1)
+            if write == "delete"
+            else resource.update(dict(CONTEXT), 1, {"title": "Ours"})
+        ),
+        lambda: Article.where(lambda article: article.id == 1).update(**change),
+    )
+
+    assert isinstance(written, Problem) and written.status == 404, written
+    async with engines.session():
+        assert (await Article.get(1)).title == "Mine"
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_delete_waiting_on_a_row_moved_to_a_hidden_related_row_is_404_and_keeps_it(
+    db_url,
+):
+    """The note moves to a retired writer while the delete under `writer.active` waits."""
+    await ferro.connect(db_url, auto_migrate=True)
+    async with engines.session():
+        active = await DeleteWriter.create(active=True)
+        retired = await DeleteWriter.create(active=False)
+        note = await DeleteNote.create(writer_id=active.id)
+
+    deleted = await _while_another_transaction_moves_the_row(
+        lambda: notes_by_active_writers.delete({}, note.id),
+        lambda: DeleteNote.where(lambda delete_note: delete_note.id == note.id).update(
+            writer_id=retired.id
+        ),
+    )
+
+    assert isinstance(deleted, Problem) and deleted.status == 404, deleted
+    async with engines.session():
+        assert (await DeleteNote.get(note.id)).writer_id == retired.id
+
+
+# -- a database role with less than every right -----------------------------------------
+
+READER_PASSWORD = "writes-reader"
+
+
+def _role_url(db_url: str, role: str) -> str:
+    parsed = urlparse(db_url)
+    netloc = (
+        f"{quote(role, safe='')}:{quote(READER_PASSWORD, safe='')}@{parsed.hostname}"
+    )
+    if parsed.port:
+        netloc += f":{parsed.port}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+async def _connect_as_reader(db_url: str, role: str, rights: str) -> None:
+    """Create a login role with `rights` on the authors' table and connect it as `reader`."""
+    async with engines.session():
+        schema = (await fetch_one("SELECT current_schema() AS s"))["s"]
+        await execute(
+            f"CREATE ROLE \"{role}\" LOGIN NOSUPERUSER PASSWORD '{READER_PASSWORD}'"
+        )
+        await execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
+        await execute(f'GRANT {rights} ON "writes_author" TO "{role}"')
+    await ferro.connect(_role_url(db_url, role), name="reader")
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_role_that_may_read_and_delete_but_not_update_deletes(
+    db_url, pg_role, framework
+):
+    await _seed(db_url)
+    await _connect_as_reader(db_url, pg_role("deleter"), "SELECT, DELETE")
+    with _client(framework, authors, "/authors", using="reader") as client:
+        deleted = client.delete("/authors/1")
+
+    assert deleted.status_code == 204, deleted.text
+    async with engines.session():
+        assert await Author.select().count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_delete_policy_narrower_than_the_read_policy_is_404_and_keeps_the_row(
+    db_url, pg_role, framework
+):
+    await _seed(db_url)
+    async with engines.session():
+        await execute('ALTER TABLE "writes_author" ENABLE ROW LEVEL SECURITY')
+        for command, using in (("SELECT", "true"), ("UPDATE", "true")):
+            await execute(
+                f'CREATE POLICY "{command.lower()}_all" ON "writes_author" '
+                f"FOR {command} USING ({using})"
+            )
+        await execute(
+            'CREATE POLICY "delete_none" ON "writes_author" FOR DELETE USING (false)'
+        )
+    await _connect_as_reader(db_url, pg_role("narrow"), "SELECT, UPDATE, DELETE")
+    with _client(framework, authors, "/authors", using="reader") as client:
+        refused = client.delete("/authors/1")
+
+    assert _answer(refused) == (404, PROBLEM, _not_found_body("Author", 1))
+    async with engines.session():
+        assert (await Author.get(1)).name == "Ada Lovelace"
 
 
 # -- a create inside the app's own transaction ------------------------------------------

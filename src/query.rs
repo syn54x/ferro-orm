@@ -21,6 +21,19 @@ use std::collections::{HashMap, HashSet};
 /// mutating payload. A leaf carrying a relation `path` here (or a non-empty `joins`
 /// list, checked by the caller) can only be misuse — fail loud rather than silently
 /// drop the traversal filter.
+/// Whether a predicate has a leaf on a relation path. An existence test
+/// correlates its own subquery to the root, so it reads the root's columns.
+fn reads_a_relation_path(node: &QueryNode) -> bool {
+    match node {
+        QueryNode::Leaf { path, .. } => !path.is_empty(),
+        QueryNode::Compound { left, right, .. } => {
+            reads_a_relation_path(left) || reads_a_relation_path(right)
+        }
+        QueryNode::Not { child } => reads_a_relation_path(child),
+        QueryNode::Exists { .. } => false,
+    }
+}
+
 fn reject_non_empty_leaf_path(node: &QueryNode) -> Result<(), String> {
     match node {
         QueryNode::Leaf { column, path, .. } => {
@@ -602,6 +615,22 @@ impl QueryPlan {
             reject_non_empty_leaf_path(node)?;
         }
         Ok(())
+    }
+
+    /// Split the root predicates into those that read only the root's own
+    /// columns and those with a leaf on a relation path: the plan of each,
+    /// for a walker that renders the two in different places.
+    pub fn split_by_relation_path(&self) -> (QueryPlan, QueryPlan) {
+        let (traversing, own): (Vec<_>, Vec<_>) = self
+            .where_clause
+            .iter()
+            .cloned()
+            .partition(reads_a_relation_path);
+        let with = |where_clause| QueryPlan {
+            where_clause,
+            ..self.clone()
+        };
+        (with(own), with(traversing))
     }
 
     /// Assign deterministic aliases and build the ordered JOIN render plan (#270,

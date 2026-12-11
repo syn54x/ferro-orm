@@ -1599,6 +1599,46 @@ class Query(Generic[T]):
             secret_values=compiled.secret_values,
         )
 
+    async def _delete_reading_relations(self) -> int:
+        """Delete the rows the query matches, its relation paths included, in one statement.
+
+        A predicate that reads a relation path becomes an `EXISTS` over the
+        related rows, correlated on the deleted row's own columns, and every
+        other predicate stays on that row: `DELETE FROM post WHERE post.id = ?
+        AND EXISTS (SELECT 1 FROM author WHERE author.id = post.author_id AND
+        ...)`. No row is read and none locked, the count is what the database
+        let it delete, and on Postgres a delete that waits on a row another
+        transaction changes checks the row as that transaction left it. Only
+        the REST resource's delete uses it; `delete()` refuses a relation path.
+
+        Raises:
+            ValueError: The query pages, includes, or runs over a
+                many-to-many relation, which this delete would ignore.
+        """
+        self._refuse_lock("delete()")
+        if (
+            self._limit is not None
+            or self._offset is not None
+            or self._after is not None
+            or self._before is not None
+            or self._includes
+            or self._m2m_context is not None
+        ):
+            raise ValueError(
+                "a delete that reads relation paths deletes every row its "
+                "conditions match; drop the paging, include() or many-to-many "
+                "owner first"
+            )
+        compiled = compile_query(self, "count")
+        route = await self._transaction_or_using()
+        return await delete_filtered(
+            model_identity(self.model_cls),
+            compiled.wire_json,
+            route,
+            secret_values=compiled.secret_values,
+            relation_paths=True,
+        )
+
     @terminal
     async def exists(self: "Query[T]") -> bool:
         """Return whether any row matches.

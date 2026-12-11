@@ -577,7 +577,7 @@ It prints:
 404
 ```
 
-The delete goes through the same scope and `where` as the get, so a row the requester cannot read answers 404 with the not-found body and stays in the database. A client cannot delete, or probe for, a row outside its scope.
+The delete goes through the same scope and `where` as the get, so a row the requester cannot read answers 404 with the not-found body and stays in the database. A client cannot delete, or probe for, a row outside its scope. The route sends one statement that deletes the row by its key when the scope and the `where` still reach it, so a `where` that reads a related model's column serves a delete too, and a database role or row policy that may delete a row but not update it can still delete it.
 
 ### Conflicts
 

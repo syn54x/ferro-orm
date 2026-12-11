@@ -1291,8 +1291,14 @@ class Resource(Generic[R]):
     async def delete(self, context: Mapping[str, Any], pk: Any) -> None:
         """Delete the row whose primary key is `pk`, when the context may reach it.
 
-        The row is deleted through the query `get` reads through, in one
-        transaction, a savepoint inside one already open.
+        One statement, in one transaction, a savepoint inside one already
+        open, deletes the row when the scope and the `where` `get` reads
+        through still reach it. Each is a condition on the deleted row itself,
+        and a `where` that reads a related model's column is a subquery
+        correlated on that row, so it serves a delete too. No other column is
+        read and no row locked, and on Postgres a delete that waits on a row
+        another transaction changes checks the row as that transaction left
+        it.
 
         Args:
             context: The request's values, the dict the router's `context=`
@@ -1315,10 +1321,10 @@ class Resource(Generic[R]):
             await articles.delete({"tenant_id": 7, "user_id": 3}, 1)
             ```
         """
-        reachable = self._reachable_rows(context)
+        reachable = self._reachable_rows(context).where(_field_eq(self._key, pk))
         try:
             async with transaction():
-                deleted = await reachable.where(_field_eq(self._key, pk)).delete()
+                deleted = await reachable._delete_reading_relations()
         except FerroError as error:
             problem = problem_for(error, model=self.model, from_delete=True)
             if problem is None:
