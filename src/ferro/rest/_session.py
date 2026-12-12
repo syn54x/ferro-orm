@@ -78,19 +78,21 @@ async def route_session(served: RouteSession) -> AsyncIterator[None]:
     current = current_session()
     if current is not None:
         if using is not None and using != current.connection_name:
-            elsewhere = (
-                f"but the request's session is on {current.connection_name!r}. "
-                f"Fix it: open the request's session on {using!r} for these "
-                f"routes, with engines.session({using!r}), or drop using= from"
-            )
+            routers = served.sub_route_routers
+            if routers is None:
+                serves = f"This router serves its routes on the connection {using!r}"
+                routers, runs = "the router", "its routes run"
+            else:
+                serves = (
+                    f"This sub-route runs on the connection {using!r}, named "
+                    f"with using= by {routers}"
+                )
+                runs = "this sub-route runs"
             raise ValueError(
-                f"This router serves its routes on the connection {using!r}, "
-                f"{elsewhere} the router so its routes run in the request's session."
-                if served.sub_route_routers is None
-                else f"This sub-route runs on the connection {using!r}, named "
-                f"with using= by {served.sub_route_routers}, {elsewhere} "
-                f"{served.sub_route_routers} so this sub-route runs in the "
-                f"request's session."
+                f"{serves}, but the request's session is on "
+                f"{current.connection_name!r}. Fix it: open the request's session "
+                f"on {using!r} for these routes, with engines.session({using!r}), "
+                f"or drop using= from {routers} so {runs} in the request's session."
             )
         yield
         return

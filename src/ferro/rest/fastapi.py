@@ -589,8 +589,8 @@ async def _in_route(
     """Run a route's answer in the router's session, refusing an unanswered problem.
 
     A sub-route passes its `child` router and its `child_name` in
-    `children=`: it runs on the connection either router names, and the
-    request needs a session when either router requires one.
+    `children=`, from which `served_session` decides the connection it runs
+    on and whether it needs a session.
     """
     try:
         async with route_session(served_session(router, child, child_name)):
