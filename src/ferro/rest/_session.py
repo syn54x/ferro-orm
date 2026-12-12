@@ -2,19 +2,65 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
 
 from ferro.session import current_session, engines
 
 _RECIPE = "https://ferro-orm.x54.sh/guide/row-level-security/#web-framework-middleware"
 
 
+@dataclass(frozen=True)
+class RouteSession:
+    """The connection a route runs on and whether it needs the request's session."""
+
+    using: str | None
+    """The connection, `None` for the default one."""
+    require_session: bool
+    """Whether a request with no current session is refused."""
+    sub_route_routers: str | None = None
+    """For a sub-route, the routers whose `using=` names the connection, as a refusal names them."""
+
+
+def served_session(
+    router: Any, child: Any = None, name: str | None = None
+) -> RouteSession:
+    """Decide the connection and session requirement of a router's route or sub-route.
+
+    A sub-route runs on the connection either router names with `using=`
+    (two that name two connections are refused when the parent router is
+    built), and needs a session when either router has
+    `require_session=True`.
+
+    Args:
+        router: The router serving the route, the parent of a sub-route.
+        child: The child router of a sub-route. Defaults to `None`, the
+            router's own routes.
+        name: The child router's name in `children=`. Defaults to `None`.
+
+    Returns:
+        Where the route runs, and for a sub-route the routers that name it.
+    """
+    if child is None:
+        return RouteSession(router.using, router.require_session)
+    named = [
+        label
+        for label, using in (
+            ("the parent router", router.using),
+            (f"the {name} router", child.using),
+        )
+        if using is not None
+    ]
+    routers = " and ".join(named)
+    return RouteSession(
+        router.using if router.using is not None else child.using,
+        router.require_session or child.require_session,
+        f"both {routers}" if len(named) == 2 else routers,
+    )
+
+
 @asynccontextmanager
-async def route_session(
-    *,
-    using: str | None = None,
-    require_session: bool = False,
-    named_by: str | None = None,
-) -> AsyncIterator[None]:
+async def route_session(served: RouteSession) -> AsyncIterator[None]:
     """Run a route in the current session, or in its own `engines.session(using)` when none is open.
 
     It opens no transaction: a read route reads in whatever the current
@@ -22,41 +68,35 @@ async def route_session(
     never opens one inside another session's transaction.
 
     Args:
-        using: The connection of the session the route opens when none is
-            current. Defaults to `None`, the default connection.
-        require_session: Refuse a request that has no current session.
-            Defaults to `False`.
-        named_by: The children= name of the child router whose `using=`
-            this is, for a sub-route whose own router sets none, so the
-            refusal names that router. Defaults to `None`, the route's own
-            router.
+        served: Where the route runs, from `served_session`.
 
     Raises:
-        RuntimeError: `require_session` is true and no session is current.
-        ValueError: `using` names another connection than the current
-            session's.
+        RuntimeError: The route requires a session and none is current.
+        ValueError: The route's connection is not the current session's.
     """
+    using = served.using
     current = current_session()
     if current is not None:
         if using is not None and using != current.connection_name:
-            serves, router = (
-                ("This router serves its routes", "the router")
-                if named_by is None
-                else (
-                    f"The {named_by} router serves this sub-route",
-                    f"the {named_by} router",
+            routers = served.sub_route_routers
+            if routers is None:
+                serves = f"This router serves its routes on the connection {using!r}"
+                routers, runs = "the router", "its routes run"
+            else:
+                serves = (
+                    f"This sub-route runs on the connection {using!r}, named "
+                    f"with using= by {routers}"
                 )
-            )
+                runs = "this sub-route runs"
             raise ValueError(
-                f"{serves} on the connection {using!r}, "
-                f"but the request's session is on {current.connection_name!r}. "
-                f"Fix it: open the request's session on {using!r} for these "
-                f"routes, with engines.session({using!r}), or drop using= from "
-                f"{router} so its routes run in the request's session."
+                f"{serves}, but the request's session is on "
+                f"{current.connection_name!r}. Fix it: open the request's session "
+                f"on {using!r} for these routes, with engines.session({using!r}), "
+                f"or drop using= from {routers} so {runs} in the request's session."
             )
         yield
         return
-    if require_session:
+    if served.require_session:
         # The fix opens the session on the router's own connection, which `using=` joins.
         opener = "engines.session()" if using is None else f"engines.session({using!r})"
         raise RuntimeError(
