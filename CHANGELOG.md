@@ -1,6 +1,49 @@
 # CHANGELOG
 
 
+## v0.32.0 (2026-12-12)
+
+### Bug Fixes
+
+- A nested read DTO holds None in a non-optional field when Postgres row security hides the related
+  row (#1147) ([#1158](https://github.com/syn54x/ferro-orm/pull/1158),
+  [`5742ef0`](https://github.com/syn54x/ferro-orm/commit/5742ef0a506aef172073e991905524a6586154c0))
+
+- A session opened inside an open transaction is refused with a fix (#870)
+  ([#1145](https://github.com/syn54x/ferro-orm/pull/1145),
+  [`833d1ce`](https://github.com/syn54x/ferro-orm/commit/833d1ceba50e6469a167700198f0ec1b8915a905))
+
+- A sub-route's session rule is copied in four places, and its row-security refusal has no test
+  (#1182) ([#1183](https://github.com/syn54x/ferro-orm/pull/1183),
+  [`8083cd6`](https://github.com/syn54x/ferro-orm/commit/8083cd673333da3b5f197bed5b820f0cc9425faf))
+
+### Chores
+
+- Opt in to the spp review race on every gate
+  ([#1167](https://github.com/syn54x/ferro-orm/pull/1167),
+  [`0b704dc`](https://github.com/syn54x/ferro-orm/commit/0b704dc3878b5be1b9699ca984bbebbfb47f412e))
+
+- Set the spp Self-improvement mode to Full Detail
+  ([#1178](https://github.com/syn54x/ferro-orm/pull/1178),
+  [`fbe477b`](https://github.com/syn54x/ferro-orm/commit/fbe477b2850fe869ef87dee5609294a3f9bdd6da))
+
+### Documentation
+
+- Docs: show each example's generated SQL in a tab beside the code (#1143)
+  ([#1144](https://github.com/syn54x/ferro-orm/pull/1144),
+  [`e306633`](https://github.com/syn54x/ferro-orm/commit/e3066333d187c9f2613b792cfd622fa110c7b1ae))
+
+### Features
+
+- Lock the rows a fetch reads with for_update() inside a transaction (#1073)
+  ([#1146](https://github.com/syn54x/ferro-orm/pull/1146),
+  [`d962e51`](https://github.com/syn54x/ferro-orm/commit/d962e51a9200a24c449983e418b316fd2baab789))
+
+- REST router: serve a model over FastAPI and Litestar from one Resource
+  ([#1148](https://github.com/syn54x/ferro-orm/pull/1148),
+  [`1993ae8`](https://github.com/syn54x/ferro-orm/commit/1993ae868b6c6d8c2f2f2ed495e054d517661862))
+
+
 ## v0.31.0 (2026-12-09)
 
 ### Bug Fixes
