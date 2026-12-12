@@ -133,7 +133,7 @@ class SubrouteClub(Model):
     league_id: int = Field(foreign_key=SubrouteLeague)
 
 
-TeamCard =SubrouteTeam.dtos()["TeamCard"]
+TeamCard = SubrouteTeam.dtos()["TeamCard"]
 PlayerCard = SubroutePlayer.dtos()["PlayerCard"]
 PlayerCreate = SubroutePlayer.dtos()["PlayerCreate"]
 PlayerSigned = SubroutePlayer.dtos()["PlayerSigned"]
