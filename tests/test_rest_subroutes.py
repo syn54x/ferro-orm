@@ -17,6 +17,7 @@ each side's rows under that side's own context.
 """
 
 import logging
+import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, ClassVar
@@ -109,7 +110,30 @@ class SubrouteBadge(Model):
     team_id: int = Field(foreign_key=SubrouteTeam)
 
 
-TeamCard = SubrouteTeam.dtos()["TeamCard"]
+class SubrouteLeague(Model):
+    """A parent model with row security, which SQLite would serve unfiltered."""
+
+    __ferro_table__ = "subroute_league"
+    __ferro_dtos__ = {"LeagueCard": Read(lambda league: (league.id,))}
+    __ferro_rls__: ClassVar = RowSecurity(
+        RowPolicy(column="tenant_id", setting="app.tenant_id")
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    tenant_id: int
+
+    clubs: Relation[list["SubrouteClub"]] = Reverse("league_id")
+
+
+class SubrouteClub(Model):
+    __ferro_table__ = "subroute_club"
+    __ferro_dtos__ = {"ClubCard": Read(lambda club: (club.id, club.league_id))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    league_id: int = Field(foreign_key=SubrouteLeague)
+
+
+TeamCard =SubrouteTeam.dtos()["TeamCard"]
 PlayerCard = SubroutePlayer.dtos()["PlayerCard"]
 PlayerCreate = SubroutePlayer.dtos()["PlayerCreate"]
 PlayerSigned = SubroutePlayer.dtos()["PlayerSigned"]
@@ -764,28 +788,50 @@ async def test_a_sub_route_runs_on_the_connection_either_router_names(
     assert {record.connection for record in statement_records} == {"reports"}
 
 
+# Where using="reports" is set, and the routers the refusal names for it.
+SESSION_ELSEWHERE = {
+    "both": ("reports", "reports", "both the parent router and the players router"),
+    "parent only": ("reports", None, "the parent router"),
+    "child only": (None, "reports", "the players router"),
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
+@pytest.mark.parametrize("placement", list(SESSION_ELSEWHERE))
 @pytest.mark.parametrize("framework", FRAMEWORKS)
-async def test_a_session_elsewhere_is_refused_naming_the_router_that_named_the_connection(
-    db_url, framework
+async def test_a_session_elsewhere_is_refused_naming_a_fix_that_serves_the_sub_route(
+    db_url, framework, placement
 ):
-    """The teams router sets no using=, so the fix names the players router's."""
+    """The refusal names each router whose using= names the connection; dropping it there serves the request."""
+    teams_on, players_on, routers = SESSION_ELSEWHERE[placement]
     await _seed(db_url)
     await ferro.connect(db_url, name="reports")
     refused = _refusals(
         framework,
         error=ValueError,
-        player_router={"using": "reports"},
+        team_router={"using": teams_on},
+        player_router={"using": players_on},
         app=_per_request_session(framework),
     )
     assert refused == [
-        "The players router serves this sub-route on the connection 'reports', "
-        "but the request's session is on 'default'. Fix it: open the request's "
-        "session on 'reports' for these routes, with engines.session('reports'), "
-        "or drop using= from the players router so its routes run in the "
-        "request's session."
+        "This sub-route runs on the connection 'reports', named with using= by "
+        f"{routers}, but the request's session is on 'default'. Fix it: open the "
+        "request's session on 'reports' for these routes, with "
+        "engines.session('reports'), or drop using= from "
+        f"{routers} so this sub-route runs in the request's session."
     ] * len(SUB_ROUTE_REQUESTS), refused
+    fix = re.search(r"drop using= from (.+?) so", refused[0])
+    assert fix is not None, refused[0]
+    with _client(
+        framework,
+        team_router={"using": None if "parent router" in fix[1] else teams_on},
+        player_router={"using": None if "players router" in fix[1] else players_on},
+        app=_per_request_session(framework),
+    ) as client:
+        listed = client.get("/teams/1/players")
+    assert listed.status_code == 200, listed.text
+    assert [card["name"] for card in listed.json()["items"]] == ["Ada", "Bea", "Cy"]
 
 
 # -- refusals when the parent router is built --------------------------------------------
@@ -1117,14 +1163,14 @@ def test_a_child_resource_sqlite_would_serve_unfiltered_stops_the_app(
     assert "SubrouteBadge, which declares row security" in str(error)
 
 
-@pytest.mark.postgres_only
-@pytest.mark.backend_matrix
-@pytest.mark.parametrize("framework", FRAMEWORKS)
-def test_a_child_resource_on_a_sqlite_connection_only_the_child_names_stops_the_app(
-    db_url, framework
-):
-    """The default connection is Postgres; the sub-route runs on the child's SQLite one."""
-    badges = Resource(SubrouteBadge, read=SubrouteBadge.dtos()["BadgeCard"])
+def _refused_on_the_childs_sqlite_connection(
+    db_url: str, framework: str, parent: Resource[Any], name: str, child: Resource[Any]
+) -> BaseException:
+    """What stops an app whose default connection is Postgres, serving only the parent's router.
+
+    The child router names the SQLite connection `"local"`, so the sub-route
+    reads both resources there.
+    """
 
     @asynccontextmanager
     async def lifespan(app: Any):
@@ -1133,17 +1179,17 @@ def test_a_child_resource_on_a_sqlite_connection_only_the_child_names_stops_the_
         yield
 
     if framework == "fastapi":
-        badges_router: Any = FastAPIRouter(badges, prefix="/badges", using="local")
+        child_router: Any = FastAPIRouter(child, prefix=f"/{name}", using="local")
         app: Any = FastAPI(lifespan=lifespan)
         app.include_router(
-            FastAPIRouter(teams, prefix="/teams", children={"badges": badges_router})
+            FastAPIRouter(parent, prefix="/parents", children={name: child_router})
         )
         install(app)
         client: Any = FastAPIClient(app)
     else:
-        badges_router = LitestarRouter(badges, path="/badges", using="local")
+        child_router = LitestarRouter(child, path=f"/{name}", using="local")
         app = Litestar(
-            [LitestarRouter(teams, path="/teams", children={"badges": badges_router})],
+            [LitestarRouter(parent, path="/parents", children={name: child_router})],
             plugins=[FerroPlugin()],
             lifespan=[lifespan],
         )
@@ -1154,12 +1200,47 @@ def test_a_child_resource_on_a_sqlite_connection_only_the_child_names_stops_the_
     error = info.value
     while isinstance(error, BaseExceptionGroup):
         error = error.exceptions[0]
+    return error
+
+
+def _serves_every_row_on_sqlite(model: str) -> str:
+    """The start of the refusal of a row-secured resource served on SQLite."""
+    return (
+        f"Resource({model}) serves {model}, which declares row security, on "
+        f"SQLite, which does not apply row security, so it would answer every "
+        f"{model} row. Fix it: declare scope= on the resource"
+    )
+
+
+@pytest.mark.postgres_only
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_child_resource_on_a_sqlite_connection_only_the_child_names_stops_the_app(
+    db_url, framework
+):
+    """The default connection is Postgres; the sub-route runs on the child's SQLite one."""
+    badges = Resource(SubrouteBadge, read=SubrouteBadge.dtos()["BadgeCard"])
+    error = _refused_on_the_childs_sqlite_connection(
+        db_url, framework, teams, "badges", badges
+    )
     assert isinstance(error, TypeError), repr(error)
-    assert str(error).startswith(
-        "Resource(SubrouteBadge) serves SubrouteBadge, which declares row "
-        "security, on SQLite, which does not apply row security, so it would "
-        "answer every SubrouteBadge row. Fix it: declare scope= on the resource"
-    ), error
+    assert str(error).startswith(_serves_every_row_on_sqlite("SubrouteBadge")), error
+
+
+@pytest.mark.postgres_only
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_parent_resource_on_a_sqlite_connection_only_the_child_names_stops_the_app(
+    db_url, framework
+):
+    """The sub-route fetches the league on the clubs router's SQLite connection, where no row policy hides it."""
+    leagues = Resource(SubrouteLeague, read=SubrouteLeague.dtos()["LeagueCard"])
+    clubs = Resource(SubrouteClub, read=SubrouteClub.dtos()["ClubCard"])
+    error = _refused_on_the_childs_sqlite_connection(
+        db_url, framework, leagues, "clubs", clubs
+    )
+    assert isinstance(error, TypeError), repr(error)
+    assert str(error).startswith(_serves_every_row_on_sqlite("SubrouteLeague")), error
 
 
 # -- the resource's own fixed= -------------------------------------------------------------
