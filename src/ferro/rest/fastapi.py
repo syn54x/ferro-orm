@@ -65,7 +65,7 @@ from ferro.rest._openapi import (
 from ferro.rest._membership import add_member, remove_member
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
-from ferro.rest._session import route_session
+from ferro.rest._session import route_session, served_session
 from ferro.rest._signature import argument_names, with_parameters
 from ferro.rest.resource import (
     CHILD_CONTEXT_ARGUMENT,
@@ -78,7 +78,6 @@ from ferro.rest.resource import (
     page_options,
     refuse_filters_read_elsewhere,
     sub_route_column,
-    sub_route_using,
 )
 
 
@@ -470,8 +469,8 @@ def install(app: FastAPI) -> None:
             for router in _served_routers(app):
                 router.resource._refuse_unfiltered_on(router.using)
                 # A sub-route reads both resources on the connection either router names.
-                for child in router.children.values():
-                    using = sub_route_using(router.using, child)
+                for name, child in router.children.items():
+                    using = served_session(router, child, name).using
                     router.resource._refuse_unfiltered_on(using)
                     child.resource._refuse_unfiltered_on(using)
             served.append(True)
@@ -594,15 +593,7 @@ async def _in_route(
     request needs a session when either router requires one.
     """
     try:
-        async with route_session(
-            using=router.using
-            if child is None
-            else sub_route_using(router.using, child),
-            # A refusal names the router whose using= the sub-route runs on.
-            named_by=child_name if router.using is None else None,
-            require_session=router.require_session
-            or (child is not None and child.require_session),
-        ):
+        async with route_session(served_session(router, child, child_name)):
             return await answer()
     except Problem as problem:
         if Problem not in request.app.exception_handlers:

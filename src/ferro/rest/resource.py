@@ -256,20 +256,6 @@ def member_parameter(child: "Resource[Any]") -> str:
     return f"{_snake(child.model.__name__)}_{child.model.__ferro_pk__}"
 
 
-def sub_route_using(using: str | None, child: Any) -> str | None:
-    """Return the connection a sub-route runs on: the one either router names.
-
-    Args:
-        using: The parent router's `using=`.
-        child: The child router, whose `using=` is read when the parent's is
-            unset.
-
-    Returns:
-        The connection name, `None` for the default one.
-    """
-    return child.using if using is None else using
-
-
 def sub_route_column(
     router: type, parent: "Resource[Any]", name: str, child: Any, *, using: str | None
 ) -> str | None:
@@ -281,16 +267,18 @@ def sub_route_column(
         name: The entry's name, a reverse or many-to-many relation of the
             parent's model.
         child: The entry's value, a router of the same class.
-        using: The parent router's `using=`, which the child router's must
-            equal, since one sub-route request runs in one session.
+        using: The parent router's `using=`. When both routers name a
+            connection, the child router's `using=` must equal it, since one
+            sub-route request runs in one session; a router with no `using=`
+            names none, and the sub-route runs on the other's.
 
     Returns:
         The column of the child's model that points back at the parent, or
             `None` for a many-to-many relation, whose membership is served.
 
     Raises:
-        TypeError: `child` is not a `router`; the two routers' `using=`
-            differ; `name` is not a reverse or
+        TypeError: `child` is not a `router`; both routers name a
+            connection with using= and the two differ; `name` is not a reverse or
             many-to-many relation of the parent's model, naming its reverse
             and many-to-many relations and the declaration to add; the child
             router serves another model than the relation's; the child's
