@@ -286,7 +286,12 @@ def sub_route_column(
             router serves another model than the relation's; the child's
             resource fills the key column through `scope=` or
             `server_values=`; the child serves `create` with a write DTO that
-            lists the key column; or,
+            lists the key column, naming `within=` too when the parent hides
+            rows and the child has no parent rule for the key; the parent
+            hides rows with `scope=`, `where=` or `within=`, the child has no
+            parent rule for the key, and its update DTO, or a write DTO it
+            does not serve `create` from, lists the key column, so a client
+            could set it to a parent the parent resource hides; or,
             for a many-to-many relation whose membership writes are served,
             the parent's primary key has the name of the member's path
             parameter. Each names its fix.
@@ -376,12 +381,38 @@ def sub_route_column(
         f"the {name} sub-route fills it from the path key {model.__ferro_pk__!r}",
         f"{name!r} out of children=",
     )
-    create = child.resource.create_dto
+    hides = [
+        option
+        for option, given in (
+            ("scope=", parent.scope),
+            ("where=", parent.where is not None),
+            ("within=", parent.within),
+        )
+        if given
+    ]
+    unchecked = bool(hides) and column not in child.resource.within
+    declare = (
+        f"within={{{column!r}: <the {model.__name__} resource>}} on "
+        f"Resource({served.__name__})"
+    )
+    create, update = child.resource.create_dto, child.resource.update_dto
     if "create" in child.resource.routes and create is not None:
         # The path's key is one more server-filled column of the child's create.
         Resource._refuse_server_filled(
-            create, {column: model.__ferro_pk__}, from_path=name
+            create,
+            {column: model.__ferro_pk__},
+            from_path=name,
+            declare=declare if unchecked else None,
         )
+    for dto in (create, update) if unchecked else ():
+        if dto is not None and column in dto.dto_columns:
+            raise TypeError(
+                f"{where}: {dto.__name__} lists {column}, so a client could set "
+                f"it to a {model.__name__} the parent resource hides with its "
+                f"{_joined(hides)}, and Resource({served.__name__}) declares no "
+                f"parent rule for {column}. Fix it: declare {declare}, or leave "
+                f"{column} out of {dto.__name__}."
+            )
     return column
 
 
@@ -893,6 +924,7 @@ class Resource(Generic[R]):
         server_filled: Mapping[str, str],
         *,
         from_path: str | None = None,
+        declare: str | None = None,
     ) -> None:
         """Refuse a write or update DTO that lists a column the server fills.
 
@@ -908,6 +940,10 @@ class Resource(Generic[R]):
             from_path: The `children=` entry whose sub-route fills the
                 columns from its path, as `"players"`. Defaults to `None`:
                 the request context fills them.
+            declare: The parent rule leaving `from_path` out of `children=`
+                needs beside it, as `within={'team_id': <the Team resource>}
+                on Resource(Player)`, when the parent resource hides rows the
+                child does not check. Defaults to `None`: none is needed.
 
         Raises:
             TypeError: `dto` lists a column of `server_filled`, naming the
@@ -918,11 +954,13 @@ class Resource(Generic[R]):
                 continue
             key, name = server_filled[column], dto.__name__
             if from_path is not None:
+                # Without the entry, the child's own create still takes the key.
+                rule = "" if declare is None else f" and declare {declare}"
                 raise TypeError(
                     f"{name} lists {column}, which the {from_path} sub-route "
                     f"fills from the path key {key!r}, so a client could set "
                     f"it. Fix it: leave {column} out of {name}, or leave "
-                    f"{from_path!r} out of children=."
+                    f"{from_path!r} out of children={rule}."
                 )
             raise TypeError(
                 f"{name} lists {column}, which the resource fills from the "

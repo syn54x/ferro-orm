@@ -737,7 +737,11 @@ class FastAPIRouter(APIRouter):
                 or many-to-many relation of the model, serves another model
                 than the relation's, fills the relation's key column through its
                 resource's `scope=` or `server_values=`, serves `create`
-                with a write DTO that lists that column, or is a
+                with a write DTO that lists that column, lists that column in
+                its update DTO or in a write DTO it does not serve `create`
+                from while this resource hides rows with `scope=`, `where=`
+                or `within=` and its resource declares no `within=` for the
+                column, or is a
                 many-to-many relation whose member path parameter has the
                 name of this model's primary key; each names its fix. On a
                 request, the session runs on SQLite and the resource's model,
