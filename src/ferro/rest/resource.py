@@ -12,7 +12,7 @@ from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
 from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotExist
 from ferro.model_input import _ModelBody, _ModelBodyMeta
-from ferro.models import Model, _field_eq, transaction
+from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
 from ferro.query.nodes import ExistsTest, Predicate, QueryNode, _row_name, _snake
 from ferro.query.wire import QueryJoin, QueryJoinHop, resolve_join_hops
@@ -1086,7 +1086,7 @@ class Resource(Generic[R]):
         limit: int = 50,
         after: str | None = None,
         fixed: Mapping[str, Any] | None = None,
-        member_of: tuple[type[Model], str, Any] | None = None,
+        member_of: tuple["Resource[Any]", str, Any] | None = None,
     ) -> Page[R]:
         """Answer one page of rows, in the order `sort` asks for.
 
@@ -1109,13 +1109,17 @@ class Resource(Generic[R]):
                 rule and `filters`, as `{"team_id": 3}` for one team's players. The
                 column need not be one `filters=` lists. Defaults to
                 `None`, none.
-            member_of: A model, the name of one of its many-to-many
-                relations whose target is this resource's model, and a key
-                of that model, as `(Tournament, "players", 5)` for the
-                players linked to tournament 5. Only rows linked to that row
-                through that relation are paged, on top of the scope, the
-                `where`, `filters` and `fixed`, each once. Defaults to
-                `None`, every row.
+            member_of: The resource that serves the parent rows, the name
+                of a many-to-many relation of its model whose target is this
+                resource's model, and a parent's key, as
+                `(tournaments, "players", 5)` for the players linked to
+                tournament 5. The parent is read first through its resource
+                under `context`, so one that resource hides or that does not
+                exist answers its not-found problem (404) before any member
+                is read. Only rows linked to the parent through that
+                relation are paged, on top of the scope, the `where`,
+                `filters` and `fixed`, each once. Defaults to `None`, every
+                row.
 
         Returns:
             The page's rows, and the cursor of the next page, or `None` on
@@ -1126,16 +1130,21 @@ class Resource(Generic[R]):
                 value, or `None`, for a key the resource reads.
             TypeError: The session runs on SQLite and the model, or one the
                 read DTO nests, declares row security the resource does not
-                scope; it names the fixes. Or `member_of` names a relation
-                that is not a many-to-many relation of its model, or one
+                scope; it names the fixes. Or `member_of` starts with a
+                model or anything else that is not a `Resource`, naming the
+                resource form; or it names a relation that is not a
+                many-to-many relation of the parent resource's model, or one
                 whose target is not this resource's model, naming that
-                model's many-to-many relations and their targets.
+                model's many-to-many relations and their targets. Each is
+                raised before any statement is sent.
             Problem: The unknown-query-parameter problem (422), for a
                 `filters` name `filters=` does not list; the invalid-sort
                 problem (422), for a `sort` this list does not sort by; or
                 the invalid-cursor problem (422), for an `after` this list
                 did not give out under `sort`. Each is raised before any
-                statement is sent.
+                statement is sent. Or the not-found problem (404), for a
+                `member_of` parent its resource does not answer under
+                `context`, hidden or missing alike.
 
         Examples:
             ```python {test=run prelude=reference}
@@ -1150,20 +1159,55 @@ class Resource(Generic[R]):
             assert rest.next_cursor is None
             ```
         """
+        return await self._page(
+            context,
+            sort=sort,
+            filters=filters,
+            limit=limit,
+            after=after,
+            fixed=fixed,
+            member_of=member_of,
+            read_parent=True,
+        )
+
+    async def _page(
+        self,
+        context: Mapping[str, Any],
+        *,
+        sort: str | None = None,
+        filters: Mapping[str, Any] | None = None,
+        limit: int = 50,
+        after: str | None = None,
+        fixed: Mapping[str, Any] | None = None,
+        member_of: tuple["Resource[Any]", str, Any] | None = None,
+        read_parent: bool,
+    ) -> Page[R]:
+        """`page`, reading a `member_of` parent first only when `read_parent` is set.
+
+        A membership sub-route has already read the parent under its own
+        router's context, which may hold other keys than `context`, so it
+        passes `read_parent=False`.
+        """
         reachable = self._reachable_rows(context)
         for column, value in (fixed or {}).items():
             reachable = reachable.where(_field_eq(column, value))
         if member_of is not None:
-            owner, relation, owner_pk = member_of
-            linked = members_descriptor(
-                f"Resource({self.model.__name__}).page(member_of=...)",
-                self.model,
-                owner,
-                relation,
-            )
+            parent, relation, parent_pk = member_of
+            where = f"Resource({self.model.__name__}).page(member_of=...)"
+            if not isinstance(parent, Resource):
+                model = getattr(parent, "__name__", None)
+                served = model or "the parent rows"
+                raise TypeError(
+                    f"{where}: the first item is {model or repr(parent)}, and "
+                    f"member_of= takes the Resource that serves the parent rows, "
+                    f"so the parent is read under its scope. Fix it: pass the "
+                    f"Resource that serves {served} in its place, as "
+                    f"member_of=(<resource>, {relation!r}, {parent_pk!r})."
+                )
+            linked = members_descriptor(where, self.model, parent.model, relation)
             # The relation's join table, joined to the rows the page reads.
             reachable = reachable._m2m(
-                linked.join_table, linked.source_col, linked.target_col, owner_pk
+                linked.join_table, linked.source_col, linked.target_col, parent_pk
             )
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(
@@ -1186,6 +1230,9 @@ class Resource(Generic[R]):
             )
         if after is not None:
             query = query.after(decode_page_cursor(after, sort=order, reader=self.read))
+        if member_of is not None and read_parent:
+            # A parent the resource hides answers 404, as a missing one does.
+            await member_of[0].get(context, member_of[2])
         # One row past the page says whether a next page exists.
         rows = await query.limit(limit + 1).all()
         items = rows[:limit]
