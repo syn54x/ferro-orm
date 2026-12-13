@@ -1,0 +1,290 @@
+"""A write under a parent rule: a team the teams resource hides answers as a team that does not exist.
+
+```python
+teams = Resource(Team, read=TeamCard, scope={"league_id": "league_id"})
+players = Resource(Player, read=PlayerCard, create=PlayerIn, update=PlayerPatch, within={"team_id": teams})
+# POST /players {"name": "Ada", "team_id": 2}   team 2 hidden: 409, the body of team 99
+```
+
+A create or an update checks the new parent of every `within=` key it sets
+through the parent's resource, under the same request context, before the
+save. A null key passes: a free agent has no parent to check.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated, Any
+
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient as FastAPIClient
+from litestar import Litestar
+from litestar import patch as litestar_patch
+from litestar import post as litestar_post
+from litestar.di import NamedDependency, Provide
+from litestar.params import Parameter
+from litestar.testing import TestClient as LitestarClient
+
+from ferro import Field, Model, Read, Update, Write, connect, engines
+from ferro.rest import Resource
+from ferro.rest.fastapi import FastAPIRouter, install
+from ferro.rest.litestar import FerroPlugin, LitestarRouter
+
+pytestmark = [
+    pytest.mark.backend_matrix,
+    pytest.mark.filterwarnings("ignore:Core Pydantic V1 functionality"),
+]
+
+FRAMEWORKS = ["fastapi", "litestar"]
+PROBLEM = "application/problem+json"
+
+
+class Club(Model):
+    __ferro_table__ = "pw_club"
+    __ferro_dtos__ = {"ClubCard": Read(lambda pw_club: (pw_club.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    is_public: bool
+
+
+class Team(Model):
+    __ferro_table__ = "pw_team"
+    __ferro_dtos__ = {"TeamCard": Read(lambda pw_team: (pw_team.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    league_id: int
+    club_id: int = Field(foreign_key=Club)
+
+
+class Player(Model):
+    __ferro_table__ = "pw_player"
+    __ferro_dtos__ = {
+        "PlayerCard": Read(
+            lambda pw_player: (pw_player.id, pw_player.name, pw_player.team_id)
+        ),
+        "PlayerIn": Write(lambda pw_player: (pw_player.name, pw_player.team_id)),
+        "PlayerNamed": Write(lambda pw_player: (pw_player.name,)),
+        "PlayerPatch": Update(lambda pw_player: (pw_player.name, pw_player.team_id)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    team_id: int | None = Field(default=None, foreign_key=Team)
+
+
+_players = Player.dtos()
+clubs = Resource(
+    Club,
+    read=Club.dtos()["ClubCard"],
+    where=lambda pw_club: pw_club.is_public == True,  # noqa: E712
+)
+teams = Resource(
+    Team,
+    read=Team.dtos()["TeamCard"],
+    scope={"league_id": "league_id"},
+    within={"club_id": clubs},
+)
+players = Resource(
+    Player,
+    read=_players["PlayerCard"],
+    create=_players["PlayerIn"],
+    update=_players["PlayerPatch"],
+    within={"team_id": teams},
+)
+# The same players for a hand-written route, whose team the route fixes.
+fixed_players = Resource(
+    Player,
+    read=_players["PlayerCard"],
+    create=_players["PlayerNamed"],
+    update=_players["PlayerPatch"],
+    within={"team_id": teams},
+)
+
+MISSING_TEAM = {
+    "type": "https://ferro-orm.x54.sh/reference/problems/conflict/",
+    "title": "Conflict",
+    "status": 409,
+    "detail": "The team_id names a Team that does not exist.",
+    "field": "team_id",
+}
+CONFLICT = (409, PROBLEM, MISSING_TEAM)
+
+
+async def _seed(db_url: str) -> None:
+    """Team 1 in league 1 under a public club, 2 in league 2, 3 in league 1 under a private club, 4 as 1."""
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await Club.bulk_create(
+            [Club(id=1, is_public=True), Club(id=2, is_public=False)]
+        )
+        await Team.bulk_create(
+            [
+                Team(id=1, league_id=1, club_id=1),
+                Team(id=2, league_id=2, club_id=1),
+                Team(id=3, league_id=1, club_id=2),
+                Team(id=4, league_id=1, club_id=1),
+            ]
+        )
+        await Player(id=9, name="Nine", team_id=1).save()
+
+
+def _answer(response: Any) -> tuple[int, str, Any]:
+    kind = response.headers.get("content-type", "").split(";")[0]
+    return (response.status_code, kind, response.json() if response.content else None)
+
+
+def _writes_to_players(records: list[Any]) -> list[str]:
+    return [
+        record.sql
+        for record in records
+        if record.sql.startswith(('INSERT INTO "pw_player"', 'UPDATE "pw_player"'))
+    ]
+
+
+async def league_context() -> dict[str, Any]:
+    return {"league_id": 1}
+
+
+def _fastapi() -> FastAPI:
+    app = FastAPI()
+    app.include_router(
+        FastAPIRouter(players, prefix="/players", context=league_context)
+    )
+
+    @app.post("/fixed/{n}", status_code=201)
+    async def fix_team(n: int, ctx: dict = Depends(league_context)) -> dict:
+        async with engines.session():
+            made = await fixed_players.create(ctx, {"name": "Cy"}, fixed={"team_id": n})
+            return made.model_dump()
+
+    @app.patch("/moved/{n}")
+    async def move(n: int, ctx: dict = Depends(league_context)) -> dict:
+        async with engines.session():
+            moved = await fixed_players.update(ctx, 9, {"team_id": n})
+            return moved.model_dump()
+
+    install(app)
+    return app
+
+
+def _litestar() -> Litestar:
+    context = {"ctx": Provide(league_context)}
+
+    @litestar_post("/fixed/{n:int}", dependencies=context)
+    async def fix_team(
+        n: Annotated[int, Parameter()], ctx: NamedDependency[dict[str, Any]]
+    ) -> dict[str, Any]:
+        async with engines.session():
+            made = await fixed_players.create(ctx, {"name": "Cy"}, fixed={"team_id": n})
+            return made.model_dump()
+
+    @litestar_patch("/moved/{n:int}", dependencies=context)
+    async def move(
+        n: Annotated[int, Parameter()], ctx: NamedDependency[dict[str, Any]]
+    ) -> dict[str, Any]:
+        async with engines.session():
+            moved = await fixed_players.update(ctx, 9, {"team_id": n})
+            return moved.model_dump()
+
+    return Litestar(
+        [
+            LitestarRouter(players, path="/players", context=league_context),
+            fix_team,
+            move,
+        ],
+        plugins=[FerroPlugin()],
+    )
+
+
+@contextmanager
+def _client(framework: str) -> Iterator[Any]:
+    if framework == "fastapi":
+        with FastAPIClient(_fastapi(), raise_server_exceptions=False) as client:
+            yield client
+    else:
+        with LitestarClient(app=_litestar()) as client:
+            yield client
+
+
+async def _stored() -> dict[str, int | None]:
+    async with engines.session():
+        return {p.name: p.team_id for p in await Player.select().all()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_create_under_a_hidden_team_answers_as_a_missing_team_and_sends_no_insert(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    answers = []
+    with _client(framework) as client:
+        for team in (1, 2, 3, 99, None):
+            statement_records.clear()
+            posted = client.post("/players", json={"name": f"P{team}", "team_id": team})
+            answers.append((team, _answer(posted), _writes_to_players(statement_records)))
+    assert [(team, answer[0]) for team, answer, _ in answers] == [
+        (1, 201),
+        (2, 409),
+        (3, 409),
+        (99, 409),
+        (None, 201),
+    ]
+    for team, answer, sent in answers:
+        if team in (2, 3, 99):
+            assert answer == CONFLICT
+        if team in (2, 3):
+            assert sent == []
+    assert await _stored() == {"Nine": 1, "P1": 1, "PNone": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_an_update_onto_a_hidden_team_answers_as_a_missing_team_and_sends_no_update(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    answers = []
+    with _client(framework) as client:
+        for team in (2, 3, 99, 4, None):
+            statement_records.clear()
+            patched = client.patch("/players/9", json={"team_id": team})
+            answers.append((team, _answer(patched), _writes_to_players(statement_records)))
+            if team == 3:
+                assert await _stored() == {"Nine": 1}
+    assert [(team, answer[0]) for team, answer, _ in answers] == [
+        (2, 409),
+        (3, 409),
+        (99, 409),
+        (4, 200),
+        (None, 200),
+    ]
+    for team, answer, sent in answers:
+        if team in (2, 3, 99):
+            assert answer == CONFLICT
+        if team in (2, 3):
+            assert sent == []
+    assert answers[3][1][2] == {"id": 9, "name": "Nine", "team_id": 4}
+    assert answers[4][1][2] == {"id": 9, "name": "Nine", "team_id": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_hand_written_route_is_refused_a_hidden_team_as_a_missing_one(
+    db_url, framework, statement_records
+):
+    await _seed(db_url)
+    answers = []
+    with _client(framework) as client:
+        for team in (2, 99):
+            for send in (client.post, client.patch):
+                statement_records.clear()
+                path = f"/fixed/{team}" if send == client.post else f"/moved/{team}"
+                answers.append(
+                    (team, _answer(send(path)), _writes_to_players(statement_records))
+                )
+    for team, answer, sent in answers:
+        assert answer == CONFLICT
+        if team == 2:
+            assert sent == []
+    assert await _stored() == {"Nine": 1}

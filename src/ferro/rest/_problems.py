@@ -117,6 +117,15 @@ class Problem(Exception):
         return body
 
 
+def dangling_key(field: str, target: type[Any]) -> Problem:
+    """The conflict problem of a key `field` naming a `target` row the caller cannot reach or that does not exist."""
+    return _conflict(
+        f"The {field} names {_article(target.__name__)} {target.__name__} "
+        "that does not exist.",
+        field,
+    )
+
+
 def problem_for(
     error: Exception,
     *,
@@ -193,11 +202,7 @@ def problem_for(
         target = None if model is None or found is None else _key_target(model, found)
         if found is None or target is None:
             return _conflict(NO_REFERENCE)
-        return _conflict(
-            f"The {found} names {_article(target.__name__)} {target.__name__} "
-            "that does not exist.",
-            found,
-        )
+        return dangling_key(found, target)
     if isinstance(error, CheckViolationError):
         found = None if model is None else _check_field(error, model)
         if found is None:
