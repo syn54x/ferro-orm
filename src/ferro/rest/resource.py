@@ -14,7 +14,8 @@ from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotE
 from ferro.model_input import _ModelBody, _ModelBodyMeta
 from ferro.models import Model, _field_eq, transaction
 from ferro.query.builder import Query
-from ferro.query.nodes import Predicate, _row_name, _snake
+from ferro.query.nodes import ExistsTest, Predicate, QueryNode, _row_name, _snake
+from ferro.query.wire import QueryJoin, QueryJoinHop, resolve_join_hops
 from ferro.reader import ModelReader
 from ferro.relations import _key_columns_to, _resolve_target, reverse_line
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
@@ -618,6 +619,92 @@ def _refuse_read(model: type, read: Any) -> None:
         )
 
 
+def _within_parents(
+    model: type[Any], within: Mapping[str, Any] | None
+) -> dict[str, "Resource[Any]"]:
+    """The parent rules' column-to-resource mapping, refusing a key or a parent that cannot be one."""
+    within = dict(within or {})
+    keys = [
+        name
+        for name, options in getattr(model, "__ferro_fields__", {}).items()
+        if options.foreign_key is not None
+    ]
+    instead = (
+        f"key it by one of {model.__name__}'s foreign-key columns instead: "
+        f"{_joined(keys)}."
+        if keys
+        else f"{model.__name__} has no foreign-key column, so declare one with "
+        f"Field(foreign_key=<the parent model>), or leave within= out."
+    )
+    for column, parent in within.items():
+        shown = (
+            f"Resource({parent.model.__name__})"
+            if isinstance(parent, Resource)
+            else getattr(parent, "__name__", repr(parent))
+        )
+        where = f"Resource({model.__name__}, within={{{column!r}: {shown}}})"
+        if column not in model.model_fields:
+            raise TypeError(
+                f"{where} names {column}, which is not a column of "
+                f"{model.__name__}. Fix it: {instead}"
+            )
+        if column not in keys:
+            raise TypeError(
+                f"{where} names {column}, which is not a foreign key of "
+                f"{model.__name__}. Fix it: {instead}"
+            )
+        target = _key_target(model, column)
+        target_name = (
+            target.__name__
+            if target is not None
+            else str(model.__ferro_fields__[column].foreign_key)
+        )
+        if not isinstance(parent, Resource):
+            raise TypeError(
+                f"{where} maps {column} to {shown}, which is not a Resource. Fix "
+                f"it: map {column} to the resource that serves {target_name}, as "
+                f"within={{{column!r}: Resource({target_name}, read=...)}}."
+            )
+        if parent.model is not target:
+            raise TypeError(
+                f"{where}: {column} points at {target_name}, and the resource "
+                f"given serves "
+                f"{parent.model.__name__}. Fix it: map {column} to a resource "
+                f"of {target_name}."
+            )
+    return within
+
+
+def _parent_rule(
+    model: type[Any], column: str, parent: "Resource[Any]", context: Mapping[str, Any]
+) -> Predicate[Any]:
+    """The parent rule of one `within=` entry: `column` is null, or the parent resource reaches its row.
+
+    The parent's reachable conditions (its scope, its `where` and its own
+    parent rules) render inside one existence test correlated on the parent's
+    primary key, so a parent `where` over a reverse relation keeps its
+    meaning and the rule needs no index of its own.
+    """
+    parents = parent._reachable_rows(context)
+    hop = QueryJoinHop(
+        relation=column,
+        from_column=column,
+        to_table=parent.model.__ferro_table__,
+        to_column=parent.model.__ferro_pk__,
+        target=parent.model,
+    )
+    joins = tuple(
+        QueryJoin(join_type="inner", path=resolve_join_hops(parent.model, path))
+        for path in parents._joins
+    )
+    reached = QueryNode(
+        exists=ExistsTest(
+            hops=(hop,), where=tuple(parents.where_clause), joins=joins, owner=model
+        )
+    )
+    return lambda row: (getattr(row, column) == None) | reached  # noqa: E711
+
+
 class Resource(Generic[R]):
     """How one model is served over HTTP: its DTOs, the rows it reaches and its routes.
 
@@ -630,7 +717,7 @@ class Resource(Generic[R]):
     [`update`][ferro.rest.Resource.update] and
     [`delete`][ferro.rest.Resource.delete] the way the router does, and
     [`count`][ferro.rest.Resource.count]. Each reaches only the rows its
-    `scope` and `where` reach. The
+    `scope`, `where` and `within` reach. The
     [REST router guide](../guide/rest-router.md) shows a whole app.
 
     Examples:
@@ -657,8 +744,10 @@ class Resource(Generic[R]):
     """Each column every row the resource reads must match, mapped to the context key holding its value; empty when none."""
     where: Predicate[Any] | None
     """The lambda predicate every row the resource reads must meet, or `None`."""
+    within: dict[str, "Resource[Any]"]
+    """Each foreign-key column mapped to the resource that must reach the row it names, its parent rule; empty when none."""
     context_keys: frozenset[str]
-    """The keys of the request context the resource reads: the scope's and the server values'."""
+    """The keys of the request context the resource reads: the scope's, the server values' and every `within` parent's."""
     create_dto: type[_ModelBody[Any]] | None
     """The write DTO a created row is built from, or `None` for a resource that creates none."""
     update_dto: type[_ModelBody[Any]] | None
@@ -680,6 +769,7 @@ class Resource(Generic[R]):
         scope: Mapping[str, str] | None = None,
         server_values: Mapping[str, str] | None = None,
         where: Predicate[Any] | None = None,
+        within: Mapping[str, "Resource[Any]"] | None = None,
         routes: Collection[str] | None = None,
     ) -> None:
         """Describe how a model is served.
@@ -722,6 +812,15 @@ class Resource(Generic[R]):
                 combined with the scope by `AND`, as
                 `lambda article: article.is_draft == False`. Defaults to
                 `None`.
+            within: A mapping from a foreign-key column of the model to the
+                resource of the model it points at, its parent rule, as
+                `{"team_id": teams}`: every row the resource reads has a
+                parent that resource reaches under the same request context,
+                through its scope, its `where` and its own `within`, or a
+                null key. A hidden parent's rows answer as rows that do not
+                exist. The model needs no relation for the column, and the
+                resource reads the parents' context keys too. Defaults to
+                `None`, no parent rule.
             routes: The names of the routes a router serves, from `"page"`,
                 `"get"`, `"create"`, `"update"` and `"delete"`. Defaults to
                 `None`: `page` and `get`, `create` when `create` is given,
@@ -742,7 +841,12 @@ class Resource(Generic[R]):
                 fills; `create` or `update` lists a column `scope` or
                 `server_values` fills; `routes` names a route that is not
                 one of the five, or `"create"` without `create`, or
-                `"update"` without `update`.
+                `"update"` without `update`. Or `within` names a column the
+                model does not have, or one that is not a foreign key, naming
+                the model's foreign-key columns; maps a column to a resource
+                of a model other than the one its `foreign_key=` names, naming
+                both; or maps it to something that is not a `Resource`,
+                naming the resource form.
         """
         _refuse_read(model, read)
         self.scope = _scope_columns(model, scope)
@@ -759,8 +863,17 @@ class Resource(Generic[R]):
         self.create_dto = create
         self.update_dto = update
         self.where = where
+        self.within = _within_parents(model, within)
         self.context_keys = frozenset(
-            [*self.scope.values(), *self.server_values.values()]
+            [
+                *self.scope.values(),
+                *self.server_values.values(),
+                *(
+                    key
+                    for parent in self.within.values()
+                    for key in parent.context_keys
+                ),
+            ]
         )
         self.model = model
         self.read = read
@@ -865,6 +978,8 @@ class Resource(Generic[R]):
         """
         if connection_backend(using) != "sqlite":
             return
+        for parent in self.within.values():
+            parent._refuse_unfiltered_on(using)
         model = self.model.__name__
         if self.model.__ferro_rls__ is not None and not self.scope:
             raise TypeError(
@@ -888,7 +1003,7 @@ class Resource(Generic[R]):
                 )
 
     def _reachable_rows(self, context: Mapping[str, Any]) -> Query[Any]:
-        """The query of the rows a context may reach, under the scope and the `where`.
+        """The query of the rows a context may reach, under the scope, the `where` and the parent rule.
 
         Every method starts its statements from it, chaining a condition or
         a terminal (`all`, `first`, `count`, `exists`, `for_update`,
@@ -899,14 +1014,16 @@ class Resource(Generic[R]):
             context: The request's values.
 
         Returns:
-            A query of the model's rows, filtered by the scope's columns and
-                the `where`; nothing runs until a terminal is awaited.
+            A query of the model's rows, filtered by the scope's columns, the
+                `where` and each `within` parent's reachable rows; nothing
+                runs until a terminal is awaited.
 
         Raises:
             ValueError: `context` has no value, or `None`, for a key the
-                resource reads, its scope's or its server values'.
+                resource reads, its scope's, its server values' or a parent's.
             TypeError: The current session runs on SQLite, which does not
-                apply the row security the model or a nested one declares.
+                apply the row security the model, a nested one or a parent's
+                declares.
         """
         for key in sorted(self.context_keys):
             if context.get(key) is None:
@@ -924,6 +1041,8 @@ class Resource(Generic[R]):
         self._refuse_unfiltered_on(None if session is None else session.connection_name)
         if self.where is not None:
             query = query.where(self.where)
+        for column, parent in self.within.items():
+            query = query.where(_parent_rule(self.model, column, parent, context))
         return query
 
     def _invalid_sort(self, detail: str) -> Problem:
@@ -985,8 +1104,8 @@ class Resource(Generic[R]):
             after: The page cursor a previous page gave as `next_cursor`,
                 under the same `sort`. Defaults to `None`, the first page.
             fixed: A mapping from a column of the model to the value every
-                row must hold, on top of the scope, the `where` and
-                `filters`, as `{"team_id": 3}` for one team's players. The
+                row must hold, on top of the scope, the `where`, the parent
+                rule and `filters`, as `{"team_id": 3}` for one team's players. The
                 column need not be one `filters=` lists. Defaults to
                 `None`, none.
             member_of: A model, the name of one of its many-to-many
@@ -1091,8 +1210,8 @@ class Resource(Generic[R]):
 
         Raises:
             Problem: The not-found problem (404), when no row has `pk`, or
-                the row is outside the scope or the `where`: a client cannot
-                tell the two apart.
+                the row is outside the scope, the `where` or the parent rule:
+                a client cannot tell the two apart.
             ValueError: `context` has no value, or `None`, for a key the
                 resource reads.
             TypeError: The session runs on SQLite and the model, or one the
@@ -1228,9 +1347,10 @@ class Resource(Generic[R]):
         """Change the row whose primary key is `pk` under a row lock, when the context may reach it.
 
         In one `transaction(immediate=True)`, a savepoint inside one already
-        open, the row is fetched with a lock under the scope and the `where`,
-        changed with the body's `update_instance`, saved with only the
-        columns that changed, and read back through the read DTO. A second
+        open, the row is fetched with a lock under the scope, the `where`
+        and the parent rule, changed with the body's `update_instance`,
+        saved with only the columns that changed, and read back through the
+        read DTO. A second
         update of the row waits for the first and is applied to the row the
         first stored. An empty body saves nothing and answers the row. On
         SQLite, a transaction your app opened around the call must be opened
@@ -1259,8 +1379,8 @@ class Resource(Generic[R]):
                 was not opened with `transaction(immediate=True)`, naming
                 it. Nothing is read or saved.
             Problem: The not-found problem (404), when no row has `pk`, or
-                the row is outside the scope or the `where`, as `get`
-                answers; the conflict problem (409), for a repeated unique
+                the row is outside the scope, the `where` or the parent rule,
+                as `get` answers; the conflict problem (409), for a repeated unique
                 value or a foreign key to a row that does not exist; or the
                 invalid-value problem (422), for a value the database
                 refuses, or a change that moves the row outside the
@@ -1339,10 +1459,11 @@ class Resource(Generic[R]):
         """Delete the row whose primary key is `pk`, when the context may reach it.
 
         One statement, in one transaction, a savepoint inside one already
-        open, deletes the row when the scope and the `where` `get` reads
-        through still reach it. Each is a condition on the deleted row itself,
-        and a `where` that reads a related model's column is a subquery
-        correlated on that row, so it serves a delete too. No other column is
+        open, deletes the row when the scope, the `where` and the parent rule
+        `get` reads through still reach it. Each is a condition on the
+        deleted row itself, and a `where` that reads a related model's
+        column, like the parent rule, is a subquery correlated on that row,
+        so it serves a delete too. No other column is
         read and no row locked, and on Postgres a delete that waits on a row
         another transaction changes checks the row as that transaction left
         it.
@@ -1354,8 +1475,8 @@ class Resource(Generic[R]):
 
         Raises:
             Problem: The not-found problem (404), when no row has `pk`, or
-                the row is outside the scope or the `where`, as `get`
-                answers; or the conflict problem (409), when another row's
+                the row is outside the scope, the `where` or the parent rule,
+                as `get` answers; or the conflict problem (409), when another row's
                 foreign key blocks the delete. Nothing is deleted.
             ValueError: `context` has no value, or `None`, for a key the
                 resource reads.
@@ -1381,7 +1502,7 @@ class Resource(Generic[R]):
             raise not_found(ModelDoesNotExist(self.model, pk))
 
     async def count(self, context: Mapping[str, Any]) -> int:
-        """Count the rows the context may reach, under the scope and the `where`.
+        """Count the rows the context may reach, under the scope, the `where` and the parent rule.
 
         No route serves it; a route you write calls it.
 
