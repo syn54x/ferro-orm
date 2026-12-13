@@ -762,20 +762,27 @@ A sub-route runs in one session, on the connection either router names with `usi
 
 A related model with its own access rules gets its own router, and is served under its parent through `children=`, whose checks follow it there. Nesting a forward relation in a read DTO (`nested=`, as `ArticleWithAuthor` nests the author) is a convenience for a display card: it reads the nested row in the parent's one statement, under the parent's rules, with no checks of its own.
 
-A route you write serves players under a team the same way, with `fixed=`, which `page` and `create` take beside the context:
+A route you write serves players under a team with `fixed=`, which `page` and `create` take beside the context. Declare the players resource `within=` the teams resource first, so every call it serves checks the team:
 
 ```python {test=compile reason="needs the app above"}
+players = Resource(
+    Player,
+    read=Player.dtos()["PlayerCard"],
+    create=Player.dtos()["PlayerCreate"],
+    within={"team_id": teams},
+)
+
+
 @app.get("/teams/{team_id}/roster")
 async def roster(team_id: int) -> list[str]:
     async with engines.session():
-        await teams.get({}, team_id)
         page = await players.page({}, fixed={"team_id": team_id})
     return [card.name for card in page.items]
 ```
 
 `page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
 
-`page(fixed=...)` and `create(..., fixed=...)` check only the players resource's own rules: neither looks at the team. So a route you write fetches the parent first, through its resource and with the context its rules read, as `await teams.get({}, team_id)` does in `roster` and as the routes Ferro writes do. A team the caller cannot reach then answers 404 before any player is read or written.
+`within={"team_id": teams}` is the players resource's parent rule: a player is reachable only when the teams resource would answer its team, under the same request context. So `page(fixed=...)`, `get`, `count`, `update` and `delete` leave out every player of a team the teams resource hides, through its scope, its `where` or its own `within=`. For such a team, `roster` answers an empty list, as it does for a team that does not exist, and `GET /players/9` for one of its players answers 404. A player whose `team_id` is null has no team to hide it, so only the players resource's own rules apply to it. The players resource reads the teams resource's context keys too, so the players router's `context=` returns them as well.
 
 ### Many-to-many membership
 
