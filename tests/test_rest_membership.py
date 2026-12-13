@@ -424,14 +424,18 @@ async def test_a_hand_written_member_of_route_answers_a_hidden_tournament_as_its
         statement_records.clear()
         far = _answer(client.get(f"/tournaments/{rows.far}/entrants", headers=HEADERS))
         far_members_read = [
-            record.sql for record in statement_records if "membership_player" in record.sql
+            record.sql
+            for record in statement_records
+            if "membership_player" in record.sql
         ]
         far_got = _answer(client.get(f"/tournaments/{rows.far}", headers=HEADERS))
         missing = _answer(client.get("/tournaments/999/entrants", headers=HEADERS))
 
     # Ed is in league b; the rest in primary-key order.
     assert opened == (200, JSON, ["Ada", "Bob", "Cy"])
-    assert far == far_got == (404, PROBLEM, _not_found("MembershipTournament", rows.far))
+    assert (
+        far == far_got == (404, PROBLEM, _not_found("MembershipTournament", rows.far))
+    )
     assert far_members_read == []
     assert missing == (404, PROBLEM, _not_found("MembershipTournament", 999))
 
@@ -1034,13 +1038,9 @@ async def test_member_of_names_the_models_many_to_many_relations(db_url):
     await _seed(db_url)
     async with engines.session():
         with pytest.raises(TypeError) as not_many:
-            await players.page(
-                {"league": "a"}, member_of=(tournaments, "name", 1)
-            )
+            await players.page({"league": "a"}, member_of=(tournaments, "name", 1))
         with pytest.raises(TypeError) as other_target:
-            await players.page(
-                {"league": "a"}, member_of=(players, "tournaments", 1)
-            )
+            await players.page({"league": "a"}, member_of=(players, "tournaments", 1))
 
     assert "MembershipTournament.name" in str(not_many.value)
     assert "players (to MembershipPlayer)" in str(not_many.value)
