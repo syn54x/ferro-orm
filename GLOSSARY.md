@@ -490,6 +490,10 @@ _Avoid_: RLS rule, tenant filter, row filter
 A resource's own row rule: each listed column must equal a key of the request context, on every row the resource reads, updates or deletes, and is filled from that key on every row it creates. It binds only the statements the resource sends, while a row policy binds every statement the database runs.
 _Avoid_: Tenant filter, default scope, row filter
 
+**Parent rule**:
+A resource's rule, declared with `within=`, that a row is reachable only when another resource reaches the row its foreign key names, under the same request context: a player within teams is read, changed or deleted only when the teams resource would answer its team, and is created or moved only under such a team. A row whose key is null has no parent to hide it, so only its own resource's rules apply.
+_Avoid_: Parent check, nested authorization, through rule
+
 **Row security declaration**:
 The table-level `RowSecurity(*policies, force=True)` ClassVar (`__ferro_rls__`) — the single owner of a model's row-security facts: its policies plus the table flags (`ENABLE`, `FORCE`). Ferro reconciles it one-way: flags and ferro-owned policies are created and rebuilt to match the model, never disabled or dropped outside `migrate_destructive`.
 _Avoid_: Policy tuple, RLS config, security metadata
