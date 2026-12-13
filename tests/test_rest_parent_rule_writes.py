@@ -222,7 +222,9 @@ async def test_a_create_under_a_hidden_team_answers_as_a_missing_team_and_sends_
         for team in (1, 2, 3, 99, None):
             statement_records.clear()
             posted = client.post("/players", json={"name": f"P{team}", "team_id": team})
-            answers.append((team, _answer(posted), _writes_to_players(statement_records)))
+            answers.append(
+                (team, _answer(posted), _writes_to_players(statement_records))
+            )
     assert [(team, answer[0]) for team, answer, _ in answers] == [
         (1, 201),
         (2, 409),
@@ -249,7 +251,9 @@ async def test_an_update_onto_a_hidden_team_answers_as_a_missing_team_and_sends_
         for team in (2, 3, 99, 4, None):
             statement_records.clear()
             patched = client.patch("/players/9", json={"team_id": team})
-            answers.append((team, _answer(patched), _writes_to_players(statement_records)))
+            answers.append(
+                (team, _answer(patched), _writes_to_players(statement_records))
+            )
             if team == 3:
                 assert await _stored() == {"Nine": 1}
     assert [(team, answer[0]) for team, answer, _ in answers] == [
