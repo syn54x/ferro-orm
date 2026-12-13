@@ -22,6 +22,7 @@ from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
 from ferro.rest._problems import (
     Problem,
     _key_target,
+    dangling_key,
     invalid_value,
     not_found,
     problem_for,
@@ -1276,7 +1277,8 @@ class Resource(Generic[R]):
             ValidationError: The body has a key the `create` DTO does not
                 list, or the model refused a value. Nothing is saved.
             Problem: The conflict problem (409), for a repeated unique value
-                or a foreign key to a row that does not exist; or the
+                or a foreign key to a row that does not exist or whose parent
+                the resource's parent rule hides; or the
                 invalid-value problem (422), for a value the database
                 refuses, or a new row outside the `where`. Nothing is saved.
 
@@ -1316,6 +1318,7 @@ class Resource(Generic[R]):
         written: FerroError | None = None
         try:
             async with transaction():
+                await self._refuse_hidden_parents(context, row, self.within)
                 try:
                     await row.save()
                 except FerroError as error:
@@ -1381,7 +1384,8 @@ class Resource(Generic[R]):
             Problem: The not-found problem (404), when no row has `pk`, or
                 the row is outside the scope, the `where` or the parent rule,
                 as `get` answers; the conflict problem (409), for a repeated unique
-                value or a foreign key to a row that does not exist; or the
+                value or a foreign key to a row that does not exist or whose
+                parent the resource's parent rule hides; or the
                 invalid-value problem (422), for a value the database
                 refuses, or a change that moves the row outside the
                 `where`. Nothing is saved.
@@ -1414,6 +1418,9 @@ class Resource(Generic[R]):
                 if row is None:
                     raise not_found(ModelDoesNotExist(self.model, pk))
                 changed = accepted.update_instance(row)
+                await self._refuse_hidden_parents(
+                    context, row, {c: p for c, p in self.within.items() if c in changed}
+                )
                 if changed:
                     try:
                         await row.save(only=changed)
@@ -1435,6 +1442,23 @@ class Resource(Generic[R]):
             if problem is None:
                 raise
             raise problem from error
+
+    async def _refuse_hidden_parents(
+        self,
+        context: Mapping[str, Any],
+        row: Any,
+        parents: Mapping[str, "Resource[Any]"],
+    ) -> None:
+        """Raise the conflict problem of a missing row for a `within` key whose parent the parent resource does not answer."""
+        for column, parent in parents.items():
+            value = getattr(row, column, None)
+            if value is None:
+                continue
+            found = parent._reachable_rows(context).where(
+                _field_eq(parent.model.__ferro_pk__, value)
+            )
+            if not await found.exists():
+                raise dangling_key(column, parent.model)
 
     async def _write_problem(self, error: FerroError, row: Any) -> Problem | None:
         """The problem a save of `row` raised `error` answers as, its dangling key found on SQLite."""

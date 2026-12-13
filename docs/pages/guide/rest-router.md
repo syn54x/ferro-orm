@@ -605,7 +605,7 @@ It prints:
 }
 ```
 
-`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
+`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a key to a row the parent resource's parent rule hides, such as a team the players resource's `within=` rule hides, answers the same body, so a client cannot learn which hidden teams exist. A delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
 
 A value the database refuses, such as a check that fails, answers 422 with the invalid-value problem body. So does a create whose new row the resource's own `where` would hide, since the client's values put the row outside what the resource serves:
 
