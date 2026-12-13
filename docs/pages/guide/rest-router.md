@@ -721,7 +721,7 @@ It prints:
 201 {'id': 5, 'name': 'Grace', 'team_id': 1}
 ```
 
-The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value.
+The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value. A players resource whose `update=` class lists `team_id` is refused too when the teams resource hides any team, with its `scope=`, its `where=` or its own `within=`, unless the players resource declares `within={"team_id": teams}`, since its own `PATCH /players/{id}` would otherwise move a player onto a team the client cannot read.
 
 The team is fetched first, through the teams resource's own get, so a team that does not exist, or one the teams resource's scope hides, answers 404 before any player is read:
 
