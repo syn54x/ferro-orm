@@ -980,7 +980,7 @@ class FastAPIRouter(APIRouter):
         def narrowed(pk: Any) -> dict[str, Any]:
             """The keyword that narrows the child's page to the parent row's."""
             if column is None:
-                return {"member_of": (parent.model, name, pk)}
+                return {"member_of": (parent, name, pk)}
             return {"fixed": {column: pk}}
 
         async def under_parent(
@@ -1014,10 +1014,12 @@ class FastAPIRouter(APIRouter):
                 )
                 return await under_parent(
                     values,
-                    lambda pk: resource.page(
+                    # The parent was read under this router's context above.
+                    lambda pk: resource._page(
                         values.get(CHILD_CONTEXT_ARGUMENT, {}),
                         **options(),
                         **narrowed(pk),
+                        read_parent=False,
                     ),
                 )
 

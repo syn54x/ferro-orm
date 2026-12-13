@@ -1045,7 +1045,7 @@ class LitestarRouter(Router):
         def narrowed(pk: Any) -> dict[str, Any]:
             """The keyword that narrows the child's page to the parent row's."""
             if column is None:
-                return {"member_of": (parent.model, name, pk)}
+                return {"member_of": (parent, name, pk)}
             return {"fixed": {column: pk}}
 
         async def under_parent(
@@ -1082,8 +1082,12 @@ class LitestarRouter(Router):
                 )
                 return await under_parent(
                     values,
-                    lambda pk: resource.page(
-                        child_context(values), **options(), **narrowed(pk)
+                    # The parent was read under this router's context above.
+                    lambda pk: resource._page(
+                        child_context(values),
+                        **options(),
+                        **narrowed(pk),
+                        read_parent=False,
                     ),
                 )
 
