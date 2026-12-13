@@ -856,20 +856,19 @@ The list is the players resource's own page, with its read DTO, sorts, filters a
 
 `PUT` and `DELETE` are served only when the tournaments resource serves `update`, because adding a member changes the tournament: a tournaments resource with no `update=` gets no membership writes. The list is served only when the players resource serves `page`, as the list under a reverse relation is. Each membership route runs both routers' checks and reads each side under its own router's context, as a sub-route does. Adding or removing a member locks the tournament's row in `transaction(immediate=True)`, as an update locks its row, and only reads the player's row, so a players resource over a table your database role can only read still serves its rows as members. Two requests adding one player to one tournament at once, even one under `/tournaments` and one under `/players`, both answer 204 and leave one link: a link that is already there is left as it is.
 
-A route you write pages one row's members with `member_of=`, which `page` takes beside `fixed=`: the model that holds the relation, the relation's name and the row's key:
+A route you write pages one row's members with `member_of=`, which `page` takes beside `fixed=`: the resource that serves the parent rows, the name of a many-to-many relation of its model and the parent's key:
 
 ```python {test=compile reason="needs the app above"}
 @app.get("/tournaments/{tournament_id}/entrants")
 async def entrants(tournament_id: int) -> list[str]:
     async with engines.session():
-        await tournaments.get({}, tournament_id)
-        page = await players.page({}, member_of=(Tournament, "players", tournament_id))
+        page = await players.page({}, member_of=(tournaments, "players", tournament_id))
     return [card.name for card in page.items]
 ```
 
-`member_of=` adds the relation's join table to the rows the players resource reaches. A relation that is not a many-to-many relation of that model, or one that relates another model than the resource's, is refused with a `TypeError` naming the model's many-to-many relations.
+`page` reads the tournament through the tournaments resource first, under the context it is given. A tournament the caller cannot reach answers 404 with the same body as `GET /tournaments/{id}`, before any member is read, and so does one that does not exist. Then `member_of=` adds the relation's join table to the rows the players resource reaches.
 
-As in `roster`, `member_of=` checks only the players resource's rules, so `entrants` fetches the tournament first with `await tournaments.get({}, tournament_id)`, with the context the tournaments resource reads. A tournament the caller cannot reach then answers 404 before any member is read.
+A `TypeError` naming the fix refuses the call before any statement is sent when the first item is the `Tournament` model rather than its resource, when the relation is not a many-to-many relation of the resource's model, or when it relates another model than the players resource's.
 
 ## See also
 
