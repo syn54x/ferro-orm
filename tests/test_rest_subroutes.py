@@ -996,7 +996,10 @@ def _teams_router(framework: str, parent: Resource[Any], child: Resource[Any]) -
     context = auth.fastapi_context if framework == "fastapi" else auth.litestar_context
     players_router = router(child, **{root: "/players"}, context=context)
     return router(
-        parent, **{root: "/teams"}, context=context, children={"players": players_router}
+        parent,
+        **{root: "/teams"},
+        context=context,
+        children={"players": players_router},
     )
 
 
