@@ -269,9 +269,7 @@ def _litestar(resource: Resource[Any]) -> Litestar:
 @contextmanager
 def _client(framework: str, resource: Resource[Any]) -> Iterator[Any]:
     if framework == "fastapi":
-        with FastAPIClient(
-            _fastapi(resource), raise_server_exceptions=False
-        ) as client:
+        with FastAPIClient(_fastapi(resource), raise_server_exceptions=False) as client:
             yield client
     else:
         with LitestarClient(app=_litestar(resource)) as client:
@@ -305,9 +303,7 @@ async def test_a_hidden_teams_players_are_left_out_of_every_route_on_both_framew
                 *(_answer(client.delete(f"/mine/{pk}")) for pk in (2, 3)),
             ]
     async with engines.session():
-        left = {
-            player.id: player.name for player in await WithinPlayer.select().all()
-        }
+        left = {player.id: player.name for player in await WithinPlayer.select().all()}
 
     ada = {"id": 1, "name": "Ada", "team_id": 1}
     dee = {"id": 4, "name": "Dee", "team_id": None}
@@ -487,7 +483,9 @@ async def test_a_parent_under_row_security_hides_another_tenants_players_on_both
     for tenant in (1, 2):
         async with engines.session(settings=_settings(db_url, tenant)):
             await GuardedTeam.create(id=tenant, tenant_id=tenant)
-            await GuardedPlayer.create(id=tenant, name=f"Player {tenant}", team_id=tenant)
+            await GuardedPlayer.create(
+                id=tenant, name=f"Player {tenant}", team_id=tenant
+            )
 
     async def request_session() -> AsyncIterator[None]:
         async with engines.session(settings=_settings(db_url, 1)):
