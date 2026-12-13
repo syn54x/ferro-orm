@@ -618,6 +618,33 @@ def _refuse_read(model: type, read: Any) -> None:
         )
 
 
+def _parent_rule(
+    model: type[Any], column: str, parent: "Resource[Any]", context: Mapping[str, Any]
+) -> Predicate[Any]:
+    """`column IS NULL OR EXISTS (the parent's reachable row whose key is column)`."""
+    from ferro.query.nodes import ExistsTest, QueryNode
+    from ferro.query.wire import QueryJoin, QueryJoinHop, resolve_join_hops
+
+    parents = parent._reachable_rows(context)
+    hop = QueryJoinHop(
+        relation=column,
+        from_column=column,
+        to_table=parent.model.__ferro_table__,
+        to_column=parent.model.__ferro_pk__,
+        target=parent.model,
+    )
+    joins = tuple(
+        QueryJoin(join_type="inner", path=resolve_join_hops(parent.model, path))
+        for path in parents._joins
+    )
+    node = QueryNode(
+        exists=ExistsTest(
+            hops=(hop,), where=tuple(parents.where_clause), joins=joins, owner=model
+        )
+    )
+    return lambda row: (getattr(row, column) == None) | node  # noqa: E711
+
+
 class Resource(Generic[R]):
     """How one model is served over HTTP: its DTOs, the rows it reaches and its routes.
 
@@ -759,6 +786,7 @@ class Resource(Generic[R]):
         self.create_dto = create
         self.update_dto = update
         self.where = where
+        self.within: dict[str, Resource[Any]] = {}
         self.context_keys = frozenset(
             [*self.scope.values(), *self.server_values.values()]
         )
@@ -924,6 +952,8 @@ class Resource(Generic[R]):
         self._refuse_unfiltered_on(None if session is None else session.connection_name)
         if self.where is not None:
             query = query.where(self.where)
+        for column, parent in self.within.items():
+            query = query.where(_parent_rule(self.model, column, parent, context))
         return query
 
     def _invalid_sort(self, detail: str) -> Problem:
