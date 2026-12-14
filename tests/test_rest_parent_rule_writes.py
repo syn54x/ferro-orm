@@ -379,3 +379,42 @@ async def test_a_create_overlapping_another_write_waits_for_it_and_is_saved(
         response = await asyncio.wait_for(sent, 10)
     assert response.status_code == 201, response.text
     assert await _stored() == {"Nine": 1, "Ada": 1}
+
+
+# The same players with no parent rule, whose create reads nothing before it saves.
+unruled_players = Resource(
+    Player, read=_players["PlayerCard"], create=_players["PlayerIn"]
+)
+DEFERRED_ROOT = (
+    "Resource(Player).create() on SQLite reads each within= parent before it "
+    "saves, under the database write lock that `transaction(immediate=True)` "
+    "takes when it begins, and this transaction began without it, so another "
+    "transaction could write first and the save fail with `database is locked`. "
+    "Open the transaction with `async with transaction(immediate=True):`."
+)
+
+
+@pytest.mark.asyncio
+async def test_a_create_with_a_parent_rule_in_a_plain_sqlite_transaction_is_refused_naming_immediate(
+    db_url, statement_records
+):
+    """As an update is refused there: a create that reads its parent first needs the write lock from the start."""
+    await _seed(db_url)
+    context = {"league_id": 1}
+    async with engines.session():
+        async with transaction():
+            statement_records.clear()
+            if db_url.startswith("postgres"):
+                await players.create(context, {"name": "Ada", "team_id": 1})
+            else:
+                with pytest.raises(RuntimeError) as refused:
+                    await players.create(context, {"name": "Ada", "team_id": 1})
+                assert str(refused.value) == DEFERRED_ROOT
+                assert statement_records == []
+            await unruled_players.create(context, {"name": "Bo", "team_id": 1})
+        async with transaction(immediate=True):
+            await players.create(context, {"name": "Cy", "team_id": 1})
+    expected = {"Nine": 1, "Bo": 1, "Cy": 1}
+    if db_url.startswith("postgres"):
+        expected["Ada"] = 1
+    assert await _stored() == expected
