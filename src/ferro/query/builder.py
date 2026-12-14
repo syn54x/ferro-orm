@@ -695,6 +695,7 @@ class Query(Generic[T]):
         self._m2m_context: M2mContext | None = None
         self._m2m_label = ""  # "post.tags": names the relation in refusals
         self._m2m_owner = ""  # "Post": the owner class, for the fix a refusal prints
+        self._m2m_relation = ""  # "tags": the relation's field name on the owner
         self._for_update = False
         # With _for_update, lock FOR NO KEY UPDATE on Postgres: membership only.
         self._no_key_update = False
@@ -749,16 +750,27 @@ class Query(Generic[T]):
         source_col: str,
         target_col: str,
         source_id: Any,
-        label: str = "",
-        owner: str = "",
+        *,
+        owner: str,
+        relation: str,
     ) -> Self:
         """Store many-to-many linkage context for relationship operations.
 
-        A new ``Query`` with the m2m context set; ``self`` is unchanged.
+        Args:
+            join_table: The relation's join table.
+            source_col: The join table's column keyed to the owner.
+            target_col: The join table's column keyed to this query's model.
+            source_id: The owner row's primary key.
+            owner: The class that declares the relation, by name.
+            relation: The relation's field name on `owner`.
+
+        Returns:
+            A new query with the many-to-many context set; `self` is unchanged.
         """
         new = self._clone()
-        new._m2m_label = label
+        new._m2m_label = f"{owner.lower()}.{relation}"
         new._m2m_owner = owner
+        new._m2m_relation = relation
         new._m2m_context = M2mContext(
             join_table=join_table,
             source_col=source_col,
@@ -1723,11 +1735,10 @@ class Query(Generic[T]):
             )
             declare = ""
             if back is None:
-                from ..relations import reverse_line
+                from ..relations import _free_name, reverse_line
 
-                back = f"{_snake(self._m2m_owner)}s"
-                attribute = self._m2m_label.split(".", 1)[1]
-                line = reverse_line(back, self._m2m_owner, attribute, None)
+                back = _free_name(model, f"{_snake(self._m2m_owner)}s")
+                line = reverse_line(back, self._m2m_owner, self._m2m_relation, None)
                 declare = f"declare {line} on {name} and "
             raise ValueError(
                 f"_exists_for() cannot test {self._m2m_label}, a many-to-many "

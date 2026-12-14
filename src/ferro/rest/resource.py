@@ -1249,7 +1249,12 @@ class Resource(Generic[R]):
             linked = members_descriptor(where, self.model, parent.model, relation)
             # The relation's join table, joined to the rows the page reads.
             reachable = reachable._m2m(
-                linked.join_table, linked.source_col, linked.target_col, parent_pk
+                linked.join_table,
+                linked.source_col,
+                linked.target_col,
+                parent_pk,
+                owner=parent.model.__name__,
+                relation=relation,
             )
         if not 1 <= limit <= MAX_LIMIT:
             raise ValueError(

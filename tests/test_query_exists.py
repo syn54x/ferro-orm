@@ -26,7 +26,10 @@ from ferro import (
     Reverse,
     connect,
     engines,
+    reset_engine,
 )
+from ferro.query import Query
+from ferro.registry import REGISTRY
 
 pytestmark = pytest.mark.backend_matrix
 
@@ -823,3 +826,90 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
         "as ExLabel.where(lambda ex_label: ex_label.ex_parcels.exists(...)), or "
         "serve the members through the membership sub-route or page(member_of=...)."
     )
+
+
+@pytest.mark.asyncio
+async def test_exists_for_names_a_reverse_the_target_model_does_not_hold(db_url):
+    # Each pair in its own scope, so each Tag reads back its own Invoice, and
+    # the first pair leaves the registry before the second takes its tables.
+    before = REGISTRY.snapshot()
+
+    def as_declared():
+        class Invoice(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            tags: Relation[list["Tag"]] = ManyToMany(through="invoice_tags")
+            labels: Relation[list["Tag"]] = ManyToMany(through="invoice_labels")
+
+        class Tag(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            invoices: Relation[list[Invoice]] = Reverse("tags")
+
+        return Invoice
+
+    def with_the_printed_fix():
+        class Invoice(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            tags: Relation[list["Tag"]] = ManyToMany(through="invoice_tags")
+            labels: Relation[list["Tag"]] = ManyToMany(through="invoice_labels")
+
+        class Tag(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            invoices: Relation[list[Invoice]] = Reverse("tags")
+            invoices_ref: Relation[list[Invoice]] = Reverse("labels")
+
+        return Invoice
+
+    invoice_model = as_declared()
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        labels = (await invoice_model.create()).labels
+    with pytest.raises(ValueError) as one_sided:
+        invoice_model.where(lambda invoice: labels._exists_for(invoice.id))
+    assert str(one_sided.value) == (
+        "_exists_for() cannot test invoice.labels, a many-to-many relation's "
+        "query: it keeps only the Tag rows linked to one owner, and an existence "
+        "test would drop that link and test every Tag row. Fix it: declare "
+        'invoices_ref: Relation[list[Invoice]] = Reverse("labels") on Tag and '
+        "start the query from Tag with a where() over the join, as "
+        "Tag.where(lambda tag: tag.invoices_ref.exists(...)), or serve the "
+        "members through the membership sub-route or page(member_of=...)."
+    )
+
+    # The printed line, pasted on Tag, loads and makes the relation two-sided.
+    REGISTRY.restore(before)
+    reset_engine()
+    invoice_model = with_the_printed_fix()
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        labels = (await invoice_model.create()).labels
+    with pytest.raises(ValueError) as two_sided:
+        invoice_model.where(lambda invoice: labels._exists_for(invoice.id))
+    assert str(two_sided.value) == (
+        "_exists_for() cannot test invoice.labels, a many-to-many relation's "
+        "query: it keeps only the Tag rows linked to one owner, and an existence "
+        "test would drop that link and test every Tag row. Fix it: start the "
+        "query from Tag with a where() over the join, as Tag.where(lambda tag: "
+        "tag.invoices_ref.exists(...)), or serve the members through the "
+        "membership sub-route or page(member_of=...)."
+    )
+
+
+def test_a_many_to_many_query_names_its_owner_and_relation():
+    with pytest.raises(TypeError):
+        Query(ExLabel)._m2m("exparcel_labels", "exparcel_id", "exlabel_id", 1)  # ty: ignore[missing-argument]
+
+    # Built the way page(member_of=...) builds it: no instance, no label.
+    members = Query(ExLabel)._m2m(
+        "exparcel_labels",
+        "exparcel_id",
+        "exlabel_id",
+        1,
+        owner="ExParcel",
+        relation="labels",
+    )
+    with pytest.raises(ValueError, match=r'declare ex_parcels: .*Reverse\("labels"\)'):
+        ExLine.where(lambda ex_line: members._exists_for(ex_line.txn_id))

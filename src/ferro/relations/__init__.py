@@ -202,8 +202,9 @@ def _storage(spec: ColumnSpec) -> dict[str, str]:
 
 
 def _free_name(model_cls: Any, name: str) -> str:
-    """``name``, or a variant of it no field of ``model_cls`` declares."""
-    while name in model_cls.model_fields:
+    """``name``, or a variant of it no field, relation or other class
+    attribute of ``model_cls`` holds."""
+    while name in model_cls.model_fields or hasattr(model_cls, name):
         name += "_ref"
     return name
 
