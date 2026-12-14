@@ -717,6 +717,27 @@ async def test_exists_for_keeps_the_rows_whose_key_names_one_of_the_querys_rows(
 
 
 @pytest.mark.asyncio
+async def test_exists_for_keeps_a_key_exactly_when_all_returns_its_row(db_url):
+    """A sort over a relation narrows the test as it narrows `all()`."""
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        seeded = await _seed_categories()
+        await ExLine.create(txn_id=seeded["plain"].id, amount=-1000)
+        await ExLine.create(txn_id=seeded["other"].id, amount=-500)
+        txns = ExTxn.select().order_by(lambda ex_txn: ex_txn.category.name)
+
+        listed = {txn.id for txn in await txns.all()}
+        assert seeded["split"].id not in listed
+        assert listed == {seeded["plain"].id, seeded["other"].id}
+
+        kept = ExLine.where(lambda ex_line: txns._exists_for(ex_line.txn_id))
+        rest = ExLine.where(lambda ex_line: ~txns._exists_for(ex_line.txn_id))
+
+        assert await _amounts(kept) == [-1000, -500]
+        assert await _amounts(rest) == [-3000, -2000, -2000]
+
+
+@pytest.mark.asyncio
 async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix(
     db_url,
 ):

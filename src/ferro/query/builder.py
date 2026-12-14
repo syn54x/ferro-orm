@@ -1679,10 +1679,14 @@ class Query(Generic[T]):
         """Build the condition that a row's foreign key names one of this query's rows.
 
         The query becomes a correlated `EXISTS` inside another query's
-        `where()`: its conditions, and the inner joins its `where()`
-        traversal needs, render inside the subquery, which looks the row up
-        by its primary key. Sort keys and `include()` do not change which
-        rows exist, so they are left out. Negate it with `~`.
+        `where()`: its conditions render inside the subquery, which looks the
+        row up by its primary key. The test keeps a key exactly when this
+        query's `all()` returns that key's row, so every inner join that
+        narrows `all()` renders inside it too: from a `where()` traversal,
+        from `join()`, and from a sort over a relation, which drops a row
+        whose relation is empty. Only the `ORDER BY` itself and `include()`
+        are left out, since they never change which rows `all()` returns.
+        Negate it with `~`.
 
         Args:
             key: A foreign-key column to this query's model, read from the
