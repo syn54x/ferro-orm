@@ -26,8 +26,10 @@ from ferro import (
     Reverse,
     connect,
     engines,
+    reset_engine,
 )
 from ferro.query import Query
+from ferro.registry import REGISTRY
 
 pytestmark = pytest.mark.backend_matrix
 
@@ -828,23 +830,45 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
 
 @pytest.mark.asyncio
 async def test_exists_for_names_a_reverse_the_target_model_does_not_hold(db_url):
-    class Tag(Model):
-        id: Annotated[int | None, FerroField(primary_key=True)] = None
+    # Each pair in its own scope, so each Tag reads back its own Invoice, and
+    # the first pair leaves the registry before the second takes its tables.
+    before = REGISTRY.snapshot()
 
-        invoices: Relation[list["Invoice"]] = Reverse("tags")
+    def as_declared():
+        class Invoice(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
 
-    class Invoice(Model):
-        id: Annotated[int | None, FerroField(primary_key=True)] = None
-        tag_id: Annotated[int | None, FerroField(foreign_key=Tag)] = None
+            tags: Relation[list["Tag"]] = ManyToMany(through="invoice_tags")
+            labels: Relation[list["Tag"]] = ManyToMany(through="invoice_labels")
 
-        tags: Relation[list[Tag]] = ManyToMany(through="invoice_tags")
-        labels: Relation[list[Tag]] = ManyToMany(through="invoice_labels")
+        class Tag(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
 
+            invoices: Relation[list[Invoice]] = Reverse("tags")
+
+        return Invoice
+
+    def with_the_printed_fix():
+        class Invoice(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            tags: Relation[list["Tag"]] = ManyToMany(through="invoice_tags")
+            labels: Relation[list["Tag"]] = ManyToMany(through="invoice_labels")
+
+        class Tag(Model):
+            id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+            invoices: Relation[list[Invoice]] = Reverse("tags")
+            invoices_ref: Relation[list[Invoice]] = Reverse("labels")
+
+        return Invoice
+
+    invoice_model = as_declared()
     await connect(db_url, auto_migrate=True)
     async with engines.session():
-        labels = (await Invoice.create()).labels
+        labels = (await invoice_model.create()).labels
     with pytest.raises(ValueError) as one_sided:
-        Invoice.where(lambda invoice: labels._exists_for(invoice.tag_id))
+        invoice_model.where(lambda invoice: labels._exists_for(invoice.id))
     assert str(one_sided.value) == (
         "_exists_for() cannot test invoice.labels, a many-to-many relation's "
         "query: it keeps only the Tag rows linked to one owner, and an existence "
@@ -856,24 +880,14 @@ async def test_exists_for_names_a_reverse_the_target_model_does_not_hold(db_url)
     )
 
     # The printed line, pasted on Tag, loads and makes the relation two-sided.
-    class Tag(Model):  # noqa: F811
-        id: Annotated[int | None, FerroField(primary_key=True)] = None
-
-        invoices: Relation[list["Invoice"]] = Reverse("tags")
-        invoices_ref: Relation[list[Invoice]] = Reverse("labels")
-
-    class Invoice(Model):  # noqa: F811
-        id: Annotated[int | None, FerroField(primary_key=True)] = None
-        tag_id: Annotated[int | None, FerroField(foreign_key=Tag)] = None
-
-        tags: Relation[list[Tag]] = ManyToMany(through="invoice_tags")
-        labels: Relation[list[Tag]] = ManyToMany(through="invoice_labels")
-
+    REGISTRY.restore(before)
+    reset_engine()
+    invoice_model = with_the_printed_fix()
     await connect(db_url, auto_migrate=True)
     async with engines.session():
-        labels = (await Invoice.create()).labels
+        labels = (await invoice_model.create()).labels
     with pytest.raises(ValueError) as two_sided:
-        Invoice.where(lambda invoice: labels._exists_for(invoice.tag_id))
+        invoice_model.where(lambda invoice: labels._exists_for(invoice.id))
     assert str(two_sided.value) == (
         "_exists_for() cannot test invoice.labels, a many-to-many relation's "
         "query: it keeps only the Tag rows linked to one owner, and an existence "

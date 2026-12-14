@@ -144,8 +144,8 @@ class RelationshipDescriptor(BaseModel):
                 self.source_col,
                 self.target_col,
                 pk_val,
-                label=f"{type(instance).__name__.lower()}.{self.field_name}",
                 owner=type(instance).__name__,
+                relation=self.field_name,
             )
 
         fk_field = self.fk_column

@@ -80,7 +80,9 @@ class TestImmutableChaining:
         class ImmUser4(Model):
             id: Annotated[int | None, FerroField(primary_key=True)] = None
 
-        q1 = Query(ImmUser4)._m2m("jt", "src", "tgt", 1)
+        q1 = Query(ImmUser4)._m2m(
+            "jt", "src", "tgt", 1, owner="ImmGroup", relation="users"
+        )
         q2 = q1.limit(3)
         assert q2._m2m_context == q1._m2m_context
         with pytest.raises(AttributeError):

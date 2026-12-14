@@ -119,6 +119,8 @@ def test_to_wire_json_serializes_m2m_context_without_mutating_query_state():
         "post_id",
         "tag_id",
         source_id,
+        owner="WireM2mTag",
+        relation="posts",
     )
 
     query_json = compile_query(query, "fetch").wire_json
