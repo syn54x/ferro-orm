@@ -1385,7 +1385,10 @@ impl OperationScope {
             // atomicity it asked for, and not one round trip more.
             let mut opened = None;
             if atomic_required {
-                opened = settings_version_of(Some(&session_id)).map(|v| (session_id, v));
+                // A set_config that swapped before this read delivers before the BEGIN.
+                let session = session_state(&session_id)?;
+                let _serialize = session.lock_settings_for_mutation().await;
+                opened = Some((session_id.clone(), session.versioned_settings().0));
                 begin_on_pinned(&pin, context).await?;
             }
             return Ok(Self {
