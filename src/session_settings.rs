@@ -1385,7 +1385,15 @@ impl OperationScope {
             // atomicity it asked for, and not one round trip more.
             let mut opened = None;
             if atomic_required {
-                opened = settings_version_of(Some(&session_id)).map(|v| (session_id, v));
+                // A sibling `set_config` that recorded before this read has
+                // delivered before the `BEGIN`, outside the wrap; one that
+                // records after it moves the version, and the wrap's end
+                // sends the value again. Without the lock a delivery could
+                // land inside the wrap and be undone by its rollback while
+                // the version read here already counted it.
+                let session = session_state(&session_id)?;
+                let _serialize = session.lock_settings_for_mutation().await;
+                opened = Some((session_id, session.versioned_settings().0));
                 begin_on_pinned(&pin, context).await?;
             }
             return Ok(Self {
