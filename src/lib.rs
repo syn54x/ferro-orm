@@ -171,6 +171,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(operations::remove_m2m_links, m)?)?;
     m.add_function(wrap_pyfunction!(operations::clear_m2m_links, m)?)?;
     m.add_function(wrap_pyfunction!(operations::begin_transaction, m)?)?;
+    m.add_function(wrap_pyfunction!(operations::refuse_deferred_write_root, m)?)?;
     m.add_function(wrap_pyfunction!(operations::commit_transaction, m)?)?;
     m.add_function(wrap_pyfunction!(
         operations::transaction_connection_name,

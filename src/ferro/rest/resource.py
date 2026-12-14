@@ -6,7 +6,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import TypeAdapter
 
-from ferro._core import connection_backend
+from ferro._core import connection_backend, refuse_deferred_write_root
 from ferro.base import ManyToManyRelation, ReverseRelation
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
@@ -27,6 +27,7 @@ from ferro.rest._problems import (
     problem_for,
 )
 from ferro.session import current_session
+from ferro.state import resolve_operation_scope
 
 R = TypeVar("R", bound=ModelReader[Any])
 
@@ -1343,8 +1344,8 @@ class Resource(Generic[R]):
         not exist and one the parent resource hides get the same conflict
         before any statement writes. The answer is what a later `get` of the
         row answers. On SQLite, a transaction your app opened around the
-        call takes the write lock when it begins only if it was opened with
-        `transaction(immediate=True)`.
+        call of a resource with `within` must be opened with
+        `transaction(immediate=True)`, as for `update`.
 
         Args:
             context: The request's values, the dict the router's `context=`
@@ -1369,6 +1370,10 @@ class Resource(Generic[R]):
                 resource reads. Nothing is saved.
             ValidationError: The body has a key the `create` DTO does not
                 list, or the model refused a value. Nothing is saved.
+            RuntimeError: On SQLite, the resource has `within` and the call
+                runs inside a transaction that was not opened with
+                `transaction(immediate=True)`, naming it. Nothing is read or
+                saved.
             Problem: The conflict problem (409), for a repeated unique value
                 or a foreign key to a row that does not exist or whose parent
                 the resource's parent rule hides; or the
@@ -1408,10 +1413,19 @@ class Resource(Generic[R]):
                 **(fixed or {}),
             }
         )
+        if self.within:
+            # The parent check reads before the save writes, so the write lock
+            # must be held from the start: a savepoint under a deferred SQLite
+            # root takes none, and its lock upgrade can fail.
+            refuse_deferred_write_root(
+                resolve_operation_scope(using=None, session=None),
+                f"Resource({self.model.__name__}).create() on SQLite reads each "
+                "within= parent before it saves, under",
+                "another transaction could write first and the save fail with "
+                "`database is locked`",
+            )
         written: FerroError | None = None
         try:
-            # The parent check reads before the save writes, so take the write
-            # lock first: on SQLite a lock upgrade mid-transaction can fail.
             async with transaction(immediate=True):
                 await self._refuse_hidden_parents(context, row, self.within)
                 try:

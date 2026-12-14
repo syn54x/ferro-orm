@@ -659,7 +659,7 @@ async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
     return card.model_dump()
 ```
 
-`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked, and opens its own `transaction(immediate=True)`, since a `within=` rule reads the parent before the save writes. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`.
+`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked, and opens its own `transaction(immediate=True)`, since a `within=` rule reads the parent before the save writes. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`. On SQLite, a transaction your app opens around either call must be opened with `transaction(immediate=True)` too: an `update`, and a `create` on a resource with `within=`, inside a plain `transaction()` is refused with a `RuntimeError` naming it, before anything is read.
 
 ## Relations
 
