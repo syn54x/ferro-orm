@@ -2184,7 +2184,8 @@ pub fn begin_transaction(
         // Read before `BEGIN`/`SAVEPOINT`: the block's end, and its
         // registration below, deliver the settings again when they moved
         // after this.
-        let opened_version = crate::session_settings::settings_version_of(r.session_id.as_deref());
+        let mut opened_version =
+            crate::session_settings::settings_version_of(r.session_id.as_deref());
         if let Some(parent_tx_id) = r.tx_id.clone() {
             let parent = tx_get(r.session_id.as_deref(), &parent_tx_id)?.ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err("Parent transaction not found")
@@ -2216,7 +2217,9 @@ pub fn begin_transaction(
                     // task's operation waits for the block instead of landing
                     // inside it.
                     let (pin, hold) = hold_pinned_connection(&engine, &session_id).await?;
-                    begin_on_pinned(&pin, "Failed to BEGIN").await?;
+                    // Its version is the one read under the settings lock, not
+                    // the one read above.
+                    opened_version = begin_on_pinned(&pin, &session_id, "Failed to BEGIN").await?;
                     TransactionHandle::on_pinned(pin.shared_slot(), connection_name, hold)
                 }
                 // Settings delivery (`transaction` mode): the shared seam
@@ -2690,6 +2693,7 @@ pub fn set_session_config(
         // 3. Reapply — the only step that awaits. A failure here does not
         // roll back steps 1–2; see this function's docs and
         // `reapply_settings_to_open_transactions`'s for why that is sound.
+        crate::session_settings::delivery_delay_for_test().await;
         deliver_changed_settings(&engine, &session, &new_effective)
             .await
             .map_err(|failure| failure.into_pyerr(&key))?;

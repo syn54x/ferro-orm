@@ -789,6 +789,33 @@ async def test_a_set_config_recorded_while_a_wrap_waits_for_its_pin_survives_the
 
 @pytest.mark.asyncio
 @pytest.mark.postgres_only
+async def test_a_set_config_recorded_before_a_transaction_block_opens_survives_its_rollback(
+    db_url,
+):
+    """A sibling's ``set_config`` has recorded ``acme`` and is about to deliver
+    it when a ``transaction()`` block opens on the pinned connection and rolls
+    back. The delivery must land before the block's ``BEGIN``, not inside it."""
+    await _open_pinned_pool(db_url, max_connections=2)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        await _setting(TENANT_KEY)  # pins the connection
+        # The delivery waits 0.6 s after recording, so the block opens in
+        # between; a slower runner only runs a weaker order.
+        ferro._core._delay_next_set_config_delivery_for_test(600)
+        change = asyncio.create_task(session.set_config(TENANT_KEY, ACME))
+        while not _recorded(session, ACME):
+            await asyncio.sleep(0)
+        with pytest.raises(Abandon):
+            async with ferro.transaction():
+                await execute("SELECT 1")
+                raise Abandon
+        await change
+        next_operation = await _setting(TENANT_KEY)
+
+    assert next_operation == ACME
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
 async def test_a_failed_atomic_operation_keeps_a_sibling_delivery(db_url):
     """A chunked ``bulk_create`` opens a bare transaction on the pinned
     connection. A sibling's ``set_config`` is delivered between its chunks,
