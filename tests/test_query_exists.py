@@ -736,9 +736,9 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
         ExLine.where(lambda ex_line: txns.limit(1)._exists_for(ex_line.txn_id))
     with pytest.raises(ValueError) as left_joined:
         ExLine.where(
-            lambda ex_line: txns.left_join(
-                lambda ex_txn: ex_txn.category
-            )._exists_for(ex_line.txn_id)
+            lambda ex_line: txns.left_join(lambda ex_txn: ex_txn.category)._exists_for(
+                ex_line.txn_id
+            )
         )
     with pytest.raises(ValueError) as many_to_many:
         ExLine.where(lambda ex_line: members._exists_for(ex_line.txn_id))
@@ -774,7 +774,7 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
         "test joins each relation its where() reads as an inner join."
     )
     assert str(many_to_many.value) == (
-        "_exists_for() cannot test ex_tag.users, a many-to-many relation's query: "
+        "_exists_for() cannot test extag.users, a many-to-many relation's query: "
         "it keeps only the ExUser rows linked to one owner, and an existence test "
         "would drop that link and test every ExUser row. Fix it: start the query "
         "from ExUser with a where() over the join, as ExUser.where(lambda ex_user: "

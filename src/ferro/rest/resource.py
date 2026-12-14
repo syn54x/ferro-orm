@@ -730,13 +730,14 @@ def _parent_rule(
 
     The parent's reachable rows (its scope, its `where` and its own parent
     rules) become one existence test correlated on the parent's primary key,
-    through `Query.exists_for`, so a parent `where` over any relation keeps
-    its meaning and the rule needs no index of its own.
+    through the query layer's private `_exists_for`, so a parent `where` over
+    any relation keeps its meaning and the rule needs no index of its own.
     """
     parents = parent._reachable_rows(context)
     return lambda row: (
         (getattr(row, column) == None)  # noqa: E711
-        | parents.exists_for(getattr(row, column))
+        # Friend contract: the parent rule is `_exists_for`'s one caller.
+        | parents._exists_for(getattr(row, column))
     )
 
 
