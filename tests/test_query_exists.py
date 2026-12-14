@@ -708,8 +708,8 @@ async def test_exists_for_keeps_the_rows_whose_key_names_one_of_the_querys_rows(
         await ExLine.create(txn_id=seeded["other"].id, amount=-500)
         groceries = ExTxn.where(lambda ex_txn: ex_txn.category.name == "Groceries")
 
-        named = ExLine.where(lambda ex_line: groceries.exists_for(ex_line.txn_id))
-        not_named = ExLine.where(lambda ex_line: ~groceries.exists_for(ex_line.txn_id))
+        named = ExLine.where(lambda ex_line: groceries._exists_for(ex_line.txn_id))
+        not_named = ExLine.where(lambda ex_line: ~groceries._exists_for(ex_line.txn_id))
 
         assert await _amounts(named) == [-1000]
         assert await named.count() == 1
@@ -721,31 +721,63 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
     db_url,
 ):
     await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        members = (await _seed_tags())["admin"].users
     txns = ExTxn.select()
     with pytest.raises(TypeError) as other_model:
-        ExLine.where(lambda ex_line: txns.exists_for(ex_line.category_id))
+        ExLine.where(lambda ex_line: txns._exists_for(ex_line.category_id))
+    with pytest.raises(TypeError) as plain_column:
+        ExLine.where(lambda ex_line: txns._exists_for(ex_line.amount))
     with pytest.raises(TypeError) as traversed:
-        ExLine.where(lambda ex_line: txns.exists_for(ex_line.txn.category_id))
+        ExLine.where(lambda ex_line: txns._exists_for(ex_line.txn.category_id))
     with pytest.raises(TypeError) as not_a_column:
-        ExLine.where(lambda ex_line: txns.exists_for(7))
+        ExLine.where(lambda ex_line: txns._exists_for(7))
     with pytest.raises(ValueError) as paged:
-        ExLine.where(lambda ex_line: txns.limit(1).exists_for(ex_line.txn_id))
+        ExLine.where(lambda ex_line: txns.limit(1)._exists_for(ex_line.txn_id))
+    with pytest.raises(ValueError) as left_joined:
+        ExLine.where(
+            lambda ex_line: txns.left_join(
+                lambda ex_txn: ex_txn.category
+            )._exists_for(ex_line.txn_id)
+        )
+    with pytest.raises(ValueError) as many_to_many:
+        ExLine.where(lambda ex_line: members._exists_for(ex_line.txn_id))
 
     assert str(other_model.value) == (
-        "exists_for(ex_line.category_id): category_id is a foreign key to ExCat, "
+        "_exists_for(ex_line.category_id): category_id is a foreign key to ExCat, "
         "and this query reads ExTxn rows. Fix it: pass a foreign-key column to "
-        "ExTxn, as exists_for(ex_line.txn_id)."
+        "ExTxn, as _exists_for(ex_line.txn_id)."
+    )
+    assert str(plain_column.value) == (
+        "_exists_for(ex_line.amount): amount is not a foreign key, and this query "
+        "reads ExTxn rows. Fix it: pass a foreign-key column to ExTxn, as "
+        "_exists_for(ex_line.txn_id)."
     )
     assert str(traversed.value) == (
-        "exists_for(ex_line.txn.category_id) needs a column of the lambda's own "
+        "_exists_for(ex_line.txn.category_id) needs a column of the lambda's own "
         "row, and this one follows a relation. Fix it: pass a foreign-key column "
-        "to ExTxn read from the row itself, as exists_for(ex_line.<column>)."
+        "to ExTxn read from the row itself, as _exists_for(ex_line.<column>)."
     )
     assert str(not_a_column.value) == (
-        "exists_for(7) needs a foreign-key column read from the lambda's row. "
-        "Fix it: pass one, as exists_for(<row>.<column>)."
+        "_exists_for(7) needs a foreign-key column read from the lambda's row. "
+        "Fix it: pass one, as _exists_for(<row>.<column>)."
     )
     assert str(paged.value) == (
-        "exists_for() tests whether any row of the query matches, and this query "
+        "_exists_for() tests whether any row of the query matches, and this query "
         "has limit(). Fix it: drop limit() from the query."
+    )
+    # The existence-test renderer joins every relation inner, so a left join
+    # is refused here, before the query is awaited.
+    assert str(left_joined.value) == (
+        "_exists_for() tests whether any row of the query matches, and this query "
+        "has left_join(). Fix it: drop left_join() from the query: an existence "
+        "test joins each relation its where() reads as an inner join."
+    )
+    assert str(many_to_many.value) == (
+        "_exists_for() cannot test ex_tag.users, a many-to-many relation's query: "
+        "it keeps only the ExUser rows linked to one owner, and an existence test "
+        "would drop that link and test every ExUser row. Fix it: start the query "
+        "from ExUser with a where() over the join, as ExUser.where(lambda ex_user: "
+        "ex_user.tags.exists(...)), or serve the members through the membership "
+        "sub-route or page(member_of=...)."
     )
