@@ -192,15 +192,20 @@ def test_pg_role_names_a_role_after_a_schema_of_the_tests_own_only(
         pg_role("tenant", schema="public")
 
 
-def _run_suite_copy(tmp_path: Path, *args: str, env: dict[str, str]):
-    """Run a probe test under a copy of this suite's conftest, in a checkout
+PASSING_PROBE = "def test_probe():\n    pass\n"
+
+
+def _run_suite_copy(
+    tmp_path: Path, *args: str, env: dict[str, str], probe: str = PASSING_PROBE
+):
+    """Run ``probe`` under a copy of this suite's conftest, in a checkout
     with no ``.env``, so only ``env`` can name a Postgres server."""
     here = Path(__file__).parent
     suite = tmp_path / "tests"
     suite.mkdir()
     for name in ("__init__.py", "conftest.py", "db_backends.py"):
         shutil.copy(here / name, suite / name)
-    (suite / "test_probe.py").write_text("def test_probe():\n    pass\n")
+    (suite / "test_probe.py").write_text(probe)
     server_settings = {
         "FERRO_POSTGRES_URL",
         "FERRO_SUPABASE_URL",
@@ -257,6 +262,81 @@ def test_a_run_may_name_postgres_for_the_local_provider(tmp_path: Path):
         tmp_path,
         "--db-backends=sqlite,postgres",
         env={"FERRO_POSTGRES_PROVIDER": "local"},
+    )
+
+    assert run.returncode == pytest.ExitCode.OK, run.stdout + run.stderr
+
+
+POSTGRES_PROBE = """
+import pytest
+
+pytestmark = pytest.mark.postgres_only
+
+
+def test_probe(db_url):
+    pass
+"""
+
+
+def test_a_local_server_that_cannot_start_fails_the_test(tmp_path: Path):
+    run = _run_suite_copy(
+        tmp_path,
+        "--db-backends=postgres",
+        f"--postgresql-exec={shutil.which('false')}",
+        env={"FERRO_POSTGRES_PROVIDER": "local"},
+        probe=POSTGRES_PROBE,
+    )
+
+    assert run.returncode == pytest.ExitCode.TESTS_FAILED, run.stdout + run.stderr
+    assert "pytest-postgresql could not start a local Postgres server" in run.stdout
+    assert "1 error" in run.stdout
+
+
+LOCAL_SERVER_PROBE = """
+import os
+from types import SimpleNamespace
+from urllib.parse import unquote, urlparse
+
+import pytest
+
+pytestmark = pytest.mark.postgres_only
+
+
+@pytest.fixture(scope="session")
+def postgresql_proc():
+    # Stands in for the server pytest-postgresql would start.
+    url = urlparse(os.environ["OUTER_POSTGRES_URL"])
+    return SimpleNamespace(
+        host=url.hostname,
+        port=url.port,
+        user=unquote(url.username),
+        password=unquote(url.password or ""),
+    )
+
+
+def test_probe(db_url, postgres_base_url):
+    # Compared first, so a failure prints no URL.
+    same = os.environ.get("FERRO_POSTGRES_URL") == postgres_base_url
+    assert same, "FERRO_POSTGRES_URL is not the local server's URL"
+    assert "FERRO_POSTGRES_PROVIDER" not in os.environ
+"""
+
+
+@pytest.mark.backend_matrix
+@pytest.mark.postgres_only
+def test_the_local_servers_url_is_what_every_reader_of_the_setting_gets(
+    tmp_path: Path, postgres_base_url: str
+):
+    """A child session or a docs output reads FERRO_POSTGRES_URL, so under
+    the local provider it reaches the server pytest-postgresql started."""
+    run = _run_suite_copy(
+        tmp_path,
+        "--db-backends=postgres",
+        env={
+            "FERRO_POSTGRES_PROVIDER": "local",
+            "OUTER_POSTGRES_URL": postgres_base_url,
+        },
+        probe=LOCAL_SERVER_PROBE,
     )
 
     assert run.returncode == pytest.ExitCode.OK, run.stdout + run.stderr

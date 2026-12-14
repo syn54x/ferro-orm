@@ -317,9 +317,25 @@ def _sweep_stale_postgres_names(base_url: str) -> list[str]:
     return swept
 
 
-def _pytest_postgresql_base_url(request: pytest.FixtureRequest) -> str:
+@pytest.fixture(scope="session")
+def postgres_server_url(request: pytest.FixtureRequest) -> Iterator[str]:
+    """The URL of the Postgres server this session tests against.
+
+    Under ``FERRO_POSTGRES_PROVIDER=local``, pytest-postgresql starts the
+    server, and its URL stands in for that setting as ``FERRO_POSTGRES_URL``
+    for the rest of the session, so a child session or any other reader of
+    the setting reaches the same server.
+    """
+    url = _available_postgres_url()
+    if url is not None:
+        yield url
+        return
+    if os.environ.get("FERRO_POSTGRES_PROVIDER") != LOCAL_POSTGRES_PROVIDER:
+        # Only a test that needs Postgres in a run that does not name it
+        # gets here: a run naming postgres is refused at session start.
+        pytest.skip("FERRO_POSTGRES_URL is not set: this test needs Postgres")
     try:
-        conn = request.getfixturevalue("postgresql")
+        server = request.getfixturevalue("postgresql_proc")
     except Exception as exc:
         pytest.fail(
             "pytest-postgresql could not start a local Postgres server. "
@@ -327,8 +343,19 @@ def _pytest_postgresql_base_url(request: pytest.FixtureRequest) -> str:
             "FERRO_POSTGRES_PROVIDER and set FERRO_POSTGRES_URL. "
             f"Original error: {exc}"
         )
-
-    return build_postgres_url_from_connection_params(conn.info.get_parameters())
+    url = build_postgres_url_from_connection_params(
+        {
+            "host": server.host,
+            "port": str(server.port),
+            "user": server.user,
+            "password": server.password,
+            "dbname": "postgres",
+        }
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("FERRO_POSTGRES_URL", url)
+        patch.delenv("FERRO_POSTGRES_PROVIDER")
+        yield url
 
 
 # This fixture ensures the Rust binary is actually loaded and working
@@ -360,7 +387,7 @@ def db_url(request: pytest.FixtureRequest, tmp_path: Path):
         yield f"sqlite:{db_file}?mode=rwc"
         return
 
-    base_url = _available_postgres_url() or _pytest_postgresql_base_url(request)
+    base_url = request.getfixturevalue("postgres_server_url")
 
     # The name's lock is held until everything named after it is dropped:
     # it is what keeps another session's sweep off a running test.
