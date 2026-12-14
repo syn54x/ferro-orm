@@ -1,6 +1,46 @@
 # CHANGELOG
 
 
+## v0.33.0 (2026-12-14)
+
+### Bug Fixes
+
+- A sibling set-config that lands as a pinned wrap opens is lost to its rollback (#1201)
+  ([#1205](https://github.com/syn54x/ferro-orm/pull/1205),
+  [`c0b73a1`](https://github.com/syn54x/ferro-orm/commit/c0b73a1b12fa2958d2171f4880eb48967cea3a1d))
+
+- The many-to-many refusal of _exists_for can name a Reverse the target already has, and splits a
+  label to find the relation (#1206) ([#1207](https://github.com/syn54x/ferro-orm/pull/1207),
+  [`442441d`](https://github.com/syn54x/ferro-orm/commit/442441daa85f324de311fc2479dee73d5445bff2))
+
+- The many-to-many refusal of _exists_for prints a placeholder (#1200)
+  ([#1203](https://github.com/syn54x/ferro-orm/pull/1203),
+  [`731f0e8`](https://github.com/syn54x/ferro-orm/commit/731f0e8b9ebebba91a05d5134fb4ed119f263b63))
+
+### Documentation
+
+- _exists_for says a sort over a relation narrows the test as it narrows all() (#1199)
+  ([#1204](https://github.com/syn54x/ferro-orm/pull/1204),
+  [`a6fb35d`](https://github.com/syn54x/ferro-orm/commit/a6fb35dc4163a15273916ee35a3802ec375429df))
+
+### Features
+
+- REST parent rule: a child resource serves only rows its parent resource reaches (#1184)
+  ([#1195](https://github.com/syn54x/ferro-orm/pull/1195),
+  [`6c04fde`](https://github.com/syn54x/ferro-orm/commit/6c04fde1ecfb7b28bd5df545a2735cc7549705f2))
+
+### Testing
+
+- Fail a run that asks for Postgres when no server can serve it
+  ([#1202](https://github.com/syn54x/ferro-orm/pull/1202),
+  [`dc62f9a`](https://github.com/syn54x/ferro-orm/commit/dc62f9a2ce715f837a8bd61394e1cb79c4487ddf))
+
+### Breaking Changes
+
+- Three calls that worked in v0.32.0 now raise `TypeError` when the app builds them, each naming its
+  fix.
+
+
 ## v0.32.0 (2026-12-12)
 
 ### Bug Fixes
