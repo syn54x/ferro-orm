@@ -1104,8 +1104,8 @@ def test_a_child_whose_parent_rule_names_another_resource_than_the_router_is_ref
         f"{router}(children={{'players': ...}}): Resource(SubroutePlayer) declares "
         "within={'team_id': Resource(SubrouteTeam)} with another SubrouteTeam "
         "resource than this router serves, so its own routes would check team_id "
-        "under other rules than the players sub-route reads the team through. Fix "
-        "it: declare within={'team_id': <the SubrouteTeam resource this router "
+        "under other rules than the players sub-route reads each SubrouteTeam "
+        "through. Fix it: declare within={'team_id': <the SubrouteTeam resource this router "
         "serves>} on Resource(SubroutePlayer)."
     )
 

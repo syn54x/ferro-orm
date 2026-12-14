@@ -43,7 +43,7 @@ The body is sent as `application/problem+json`, the same on FastAPI and Litestar
 
 ## When Ferro answers it
 
-- `POST` on the root and `PATCH /{<primary key>}` of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the row repeats a unique value or its foreign key names a row that does not exist. A key naming a parent the resource's parent rule hides answers the same `detail` and `field`, sent before the save, so a client cannot tell a hidden parent from a missing one.
+- `POST` on the root and `PATCH /{<primary key>}` of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the row repeats a unique value or its foreign key names a row that does not exist. A key with a parent rule is checked through the parent's resource before the save, so a parent that does not exist and one the rule hides answer the same `detail` and `field`, ahead of any unique value or check the same body breaks. A client cannot tell a hidden parent from a missing one.
 - `DELETE /{<primary key>}` on either router, when another row's foreign key still names the row and does not let it go.
 - [`Resource.create`][ferro.rest.Resource.create], [`Resource.update`][ferro.rest.Resource.update] and [`Resource.delete`][ferro.rest.Resource.delete] raise it as a [`Problem`][ferro.rest.Problem], so a route you write that calls them answers the same body.
 - [`problem_for`][ferro.rest.problem_for] maps a `UniqueViolationError` or a `ForeignKeyViolationError` to it. Pass `from_delete=True` for a foreign-key error your own delete raised, as `Resource.delete` does.

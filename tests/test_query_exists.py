@@ -709,9 +709,7 @@ async def test_exists_for_keeps_the_rows_whose_key_names_one_of_the_querys_rows(
         groceries = ExTxn.where(lambda ex_txn: ex_txn.category.name == "Groceries")
 
         named = ExLine.where(lambda ex_line: groceries.exists_for(ex_line.txn_id))
-        not_named = ExLine.where(
-            lambda ex_line: ~groceries.exists_for(ex_line.txn_id)
-        )
+        not_named = ExLine.where(lambda ex_line: ~groceries.exists_for(ex_line.txn_id))
 
         assert await _amounts(named) == [-1000]
         assert await named.count() == 1
@@ -741,7 +739,7 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
     assert str(traversed.value) == (
         "exists_for(ex_line.txn.category_id) needs a column of the lambda's own "
         "row, and this one follows a relation. Fix it: pass a foreign-key column "
-        "to ExTxn, as exists_for(ex_line.txn_id)."
+        "to ExTxn read from the row itself, as exists_for(ex_line.<column>)."
     )
     assert str(not_a_column.value) == (
         "exists_for(7) needs a foreign-key column read from the lambda's row. "

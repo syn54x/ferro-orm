@@ -12,7 +12,9 @@ Every query the ORM runs is sent as one versioned JSON document.
 #
 # Friend contract: compile_query reads the query's build state (where_clause,
 # order_by_clause, _limit, _offset, _after, _before, _joins, _explicit_edges,
-# _includes, _m2m_context, _projection) directly. The builder owns chain-time
+# _includes, _m2m_context, _projection) directly, and `Query.exists_for`
+# lowers a query's joins through the same `_serialize_joins`, so an existence
+# test and a fetch of one query join alike. The builder owns chain-time
 # validation and state; this module owns everything whose output is wire
 # shape.
 

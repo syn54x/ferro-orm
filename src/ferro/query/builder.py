@@ -46,6 +46,7 @@ from .._core import (
 from .._unloaded import is_unloaded
 from .nodes import (
     AggregateExpr,
+    ExistsTest,
     FieldProxy,
     Predicate,
     QueryNode,
@@ -63,6 +64,9 @@ from .rows import Row, Rows
 from .wire import (
     M2mContext,
     OrderByEntry,
+    QueryJoinHop,
+    _serialize_joins,
+    _target_pk_column,
     compile_query,
     model_identity,
     path_edges,
@@ -183,6 +187,16 @@ def _resolve_update_recipe(
     if not result:
         raise ValueError("update() recipe must assign at least one column")
     return result
+
+
+def _foreign_key_target(options: Any) -> type | None:
+    """The model a field's `foreign_key=` names, resolving a model's name, or `None`."""
+    from ..registry import REGISTRY
+
+    target = options.foreign_key
+    if isinstance(target, str):
+        target = REGISTRY.resolve_reference(target, default=None)
+    return target if isinstance(target, type) else None
 
 
 def _register_join_paths(node: QueryNode, joins: dict[tuple[str, ...], str]) -> None:
@@ -1656,6 +1670,113 @@ class Query(Generic[T]):
             ```
         """
         return await self._count("exists") > 0
+
+    def exists_for(self: "Query[T]", key: Any) -> QueryNode:
+        """Build the condition that a row's foreign key names one of this query's rows.
+
+        The query becomes a correlated `EXISTS` inside another query's
+        `where()`: its conditions, and the joins its own relation paths
+        need, render inside the subquery, which looks the row up by its
+        primary key. Sort keys and `include()` do not change which rows
+        exist, so they are left out. Negate it with `~`.
+
+        Args:
+            key: A foreign-key column to this query's model, read from the
+                lambda's own row, as `post.author_id`.
+
+        Returns:
+            A condition for another query's `where()` lambda.
+
+        Raises:
+            TypeError: `key` is not a column of the lambda's own row, or is
+                not a foreign key to this query's model; it names the column
+                to pass.
+            ValueError: The query has `limit()`, `offset()`, `after()`,
+                `before()` or `for_update()`, or is a many-to-many
+                relation's query, which an existence test cannot carry.
+
+        Examples:
+            ```python {test=run prelude=reference}
+            ada = Author.where(lambda author: author.name == "Ada Lovelace")
+            posts = await Post.where(lambda post: ada.exists_for(post.author_id)).all()
+            assert [post.title for post in posts] == ["Notes on the Analytical Engine"]
+            ```
+        """
+        model = self.model_cls
+        name = model.__name__  # ty: ignore[unresolved-attribute]
+        if not isinstance(key, FieldProxy):
+            raise TypeError(
+                f"exists_for({key!r}) needs a foreign-key column read from the "
+                "lambda's row. Fix it: pass one, as exists_for(<row>.<column>)."
+            )
+        shown, owner, column = key._dotted(), key._owner, key.column
+        if key.path or owner is None:
+            raise TypeError(
+                f"exists_for({shown}) needs a column of the lambda's own row, and "
+                f"this one follows a relation. Fix it: pass a foreign-key column "
+                f"to {name} read from the row itself, as "
+                f"exists_for({key._root}.<column>)."
+            )
+        targets = {
+            field: _foreign_key_target(options)
+            for field, options in getattr(owner, "__ferro_fields__", {}).items()
+            if options.foreign_key is not None
+        }
+        if targets.get(column) is not model:
+            what = (
+                f"{column} is a foreign key to {targets[column].__name__}"
+                if targets.get(column) is not None
+                else f"{column} is not a foreign key"
+            )
+            keys = [field for field, target in targets.items() if target is model]
+            fix = (
+                f"pass a foreign-key column to {name}, as "
+                f"exists_for({key._root}.{keys[0]})"
+                if keys
+                else f"declare a column of {owner.__name__} with "
+                f"Field(foreign_key={name}) and pass it"
+            )
+            raise TypeError(
+                f"exists_for({shown}): {what}, and this query reads {name} rows. "
+                f"Fix it: {fix}."
+            )
+        carried = [
+            call
+            for call, held in (
+                ("limit()", self._limit is not None),
+                ("offset()", self._offset is not None),
+                ("after()", self._after is not None),
+                ("before()", self._before is not None),
+                ("for_update()", self._for_update),
+                ("a many-to-many owner", self._m2m_context is not None),
+            )
+            if held
+        ]
+        if carried:
+            listed = (
+                carried[0]
+                if len(carried) == 1
+                else f"{', '.join(carried[:-1])} and {carried[-1]}"
+            )
+            raise ValueError(
+                f"exists_for() tests whether any row of the query matches, and this "
+                f"query has {listed}. Fix it: drop {listed} from the query."
+            )
+        hop = QueryJoinHop(
+            relation=column,
+            from_column=column,
+            to_table=model.__ferro_table__,  # ty: ignore[unresolved-attribute]
+            to_column=_target_pk_column(model),
+            target=model,
+        )
+        return QueryNode(
+            exists=ExistsTest(
+                hops=(hop,),
+                where=tuple(self.where_clause),
+                joins=_serialize_joins(self),
+                owner=owner,
+            )
+        )
 
     def _m2m_keys(self, verb: str, instances: tuple[Any, ...]) -> list[Any]:
         """Return the wire-form primary keys of related instances, refusing unfit ones.
