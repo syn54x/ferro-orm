@@ -989,6 +989,15 @@ pub async fn hold_pinned_connection(
 /// That is the whole point of the mode: the transaction costs a `BEGIN`, not a
 /// `BEGIN` plus a re-application.
 ///
+/// It takes the session's settings lock before it reads the settings version
+/// and sends `BEGIN`, so a `set_config` that recorded before the read has
+/// delivered before the `BEGIN`.
+///
+/// # Returns
+/// The settings version read under the lock, which the block keeps to tell
+/// whether the settings moved while it was open; `None` when the session is
+/// gone.
+///
 /// # Errors
 /// `PyRuntimeError` when `BEGIN` fails or the pinned connection was discarded.
 pub async fn begin_on_pinned(
