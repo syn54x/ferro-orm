@@ -145,6 +145,7 @@ class RelationshipDescriptor(BaseModel):
                 self.target_col,
                 pk_val,
                 label=f"{type(instance).__name__.lower()}.{self.field_name}",
+                owner=type(instance).__name__,
             )
 
         fk_field = self.fk_column

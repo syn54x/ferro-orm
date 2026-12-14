@@ -533,6 +533,15 @@ class ExUser(Model):
     tags: Relation[list["ExTag"]] = Reverse("users")
 
 
+class ExLabel(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+
+
+class ExParcel(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    labels: Relation[list[ExLabel]] = ManyToMany(through="exparcel_labels")
+
+
 async def _seed_tags() -> dict[str, object]:
     admin = await ExTag.create(name="admin")
     beta = await ExTag.create(name="beta")
@@ -723,6 +732,7 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
     await connect(db_url, auto_migrate=True)
     async with engines.session():
         members = (await _seed_tags())["admin"].users
+        one_sided = (await ExParcel.create()).labels
     txns = ExTxn.select()
     with pytest.raises(TypeError) as other_model:
         ExLine.where(lambda ex_line: txns._exists_for(ex_line.category_id))
@@ -742,6 +752,8 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
         )
     with pytest.raises(ValueError) as many_to_many:
         ExLine.where(lambda ex_line: members._exists_for(ex_line.txn_id))
+    with pytest.raises(ValueError) as one_sided_many_to_many:
+        ExLine.where(lambda ex_line: one_sided._exists_for(ex_line.txn_id))
 
     assert str(other_model.value) == (
         "_exists_for(ex_line.category_id): category_id is a foreign key to ExCat, "
@@ -780,4 +792,13 @@ async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix
         "from ExUser with a where() over the join, as ExUser.where(lambda ex_user: "
         "ex_user.tags.exists(...)), or serve the members through the membership "
         "sub-route or page(member_of=...)."
+    )
+    assert str(one_sided_many_to_many.value) == (
+        "_exists_for() cannot test exparcel.labels, a many-to-many relation's "
+        "query: it keeps only the ExLabel rows linked to one owner, and an "
+        "existence test would drop that link and test every ExLabel row. Fix it: "
+        'declare ex_parcels: Relation[list[ExParcel]] = Reverse("labels") on '
+        "ExLabel and start the query from ExLabel with a where() over the join, "
+        "as ExLabel.where(lambda ex_label: ex_label.ex_parcels.exists(...)), or "
+        "serve the members through the membership sub-route or page(member_of=...)."
     )
