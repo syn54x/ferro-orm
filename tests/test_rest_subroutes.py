@@ -129,7 +129,11 @@ class SubrouteLeague(Model):
 
 class SubrouteClub(Model):
     __ferro_table__ = "subroute_club"
-    __ferro_dtos__ = {"ClubCard": Read(lambda club: (club.id, club.league_id))}
+    __ferro_dtos__ = {
+        "ClubCard": Read(lambda club: (club.id, club.league_id)),
+        "ClubSigned": Write(lambda club: (club.league_id,)),
+        "ClubMove": Update(lambda club: (club.league_id,)),
+    }
 
     id: int | None = Field(default=None, primary_key=True)
     league_id: int = Field(foreign_key=SubrouteLeague)
@@ -959,47 +963,69 @@ HIDING_TEAMS = {
         ),
         "scope= and where=",
     ),
+    # Postgres row security alone, with no scope: each tenant reads only its leagues.
+    "row-security": (
+        Resource(SubrouteLeague, read=SubrouteLeague.dtos()["LeagueCard"]),
+        "row security",
+    ),
 }
 
-# Each parent model's child: its model, read DTO, the write and update DTOs listing the key, and the key.
+# Each parent model's child: its model, read DTO, the write and update DTOs
+# listing the key, the key, and the parent's relation naming the children.
 CHILD_OF: dict[type[Model], tuple[Any, ...]] = {
-    SubrouteTeam: (SubroutePlayer, PlayerCard, PlayerSigned, PlayerMove, "team_id"),
+    SubrouteTeam: (
+        SubroutePlayer,
+        PlayerCard,
+        PlayerSigned,
+        PlayerMove,
+        "team_id",
+        "players",
+    ),
     SubrouteSquad: (
         SubrouteSquadPlayer,
         SubrouteSquadPlayer.dtos()["SquadPlayerCard"],
         SubrouteSquadPlayer.dtos()["SquadPlayerSigned"],
         SubrouteSquadPlayer.dtos()["SquadPlayerMove"],
         "squad_id",
+        "players",
+    ),
+    SubrouteLeague: (
+        SubrouteClub,
+        SubrouteClub.dtos()["ClubCard"],
+        SubrouteClub.dtos()["ClubSigned"],
+        SubrouteClub.dtos()["ClubMove"],
+        "league_id",
+        "clubs",
     ),
 }
 
 
 def _child_listing_the_key(
-    parent: Resource[Any], dto: str, *, within: bool
+    parent: Resource[Any], dto: str, *, within: Resource[Any] | None
 ) -> tuple[Resource[Any], Any]:
     """A child of `parent` whose update DTO, or unserved create DTO, lists the key, and that DTO."""
-    model, card, signed, move, key = CHILD_OF[parent.model]
+    model, card, signed, move, key, _ = CHILD_OF[parent.model]
     options: dict[str, Any] = (
         {"update": move}
         if dto == "update"
         else {"create": signed, "routes": ("page", "get")}
     )
-    if within:
-        options["within"] = {key: parent}
+    if within is not None:
+        options["within"] = {key: within}
     return Resource(model, read=card, **options), move if dto == "update" else signed
 
 
 def _teams_router(framework: str, parent: Resource[Any], child: Resource[Any]) -> Any:
-    """The parent's router serving `child` under each row as players; building touches no database."""
+    """The parent's router serving `child` under each row; building touches no database."""
     router: Any = FastAPIRouter if framework == "fastapi" else LitestarRouter
     root = "prefix" if framework == "fastapi" else "path"
     context = auth.fastapi_context if framework == "fastapi" else auth.litestar_context
-    players_router = router(child, **{root: "/players"}, context=context)
+    child_router = router(child, **{root: "/children"}, context=context)
     return router(
         parent,
         **{root: "/teams"},
         context=context,
-        children={"players": players_router},
+        children={CHILD_OF[parent.model][-1]: child_router},
     )
 
 
@@ -1010,26 +1036,27 @@ def test_a_children_router_whose_child_could_set_the_key_to_a_hidden_parent_is_r
     framework, hiding, dto
 ):
     parent, hides = HIDING_TEAMS[hiding]
-    child, listing = _child_listing_the_key(parent, dto, within=False)
-    model, key = child.model.__name__, CHILD_OF[parent.model][-1]
+    child, listing = _child_listing_the_key(parent, dto, within=None)
+    *_, key, name = CHILD_OF[parent.model]
+    model, target = child.model.__name__, parent.model.__name__
     router = "FastAPIRouter" if framework == "fastapi" else "LitestarRouter"
     with pytest.raises(TypeError) as refused:
         _teams_router(framework, parent, child)
     assert str(refused.value) == (
-        f"{router}(children={{'players': ...}}): {listing.__name__} lists {key}, so a "
-        f"client could set it to a {parent.model.__name__} the parent resource hides "
-        f"with its {hides}, and Resource({model}) declares no parent rule for {key}. "
-        f"Fix it: declare within={{{key!r}: <the {parent.model.__name__} resource>}} "
+        f"{router}(children={{{name!r}: ...}}): {listing.__name__} lists {key}, so a "
+        f"client could set it to a {target} the parent resource hides with its "
+        f"{hides}, and Resource({model}) declares no parent rule for {key}. Fix it: "
+        f"declare within={{{key!r}: <the {target} resource this router serves>}} "
         f"on Resource({model}), or leave {key} out of {listing.__name__}."
     )
-    if (framework, hiding, dto) == ("fastapi", "scope", "update"):
+    if (framework, hiding, dto) == ("fastapi", "row-security", "update"):
         assert str(refused.value) == (
-            "FastAPIRouter(children={'players': ...}): PlayerMove lists team_id, so "
-            "a client could set it to a SubrouteTeam the parent resource hides with "
-            "its scope=, and Resource(SubroutePlayer) declares no parent rule for "
-            "team_id. Fix it: declare within={'team_id': <the SubrouteTeam "
-            "resource>} on Resource(SubroutePlayer), or leave team_id out of "
-            "PlayerMove."
+            "FastAPIRouter(children={'clubs': ...}): ClubMove lists league_id, so a "
+            "client could set it to a SubrouteLeague the parent resource hides with "
+            "its row security, and Resource(SubrouteClub) declares no parent rule "
+            "for league_id. Fix it: declare within={'league_id': <the "
+            "SubrouteLeague resource this router serves>} on Resource(SubrouteClub), "
+            "or leave league_id out of ClubMove."
         )
 
 
@@ -1039,13 +1066,48 @@ def test_a_children_router_whose_child_could_set_the_key_to_a_hidden_parent_is_r
 def test_a_children_router_builds_when_the_child_checks_the_parent_or_none_is_hidden(
     framework, hiding, dto
 ):
-    """A child with a parent rule for the key, or under a teams resource reaching every row, is served."""
+    """A child whose parent rule names this router's resource, or under one reaching every row, is served."""
     parent = teams if hiding == "none" else HIDING_TEAMS[hiding][0]
-    child, _ = _child_listing_the_key(parent, dto, within=hiding != "none")
+    child, _ = _child_listing_the_key(
+        parent, dto, within=None if hiding == "none" else parent
+    )
     built = _teams_router(framework, parent, child)
     # Litestar spells the path parameter with its type, as {id:int}.
     paths = [re.sub(r":\w+}", "}", route.path) for route in built.routes]
-    assert "/teams/{id}/players" in paths, paths
+    assert f"/teams/{{id}}/{CHILD_OF[parent.model][-1]}" in paths, paths
+
+
+@pytest.mark.parametrize(
+    ("parent", "named", "dto"),
+    [
+        (scoped_teams, teams, "update"),
+        (scoped_teams, HIDING_TEAMS["scope-and-where"][0], "unserved-create"),
+        # A child that cannot set the key is refused too: its reads would
+        # check the team under other rules than the sub-route fetches it by.
+        (teams, scoped_teams, None),
+    ],
+    ids=["looser", "other-hiding", "under-an-unrestricted-parent"],
+)
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_a_child_whose_parent_rule_names_another_resource_than_the_router_is_refused(
+    framework, parent, named, dto
+):
+    child = (
+        Resource(SubroutePlayer, read=PlayerCard, within={"team_id": named})
+        if dto is None
+        else _child_listing_the_key(parent, dto, within=named)[0]
+    )
+    router = "FastAPIRouter" if framework == "fastapi" else "LitestarRouter"
+    with pytest.raises(TypeError) as refused:
+        _teams_router(framework, parent, child)
+    assert str(refused.value) == (
+        f"{router}(children={{'players': ...}}): Resource(SubroutePlayer) declares "
+        "within={'team_id': Resource(SubrouteTeam)} with another SubrouteTeam "
+        "resource than this router serves, so its own routes would check team_id "
+        "under other rules than the players sub-route reads the team through. Fix "
+        "it: declare within={'team_id': <the SubrouteTeam resource this router "
+        "serves>} on Resource(SubroutePlayer)."
+    )
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)
@@ -1067,7 +1129,7 @@ def test_a_served_create_listing_the_key_names_within_when_the_parent_hides_rows
         "PlayerSigned lists team_id, which the players sub-route fills from the "
         "path key 'id', so a client could set it. Fix it: leave team_id out of "
         "PlayerSigned, or leave 'players' out of children= and declare "
-        "within={'team_id': <the SubrouteTeam resource>} on "
+        "within={'team_id': <the SubrouteTeam resource this router serves>} on "
         "Resource(SubroutePlayer)."
     )
     assert str(checked_refusal.value) == (
