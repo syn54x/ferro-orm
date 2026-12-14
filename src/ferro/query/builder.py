@@ -1703,7 +1703,7 @@ class Query(Generic[T]):
             ```
         """
         model = self.model_cls
-        name = model.__name__  # ty: ignore[unresolved-attribute]
+        name = model.__name__
         if not isinstance(key, FieldProxy):
             raise TypeError(
                 f"exists_for({key!r}) needs a foreign-key column read from the "
@@ -1722,11 +1722,12 @@ class Query(Generic[T]):
             for field, options in getattr(owner, "__ferro_fields__", {}).items()
             if options.foreign_key is not None
         }
-        if targets.get(column) is not model:
+        target = targets.get(column)
+        if target is not model:
             what = (
-                f"{column} is a foreign key to {targets[column].__name__}"
-                if targets.get(column) is not None
-                else f"{column} is not a foreign key"
+                f"{column} is not a foreign key"
+                if target is None
+                else f"{column} is a foreign key to {target.__name__}"
             )
             keys = [field for field, target in targets.items() if target is model]
             fix = (
