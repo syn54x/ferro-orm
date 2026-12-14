@@ -27,7 +27,9 @@ import pytest
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient as FastAPIClient
 from litestar import Litestar, Request
+from litestar import get as litestar_get
 from litestar.connection import ASGIConnection
+from litestar.di import NamedDependency, Provide
 from litestar.exceptions import PermissionDeniedException
 from litestar.handlers.base import BaseRouteHandler
 from litestar.testing import TestClient as LitestarClient
@@ -323,25 +325,25 @@ def _errors_logged() -> Iterator[list[logging.LogRecord]]:
 @pytest.mark.backend_matrix
 async def test_page_member_of_pages_one_owners_members_under_the_scope(db_url):
     rows = await _seed(db_url)
-    league_a = {"league": "a"}
+    east_a = {"league": "a", "region": "east"}
     async with engines.session():
         first = await players.page(
-            league_a,
+            east_a,
             sort="-rating",
             limit=2,
-            member_of=(MembershipTournament, "players", rows.open),
+            member_of=(tournaments, "players", rows.open),
         )
         rest = await players.page(
-            league_a,
+            east_a,
             sort="-rating",
             limit=2,
             after=first.next_cursor,
-            member_of=(MembershipTournament, "players", rows.open),
+            member_of=(tournaments, "players", rows.open),
         )
         entered = await tournaments.page(
-            {"region": "east"},
+            east_a,
             sort="name",
-            member_of=(MembershipPlayer, "tournaments", rows.bob),
+            member_of=(players, "tournaments", rows.bob),
         )
 
     listed = first.items + rest.items
@@ -352,6 +354,90 @@ async def test_page_member_of_pages_one_owners_members_under_the_scope(db_url):
     assert [card.club and card.club.name for card in listed] == [None, "Reds", "Reds"]
     # Bob's tournaments in the east region: Far is in the west.
     assert [card.name for card in entered.items] == ["Cup", "Open"]
+
+
+async def fastapi_entrant_context(
+    x_region: str | None = Header(default=None),
+    x_league: str | None = Header(default=None),
+) -> dict[str, Any]:
+    return {"region": x_region, "league": x_league}
+
+
+async def litestar_entrant_context(request: Request) -> dict[str, Any]:
+    return {
+        "region": request.headers.get("x-region"),
+        "league": request.headers.get("x-league"),
+    }
+
+
+def _with_entrants(framework: str) -> Any:
+    """The membership app, with a hand-written route paging a tournament's entrants."""
+    served = _app(framework)
+    if framework == "fastapi":
+
+        @served.get("/tournaments/{tournament_id}/entrants")
+        async def entrants(
+            tournament_id: int, context=Depends(fastapi_entrant_context)
+        ) -> list[str]:
+            async with engines.session():
+                page = await players.page(
+                    context, member_of=(tournaments, "players", tournament_id)
+                )
+            return [card.name for card in page.items]
+
+        return served
+
+    @litestar_get(
+        "/tournaments/{tournament_id:int}/entrants",
+        dependencies={"context": Provide(litestar_entrant_context)},
+    )
+    async def entrants_litestar(
+        tournament_id: int, context: NamedDependency[dict[str, Any]]
+    ) -> list[str]:
+        async with engines.session():
+            page = await players.page(
+                context, member_of=(tournaments, "players", tournament_id)
+            )
+        return [card.name for card in page.items]
+
+    served.register(entrants_litestar)
+    return served
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_hand_written_member_of_route_answers_a_hidden_tournament_as_its_get(
+    db_url, framework, statement_records
+):
+    rows = await _seed(db_url)
+    app = _with_entrants(framework)
+    client_of = (
+        functools.partial(FastAPIClient, app, raise_server_exceptions=False)
+        if framework == "fastapi"
+        else functools.partial(LitestarClient, app=app)
+    )
+    with client_of() as client:
+        opened = _answer(
+            client.get(f"/tournaments/{rows.open}/entrants", headers=HEADERS)
+        )
+        statement_records.clear()
+        far = _answer(client.get(f"/tournaments/{rows.far}/entrants", headers=HEADERS))
+        far_members_read = [
+            record.sql
+            for record in statement_records
+            if "membership_player" in record.sql
+        ]
+        far_got = _answer(client.get(f"/tournaments/{rows.far}", headers=HEADERS))
+        missing = _answer(client.get("/tournaments/999/entrants", headers=HEADERS))
+
+    # Ed is in league b; the rest in primary-key order.
+    assert opened == (200, JSON, ["Ada", "Bob", "Cy"])
+    assert (
+        far == far_got == (404, PROBLEM, _not_found("MembershipTournament", rows.far))
+    )
+    assert far_members_read == []
+    assert missing == (404, PROBLEM, _not_found("MembershipTournament", 999))
 
 
 # -- one request/answer table, on both frameworks ---------------------------------------
@@ -388,9 +474,9 @@ async def test_a_membership_request_table_answers_alike_on_both_frameworks(
         ).json()
         async with engines.session():
             direct = await players.page(
-                {"league": "a"},
+                {"league": "a", "region": "east"},
                 sort="-rating",
-                member_of=(MembershipTournament, "players", rows.open),
+                member_of=(tournaments, "players", rows.open),
             )
         for send in (client.put, client.put):
             sent = send(di, headers=HEADERS)
@@ -952,13 +1038,9 @@ async def test_member_of_names_the_models_many_to_many_relations(db_url):
     await _seed(db_url)
     async with engines.session():
         with pytest.raises(TypeError) as not_many:
-            await players.page(
-                {"league": "a"}, member_of=(MembershipTournament, "name", 1)
-            )
+            await players.page({"league": "a"}, member_of=(tournaments, "name", 1))
         with pytest.raises(TypeError) as other_target:
-            await players.page(
-                {"league": "a"}, member_of=(MembershipPlayer, "tournaments", 1)
-            )
+            await players.page({"league": "a"}, member_of=(players, "tournaments", 1))
 
     assert "MembershipTournament.name" in str(not_many.value)
     assert "players (to MembershipPlayer)" in str(not_many.value)
@@ -967,6 +1049,30 @@ async def test_member_of_names_the_models_many_to_many_relations(db_url):
     )
     for refusal in (not_many, other_target):
         assert "Fix it" in str(refusal.value), refusal.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+async def test_member_of_given_a_model_is_refused_naming_the_resource_form(
+    db_url, statement_records
+):
+    rows = await _seed(db_url)
+    context = {"league": "a", "region": "east"}
+    statement_records.clear()
+    async with engines.session():
+        with pytest.raises(TypeError) as a_model:
+            await players.page(
+                context, member_of=(MembershipTournament, "players", rows.open)
+            )
+        with pytest.raises(TypeError) as a_name:
+            await players.page(context, member_of=("tournaments", "players", rows.open))
+
+    assert "MembershipTournament" in str(a_model.value)
+    assert "'tournaments'" in str(a_name.value)
+    for refusal in (a_model, a_name):
+        assert "Resource" in str(refusal.value), refusal.value
+        assert "Fix it" in str(refusal.value), refusal.value
+    assert statement_records == []
 
 
 @pytest.mark.parametrize("framework", FRAMEWORKS)

@@ -38,14 +38,14 @@ The body is sent as `application/problem+json`, the same on FastAPI and Litestar
 | --- | --- |
 | A unique value of one field, the primary key included | `Another <Model> already has this <field>.` |
 | A unique value across several fields | `Another <Model> already has these values.` |
-| A foreign key naming a row that does not exist | `The <field> names a <Target> that does not exist.` |
+| A foreign key naming a row that does not exist, or a parent the resource's parent rule hides | `The <field> names a <Target> that does not exist.` |
 | A delete another row's foreign key blocks | `This change would leave a reference to a row that does not exist.` |
 
 ## When Ferro answers it
 
-- `POST` on the root of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the new row repeats a unique value or its foreign key names a row that does not exist.
+- `POST` on the root and `PATCH /{<primary key>}` of a [`FastAPIRouter`][ferro.rest.fastapi.FastAPIRouter] or a [`LitestarRouter`][ferro.rest.litestar.LitestarRouter], when the row repeats a unique value or its foreign key names a row that does not exist. A key with a parent rule is checked through the parent's resource before the save, so a parent that does not exist and one the rule hides answer the same `detail` and `field`, ahead of any unique value or check the same body breaks. A client cannot tell a hidden parent from a missing one.
 - `DELETE /{<primary key>}` on either router, when another row's foreign key still names the row and does not let it go.
-- [`Resource.create`][ferro.rest.Resource.create] and [`Resource.delete`][ferro.rest.Resource.delete] raise it as a [`Problem`][ferro.rest.Problem], so a route you write that calls them answers the same body.
+- [`Resource.create`][ferro.rest.Resource.create], [`Resource.update`][ferro.rest.Resource.update] and [`Resource.delete`][ferro.rest.Resource.delete] raise it as a [`Problem`][ferro.rest.Problem], so a route you write that calls them answers the same body.
 - [`problem_for`][ferro.rest.problem_for] maps a `UniqueViolationError` or a `ForeignKeyViolationError` to it. Pass `from_delete=True` for a foreign-key error your own delete raised, as `Resource.delete` does.
 
 `field` is set only when the conflict is about exactly one field of the model written to, and the body never names the constraint, the table or a value. A unique value across several fields, and a blocked delete, name no field: a delete's foreign-key error means another row still points at the deleted one, even when that row is of the same model. The write is rolled back, so nothing is saved.

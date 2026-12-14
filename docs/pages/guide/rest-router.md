@@ -605,7 +605,7 @@ It prints:
 }
 ```
 
-`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
+`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a key to a row the parent resource's parent rule hides, such as a team the players resource's `within=` rule hides, answers the same body, so a client cannot learn which hidden teams exist. A key with a `within=` rule is checked through the parent's resource before the save, so a team that does not exist and a hidden one get that body even when the same request also repeats a unique value or breaks a check. A delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
 
 A value the database refuses, such as a check that fails, answers 422 with the invalid-value problem body. So does a create whose new row the resource's own `where` would hide, since the client's values put the row outside what the resource serves:
 
@@ -659,7 +659,7 @@ async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
     return card.model_dump()
 ```
 
-`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`.
+`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked, and opens its own `transaction(immediate=True)`, since a `within=` rule reads the parent before the save writes. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`. On SQLite, a transaction your app opens around either call must be opened with `transaction(immediate=True)` too: an `update`, and a `create` on a resource with `within=`, inside a plain `transaction()` is refused with a `RuntimeError` naming it, before anything is read.
 
 ## Relations
 
@@ -721,7 +721,7 @@ It prints:
 201 {'id': 5, 'name': 'Grace', 'team_id': 1}
 ```
 
-The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value.
+The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value. A players resource whose `update=` class lists `team_id` is refused too when the teams resource hides any team, with its `scope=`, its `where=`, its own `within=` or row security on the team model, unless the players resource declares `within={"team_id": teams}`, since its own `PATCH /players/{id}` would otherwise move a player onto a team the client cannot read. That `within=` must name the very resource the teams router serves: one naming another teams resource is refused, since the players routes would then check a team under other rules than the sub-route reads it by.
 
 The team is fetched first, through the teams resource's own get, so a team that does not exist, or one the teams resource's scope hides, answers 404 before any player is read:
 
@@ -762,20 +762,27 @@ A sub-route runs in one session, on the connection either router names with `usi
 
 A related model with its own access rules gets its own router, and is served under its parent through `children=`, whose checks follow it there. Nesting a forward relation in a read DTO (`nested=`, as `ArticleWithAuthor` nests the author) is a convenience for a display card: it reads the nested row in the parent's one statement, under the parent's rules, with no checks of its own.
 
-A route you write serves players under a team the same way, with `fixed=`, which `page` and `create` take beside the context:
+A route you write serves players under a team with `fixed=`, which `page` and `create` take beside the context. Declare the players resource `within=` the teams resource first, so every call it serves checks the team:
 
 ```python {test=compile reason="needs the app above"}
+players = Resource(
+    Player,
+    read=Player.dtos()["PlayerCard"],
+    create=Player.dtos()["PlayerCreate"],
+    within={"team_id": teams},
+)
+
+
 @app.get("/teams/{team_id}/roster")
 async def roster(team_id: int) -> list[str]:
     async with engines.session():
-        await teams.get({}, team_id)
         page = await players.page({}, fixed={"team_id": team_id})
     return [card.name for card in page.items]
 ```
 
 `page` adds `team_id == team_id` to the rows the players resource reaches, and `players.create({}, body, fixed={"team_id": team_id})` fills `team_id` on the new row as the scope fills its columns. A `fixed=` column that `scope=` or `server_values=` also fills is refused with a `TypeError`, and nothing is saved.
 
-`page(fixed=...)` and `create(..., fixed=...)` check only the players resource's own rules: neither looks at the team. So a route you write fetches the parent first, through its resource and with the context its rules read, as `await teams.get({}, team_id)` does in `roster` and as the routes Ferro writes do. A team the caller cannot reach then answers 404 before any player is read or written.
+`within={"team_id": teams}` is the players resource's parent rule: a player is reachable only when the teams resource would answer its team, under the same request context. So `page(fixed=...)`, `get`, `count`, `update` and `delete` leave out every player of a team the teams resource hides, through its scope, its `where` or its own `within=`. For such a team, `roster` answers an empty list, as it does for a team that does not exist, and `GET /players/9` for one of its players answers 404. A player whose `team_id` is null has no team to hide it, so only the players resource's own rules apply to it. The players resource reads the teams resource's context keys too, so the players router's `context=` returns them as well.
 
 ### Many-to-many membership
 
@@ -849,20 +856,19 @@ The list is the players resource's own page, with its read DTO, sorts, filters a
 
 `PUT` and `DELETE` are served only when the tournaments resource serves `update`, because adding a member changes the tournament: a tournaments resource with no `update=` gets no membership writes. The list is served only when the players resource serves `page`, as the list under a reverse relation is. Each membership route runs both routers' checks and reads each side under its own router's context, as a sub-route does. Adding or removing a member locks the tournament's row in `transaction(immediate=True)`, as an update locks its row, and only reads the player's row, so a players resource over a table your database role can only read still serves its rows as members. Two requests adding one player to one tournament at once, even one under `/tournaments` and one under `/players`, both answer 204 and leave one link: a link that is already there is left as it is.
 
-A route you write pages one row's members with `member_of=`, which `page` takes beside `fixed=`: the model that holds the relation, the relation's name and the row's key:
+A route you write pages one row's members with `member_of=`, which `page` takes beside `fixed=`: the resource that serves the parent rows, the name of a many-to-many relation of its model and the parent's key:
 
 ```python {test=compile reason="needs the app above"}
 @app.get("/tournaments/{tournament_id}/entrants")
 async def entrants(tournament_id: int) -> list[str]:
     async with engines.session():
-        await tournaments.get({}, tournament_id)
-        page = await players.page({}, member_of=(Tournament, "players", tournament_id))
+        page = await players.page({}, member_of=(tournaments, "players", tournament_id))
     return [card.name for card in page.items]
 ```
 
-`member_of=` adds the relation's join table to the rows the players resource reaches. A relation that is not a many-to-many relation of that model, or one that relates another model than the resource's, is refused with a `TypeError` naming the model's many-to-many relations.
+`page` reads the tournament through the tournaments resource first, under the context it is given. A tournament the caller cannot reach answers 404 with the same body as `GET /tournaments/{id}`, before any member is read, and so does one that does not exist. Then `member_of=` adds the relation's join table to the rows the players resource reaches.
 
-As in `roster`, `member_of=` checks only the players resource's rules, so `entrants` fetches the tournament first with `await tournaments.get({}, tournament_id)`, with the context the tournaments resource reads. A tournament the caller cannot reach then answers 404 before any member is read.
+A `TypeError` naming the fix refuses the call before any statement is sent when the first item is the `Tournament` model rather than its resource, when the relation is not a many-to-many relation of the resource's model, or when it relates another model than the players resource's.
 
 ## See also
 
