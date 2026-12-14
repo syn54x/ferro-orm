@@ -333,7 +333,28 @@ async def test_create_author(db_url):
         assert author.id is not None
 ```
 
-The `db_url` fixture gives each test its own SQLite file. Mark a test `backend_matrix` to run it against Postgres too when a server is available.
+The `db_url` fixture gives each test its own SQLite file. Mark a test `backend_matrix` to run it against Postgres too, or `postgres_only` to run it against Postgres alone.
+
+### Postgres tests
+
+A run tests Postgres when `--db-backends` names it. Point the suite at a server with `FERRO_POSTGRES_URL`, either in your environment or in a `.env` file at the root of your checkout:
+
+```bash
+# .env
+FERRO_POSTGRES_URL=postgresql://ferro:ferro@127.0.0.1:5432/ferro
+```
+
+Then run the tests against both databases:
+
+```bash
+uv run pytest --db-backends=sqlite,postgres -n 6
+```
+
+Each Postgres test gets its own schema on that server, dropped when the test ends. A run without `--db-backends` tests SQLite only and needs no server.
+
+If a run names `postgres` and no server is configured, or the configured one cannot be reached, it stops before running any test and says how to fix it. It never skips the Postgres tests and reports a green run. To run without Postgres, drop `postgres` from `--db-backends`.
+
+A Verify line that runs the docs examples passes `--db-backends=sqlite,postgres`, since many examples run on both databases.
 
 ### Rust tests
 

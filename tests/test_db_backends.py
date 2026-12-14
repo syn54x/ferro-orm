@@ -1,3 +1,7 @@
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -76,13 +80,12 @@ def test_parse_backend_option_validates_backend_names():
         db_backends.parse_backend_option("sqlite,mysql")
 
 
-def test_backends_for_test_respects_markers_and_available_postgres():
+def test_backends_for_test_respects_markers_and_selected_backends():
     assert db_backends.backends_for_test(
         ("sqlite", "postgres"),
         is_backend_matrix=True,
         is_sqlite_only=False,
         is_postgres_only=False,
-        has_postgres_url=True,
     ) == ("sqlite", "postgres")
 
     assert db_backends.backends_for_test(
@@ -90,16 +93,14 @@ def test_backends_for_test_respects_markers_and_available_postgres():
         is_backend_matrix=False,
         is_sqlite_only=True,
         is_postgres_only=False,
-        has_postgres_url=True,
     ) == ("sqlite",)
 
     assert (
         db_backends.backends_for_test(
-            ("sqlite", "postgres"),
+            ("sqlite",),
             is_backend_matrix=False,
             is_sqlite_only=False,
             is_postgres_only=True,
-            has_postgres_url=False,
         )
         == ()
     )
@@ -189,3 +190,73 @@ def test_pg_role_names_a_role_after_a_schema_of_the_tests_own_only(
     )
     with pytest.raises(ValueError, match="this test's own schemas"):
         pg_role("tenant", schema="public")
+
+
+def _run_suite_copy(tmp_path: Path, *args: str, env: dict[str, str]):
+    """Run a probe test under a copy of this suite's conftest, in a checkout
+    with no ``.env``, so only ``env`` can name a Postgres server."""
+    here = Path(__file__).parent
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    for name in ("__init__.py", "conftest.py", "db_backends.py"):
+        shutil.copy(here / name, suite / name)
+    (suite / "test_probe.py").write_text("def test_probe():\n    pass\n")
+    server_settings = {
+        "FERRO_POSTGRES_URL",
+        "FERRO_SUPABASE_URL",
+        "FERRO_POSTGRES_PROVIDER",
+    }
+    clean = {k: v for k, v in os.environ.items() if k not in server_settings}
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests", *args],
+        cwd=tmp_path,
+        env={**clean, **env},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_a_run_naming_postgres_with_no_server_is_refused_up_front(tmp_path: Path):
+    run = _run_suite_copy(tmp_path, "--db-backends=sqlite,postgres", env={})
+
+    assert run.returncode == pytest.ExitCode.USAGE_ERROR, run.stdout + run.stderr
+    assert "test_probe" not in run.stdout
+    assert (
+        "--db-backends names postgres, but no Postgres server is configured"
+        in run.stderr
+    )
+    assert "FERRO_POSTGRES_URL" in run.stderr
+    assert ".env" in run.stderr
+    assert "drop postgres from --db-backends" in run.stderr
+
+
+def test_a_run_naming_an_unreachable_postgres_is_refused_up_front(tmp_path: Path):
+    run = _run_suite_copy(
+        tmp_path,
+        "--db-backends=sqlite,postgres",
+        env={"FERRO_POSTGRES_URL": "postgresql://ferro:hunter2@127.0.0.1:1/ferro"},
+    )
+
+    assert run.returncode == pytest.ExitCode.USAGE_ERROR, run.stdout + run.stderr
+    assert "cannot reach the Postgres server" in run.stderr
+    assert "hunter2" not in run.stdout + run.stderr
+
+
+def test_a_default_run_needs_no_postgres_server(tmp_path: Path):
+    run = _run_suite_copy(tmp_path, env={})
+
+    assert run.returncode == pytest.ExitCode.OK, run.stdout + run.stderr
+    assert "1 passed" in run.stdout
+
+
+def test_a_run_may_name_postgres_for_the_local_provider(tmp_path: Path):
+    """``FERRO_POSTGRES_PROVIDER=local`` asks pytest-postgresql for a server,
+    which it starts when the first Postgres test asks for one."""
+    run = _run_suite_copy(
+        tmp_path,
+        "--db-backends=sqlite,postgres",
+        env={"FERRO_POSTGRES_PROVIDER": "local"},
+    )
+
+    assert run.returncode == pytest.ExitCode.OK, run.stdout + run.stderr

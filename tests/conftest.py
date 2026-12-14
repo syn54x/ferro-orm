@@ -13,6 +13,7 @@ import pytest
 
 from ferro import version
 from tests.db_backends import (
+    LOCAL_POSTGRES_PROVIDER,
     backends_for_test,
     build_postgres_url_from_connection_params,
     build_postgres_test_url,
@@ -100,20 +101,40 @@ def _interrupt_session(signum, frame):
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
-    """Sweep what killed runs left on the Postgres server, once per session."""
+    """Refuse a run that names Postgres with no server to give it, then sweep
+    what killed runs left on the server, once per session."""
     import psycopg
 
     config = session.config
-    if hasattr(config, "workerinput"):  # an xdist worker: the controller swept
+    if hasattr(config, "workerinput"):  # an xdist worker: the controller checked
+        return
+    if "postgres" not in _selected_backends(config):
+        return
+    if os.environ.get("FERRO_POSTGRES_PROVIDER") == LOCAL_POSTGRES_PROVIDER:
+        if not has_pytest_postgresql():
+            raise pytest.UsageError(
+                "FERRO_POSTGRES_PROVIDER=local needs pytest-postgresql: "
+                "run `uv sync`, or unset FERRO_POSTGRES_PROVIDER and set "
+                "FERRO_POSTGRES_URL."
+            )
         return
     base_url = _available_postgres_url()
-    if base_url is None or "postgres" not in _selected_backends(config):
-        return
+    if base_url is None:
+        raise pytest.UsageError(
+            "--db-backends names postgres, but no Postgres server is configured. "
+            "Set FERRO_POSTGRES_URL to a server's URL, or put "
+            "FERRO_POSTGRES_URL=<url> in .env at the root of your checkout; "
+            "or drop postgres from --db-backends."
+        )
     try:
         _connect_postgres_admin(base_url).close()
-    except psycopg.OperationalError:
-        # An unreachable server has nothing to sweep; its tests report it.
-        return
+    except psycopg.OperationalError as exc:
+        raise pytest.UsageError(
+            "--db-backends names postgres, but the tests cannot reach the "
+            f"Postgres server: {exc}. Start the server "
+            "or correct FERRO_POSTGRES_URL (in your environment or in .env at "
+            "the root of your checkout); or drop postgres from --db-backends."
+        ) from None
     config._ferro_swept_names = _sweep_stale_postgres_names(base_url)
 
 
@@ -135,10 +156,6 @@ def _available_postgres_url() -> str | None:
     return get_postgres_url(dict(os.environ), ENV_FILE)
 
 
-def _has_postgres_provider() -> bool:
-    return bool(_available_postgres_url()) or has_pytest_postgresql()
-
-
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "db_url" not in metafunc.fixturenames:
         return
@@ -152,7 +169,6 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         is not None,
         is_postgres_only=metafunc.definition.get_closest_marker("postgres_only")
         is not None,
-        has_postgres_url=_has_postgres_provider(),
     )
 
     if not test_backends:
@@ -162,7 +178,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
                 pytest.param(
                     None,
                     marks=pytest.mark.skip(
-                        reason="No Postgres provider is configured for Postgres-backed tests.",
+                        reason="--db-backends does not name postgres.",
                     ),
                 )
             ],
@@ -305,9 +321,10 @@ def _pytest_postgresql_base_url(request: pytest.FixtureRequest) -> str:
     try:
         conn = request.getfixturevalue("postgresql")
     except Exception as exc:
-        pytest.skip(
-            "pytest-postgresql could not start local Postgres. "
-            "Install Postgres server binaries or set FERRO_POSTGRES_URL. "
+        pytest.fail(
+            "pytest-postgresql could not start a local Postgres server. "
+            "Install the Postgres server binaries, or unset "
+            "FERRO_POSTGRES_PROVIDER and set FERRO_POSTGRES_URL. "
             f"Original error: {exc}"
         )
 
@@ -344,8 +361,6 @@ def db_url(request: pytest.FixtureRequest, tmp_path: Path):
         return
 
     base_url = _available_postgres_url() or _pytest_postgresql_base_url(request)
-    if not base_url:
-        pytest.skip("No Postgres provider is configured for Postgres-backed tests.")
 
     # The name's lock is held until everything named after it is dropped:
     # it is what keeps another session's sweep off a running test.
