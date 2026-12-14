@@ -1,7 +1,7 @@
 """The Postgres fixture of the testing how-to (docs/pages/howto/testing.md).
 
-``tests/test_docs_testing_fixtures.py`` runs it against a Postgres server
-when one is available (``FERRO_POSTGRES_URL`` or local server binaries).
+``tests/test_docs_testing_fixtures.py`` runs it in every run whose
+``--db-backends`` names ``postgres``, against the server the suite tests on.
 """
 
 # --8<-- [start:postgres]

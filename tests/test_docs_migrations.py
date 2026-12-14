@@ -931,11 +931,11 @@ def _run_lock_held(project: Path) -> Iterator[None]:
 
 
 def _postgres_base() -> str:
+    """The server ``postgres_server_url`` gave the test that needed it."""
     from tests.db_backends import get_postgres_url
 
     base = get_postgres_url(dict(os.environ), REPO_ROOT / ".env")
-    if not base:
-        pytest.skip("FERRO_POSTGRES_URL is not set: this output needs Postgres")
+    assert base, "request postgres_server_url before building a Postgres scenario"
     return base
 
 
@@ -985,6 +985,10 @@ def _drop_postgres_schemas(templates: list[Path]) -> None:
         if marker.exists():
             with psycopg.connect(_postgres_base(), autocommit=True) as admin:
                 admin.execute(f'DROP SCHEMA IF EXISTS "{marker.read_text()}" CASCADE')
+
+
+POSTGRES_SETUPS = {_ddl_lock_retry}
+"""The scenarios built on a Postgres server: their test asks for one first."""
 
 
 HELD_WHILE_RUNNING = {
@@ -1187,9 +1191,11 @@ def scenarios(tmp_path_factory: pytest.TempPathFactory):
 
 @pytest.mark.parametrize("output", sorted(OUTPUTS))
 def test_a_quoted_output_is_what_ferro_prints_without_a_terminal(
-    output: str, scenarios
+    output: str, scenarios, request: pytest.FixtureRequest
 ) -> None:
     setup, args = OUTPUTS[output]
+    if setup in POSTGRES_SETUPS:
+        request.getfixturevalue("postgres_server_url")
     project = scenarios(setup)
 
     with HELD_WHILE_RUNNING.get(output, lambda _project: nullcontext())(project):

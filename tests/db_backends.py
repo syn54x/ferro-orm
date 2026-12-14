@@ -67,22 +67,15 @@ def backends_for_test(
     is_backend_matrix: bool,
     is_sqlite_only: bool,
     is_postgres_only: bool,
-    has_postgres_url: bool,
 ) -> tuple[str, ...]:
     if is_sqlite_only:
         return ("sqlite",)
 
     if is_postgres_only:
-        return (
-            ("postgres",)
-            if has_postgres_url and "postgres" in selected_backends
-            else ()
-        )
+        return ("postgres",) if "postgres" in selected_backends else ()
 
     if is_backend_matrix:
-        if has_postgres_url:
-            return selected_backends
-        return tuple(backend for backend in selected_backends if backend != "postgres")
+        return selected_backends
 
     return ("sqlite",)
 

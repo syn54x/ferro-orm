@@ -273,10 +273,8 @@ async def test_user_in_its_own_schema(pg_db):
 
 @pytest.mark.postgres_only
 def test_pg_db_isolates_each_test_in_a_schema(
-    tmp_path: Path, postgres_base_url: str | None
+    tmp_path: Path, postgres_base_url: str
 ) -> None:
-    if postgres_base_url is None:
-        pytest.skip("No Postgres provider is configured.")
     _write_project(tmp_path)
     pg_dir = tmp_path / "tests" / "postgres"
     pg_dir.mkdir()

@@ -17,19 +17,14 @@ import pytest
 
 from tests.conftest import (
     ROOT_DIR,
-    _available_postgres_url,
     _connect_postgres_admin,
     _sweep_stale_postgres_names,
     _try_postgres_name_lock,
 )
 
-pytestmark = [
-    pytest.mark.postgres_only,
-    pytest.mark.skipif(
-        _available_postgres_url() is None,
-        reason="A child session reaches the server through FERRO_POSTGRES_URL.",
-    ),
-]
+# A child session reaches this test's server through FERRO_POSTGRES_URL,
+# which ``postgres_server_url`` sets under FERRO_POSTGRES_PROVIDER=local too.
+pytestmark = pytest.mark.postgres_only
 
 PASSING = """
 import pytest
