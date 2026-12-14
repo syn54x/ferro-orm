@@ -32,6 +32,7 @@ import pytest
 import ferro
 from ferro import PoolConfig, connect, engines
 from ferro.raw import execute, fetch_all, fetch_one
+from tests._pg_lock_wait import named_url, until_a_backend_waits_on_a_lock
 
 TENANT_KEY = "myapp.tenant_id"
 ROLE_KEY = "myapp.role"
@@ -732,6 +733,87 @@ class ChunkedRow(ferro.Model):
     label: str
 
 
+def _recorded(session, value: str) -> bool:
+    """Whether the core holds ``value`` for the key, before its delivery ends."""
+    _, settings = ferro._core.session_settings_snapshot(session.session_id)
+    return dict(settings).get(TENANT_KEY) == value
+
+
+def _failing_rows() -> list[ChunkedRow]:
+    rows = [ChunkedRow(id=i, label="row") for i in range(1, 33_001)]
+    rows[-1] = ChunkedRow(id=1, label="repeat")  # the second chunk fails
+    return rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_set_config_recorded_while_a_wrap_waits_for_its_pin_survives_the_rollback(
+    db_url,
+):
+    """A chunked ``bulk_create`` waits for a pool connection to pin while a
+    sibling's ``set_config`` records ``acme``. The wrap opens after that, the
+    second chunk fails, and the value must still reach the connection."""
+    await _open_pinned_pool(db_url, max_connections=2)
+    released = [asyncio.Event(), asyncio.Event()]
+    pinned = [asyncio.Event(), asyncio.Event()]
+
+    async def hold(i):  # two other pinned sessions take the whole pool
+        async with engines.session(settings={TENANT_KEY: f"x{i}"}):
+            await _setting(TENANT_KEY)
+            pinned[i].set()
+            await released[i].wait()
+
+    holders = [asyncio.create_task(hold(i)) for i in range(2)]
+    for event in pinned:
+        await event.wait()
+
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        bulk = asyncio.create_task(ChunkedRow.bulk_create(_failing_rows()))
+        # No pool state is observable, so a pause lets the bulk reach its wait
+        # for a connection; a slower runner only runs a weaker order, never a
+        # false failure.
+        await asyncio.sleep(0.5)
+        change = asyncio.create_task(session.set_config(TENANT_KEY, ACME))
+        while not _recorded(session, ACME):
+            await asyncio.sleep(0)
+        released[0].set()
+        with pytest.raises(ferro.UniqueViolationError):
+            await bulk
+        await change
+        next_operation = await _setting(TENANT_KEY)
+    released[1].set()
+    await asyncio.gather(*holders)
+
+    assert next_operation == ACME
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+async def test_a_set_config_recorded_before_a_transaction_block_opens_survives_its_rollback(
+    db_url,
+):
+    """A sibling's ``set_config`` has recorded ``acme`` and is about to deliver
+    it when a ``transaction()`` block opens on the pinned connection and rolls
+    back. The delivery must land before the block's ``BEGIN``, not inside it."""
+    await _open_pinned_pool(db_url, max_connections=2)
+    async with engines.session(settings={TENANT_KEY: "old"}) as session:
+        await _setting(TENANT_KEY)  # pins the connection
+        # The delivery waits 0.6 s after recording, so the block opens in
+        # between; a slower runner only runs a weaker order.
+        ferro._core._delay_next_set_config_delivery_for_test(600)
+        change = asyncio.create_task(session.set_config(TENANT_KEY, ACME))
+        while not _recorded(session, ACME):
+            await asyncio.sleep(0)
+        with pytest.raises(Abandon):
+            async with ferro.transaction():
+                await execute("SELECT 1")
+                raise Abandon
+        await change
+        next_operation = await _setting(TENANT_KEY)
+
+    assert next_operation == ACME
+
+
 @pytest.mark.asyncio
 @pytest.mark.postgres_only
 async def test_a_failed_atomic_operation_keeps_a_sibling_delivery(db_url):
@@ -739,26 +821,49 @@ async def test_a_failed_atomic_operation_keeps_a_sibling_delivery(db_url):
     connection. A sibling's ``set_config`` is delivered between its chunks,
     the second chunk fails, and the operation's ``ROLLBACK`` undoes the
     delivery; the operation's end sends it again."""
-    await _open_pinned_pool(db_url)
+    url, name = named_url(db_url)
+    await _open_pinned_pool(url, max_connections=3)
+    lock_key = uuid.uuid4().int % 2**31
     async with engines.session():
         await execute(
             "CREATE FUNCTION slow_chunk() RETURNS trigger LANGUAGE plpgsql AS "
-            "$$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$"
+            f"$$ BEGIN PERFORM pg_advisory_xact_lock({lock_key}); RETURN NULL; END $$"
         )
         await execute(
             "CREATE TRIGGER slow_chunk BEFORE INSERT ON chunkedrow "
             "FOR EACH STATEMENT EXECUTE FUNCTION slow_chunk()"
         )
-    rows = [ChunkedRow(id=i, label="row") for i in range(1, 33_001)]
-    rows[-1] = ChunkedRow(id=1, label="repeat")  # the second chunk fails
+    rows = _failing_rows()
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_the_lock():  # another connection: the first chunk waits on it
+        async with engines.session(), ferro.transaction():
+            await execute(f"SELECT pg_advisory_xact_lock({lock_key})")
+            held.set()
+            await release.wait()
+
+    async def chunk_is_waiting():
+        async with engines.session():
+            await until_a_backend_waits_on_a_lock(name)
+
+    # Both tasks start outside the session below, so neither inherits its
+    # pinned connection.
+    holder = asyncio.create_task(hold_the_lock())
+    await held.wait()
+    watcher = asyncio.create_task(chunk_is_waiting())
 
     async with engines.session(settings={TENANT_KEY: "old"}) as session:
         await _setting(TENANT_KEY)  # pins the connection
         bulk = asyncio.create_task(ChunkedRow.bulk_create(rows))
-        await asyncio.sleep(0.2)  # the first chunk is in flight
-        await session.set_config(TENANT_KEY, ACME)
+        await watcher  # the first chunk is in flight, waiting on the lock
+        change = asyncio.create_task(session.set_config(TENANT_KEY, ACME))
+        while not _recorded(session, ACME):
+            await asyncio.sleep(0)  # recorded; its delivery waits for the chunk
+        release.set()  # the first chunk runs; the delivery lands before the second
+        await holder
         with pytest.raises(ferro.UniqueViolationError):
             await bulk
+        await change
         next_operation = await _setting(TENANT_KEY)
 
     assert next_operation == ACME

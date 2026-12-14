@@ -187,6 +187,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(
+        session_settings::delay_next_set_config_delivery_for_test,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
         session_settings::delay_next_transaction_registration_for_test,
         m
     )?)?;

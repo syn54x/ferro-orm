@@ -989,9 +989,35 @@ pub async fn hold_pinned_connection(
 /// That is the whole point of the mode: the transaction costs a `BEGIN`, not a
 /// `BEGIN` plus a re-application.
 ///
+/// It takes the session's settings lock before it reads the settings version
+/// and sends `BEGIN`, so a `set_config` that recorded before the read has
+/// delivered before the `BEGIN`.
+///
+/// # Returns
+/// The settings version read under the lock, which the block keeps to tell
+/// whether the settings moved while it was open; `None` when the session is
+/// gone.
+///
 /// # Errors
 /// `PyRuntimeError` when `BEGIN` fails or the pinned connection was discarded.
-pub async fn begin_on_pinned(pin: &PinnedConnection, context: &str) -> PyResult<()> {
+pub async fn begin_on_pinned(
+    pin: &PinnedConnection,
+    session_id: &str,
+    context: &str,
+) -> PyResult<Option<u64>> {
+    // The version is read and `BEGIN` sent under the settings lock, which a
+    // `set_config` holds from its swap through its delivery. One that
+    // recorded before the read has delivered before the `BEGIN`, outside the
+    // block; one that records after it moves the version, and the block's end
+    // sends the value again. Without the lock a delivery could land inside
+    // the block and be undone by its rollback while the version already
+    // counted it. A session that is gone has no version, as before.
+    let session = session_state(session_id).ok();
+    let _serialize = match &session {
+        Some(session) => Some(session.lock_settings_for_mutation().await),
+        None => None,
+    };
+    let version = session.as_ref().map(|s| s.versioned_settings().0);
     let mut guard = pin.slot().lock().await;
     guard
         .live()
@@ -999,7 +1025,7 @@ pub async fn begin_on_pinned(pin: &PinnedConnection, context: &str) -> PyResult<
         .execute_sql("BEGIN")
         .await
         .map_err(|e| crate::errors::map_db_error(context, e))?;
-    Ok(())
+    Ok(version)
 }
 
 /// Deliver a session's just-changed settings, whichever delivery it is under.
@@ -1169,6 +1195,9 @@ static REDELIVERY_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// Milliseconds the next root `begin_transaction` sleeps between its `BEGIN`
 /// and its registration; 0 for none.
 static REGISTRATION_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds the next `set_config` sleeps between recording its value and
+/// delivering it, under the settings lock; 0 for none.
+static DELIVERY_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Sleep for the delay `delay` holds, once, and clear it.
 async fn sleep_once(delay: &AtomicU64) {
@@ -1198,6 +1227,20 @@ pub fn delay_next_settings_redelivery_for_test(ms: u64) {
 #[pyo3(name = "_delay_next_transaction_registration_for_test")]
 pub fn delay_next_transaction_registration_for_test(ms: u64) {
     REGISTRATION_DELAY_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Sleep for the delay a test armed with
+/// `_delay_next_set_config_delivery_for_test`, once.
+pub async fn delivery_delay_for_test() {
+    sleep_once(&DELIVERY_DELAY_MS).await;
+}
+
+/// Test hook: hold the next `set_config` for `ms` milliseconds after it
+/// recorded its value and before it delivers it.
+#[pyo3::pyfunction]
+#[pyo3(name = "_delay_next_set_config_delivery_for_test")]
+pub fn delay_next_set_config_delivery_for_test(ms: u64) {
+    DELIVERY_DELAY_MS.store(ms, Ordering::SeqCst);
 }
 
 /// Put a session's pinned connection back the way it was found and return it
@@ -1385,8 +1428,9 @@ impl OperationScope {
             // atomicity it asked for, and not one round trip more.
             let mut opened = None;
             if atomic_required {
-                opened = settings_version_of(Some(&session_id)).map(|v| (session_id, v));
-                begin_on_pinned(&pin, context).await?;
+                opened = begin_on_pinned(&pin, &session_id, context)
+                    .await?
+                    .map(|v| (session_id, v));
             }
             return Ok(Self {
                 route: Some(ScopeRoute::Pinned {
