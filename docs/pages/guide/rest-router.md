@@ -605,7 +605,7 @@ It prints:
 }
 ```
 
-`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a key to a row the parent resource's parent rule hides, such as a team the players resource's `within=` rule hides, answers the same body, so a client cannot learn which hidden teams exist. A delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
+`field` names the field the conflict is about, and the body never names the constraint, the table or a value. A key to a missing row reads `The author_id names an Author that does not exist.`, and a key to a row the parent resource's parent rule hides, such as a team the players resource's `within=` rule hides, answers the same body, so a client cannot learn which hidden teams exist. A key with a `within=` rule is checked through the parent's resource before the save, so a team that does not exist and a hidden one get that body even when the same request also repeats a unique value or breaks a check. A delete that another row's foreign key blocks answers 409 with no `field`. Nothing is saved.
 
 A value the database refuses, such as a check that fails, answers 422 with the invalid-value problem body. So does a create whose new row the resource's own `where` would hide, since the client's values put the row outside what the resource serves:
 
@@ -659,7 +659,7 @@ async def save_draft(body: ArticleDraft, ctx: dict = Depends(context)) -> dict:
     return card.model_dump()
 ```
 
-`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`.
+`create` takes the write DTO's instance or a plain mapping, which it builds into one first so its keys are checked, and opens its own `transaction(immediate=True)`, since a `within=` rule reads the parent before the save writes. `update` takes the context, the primary key and the update DTO's instance or a mapping, as `await articles.update(ctx, 1, {"title": "Notes on the engine"})`, and opens its own `transaction(immediate=True)`. On SQLite, a transaction your app opens around either call must be opened with `transaction(immediate=True)` too: an `update`, and a `create` on a resource with `within=`, inside a plain `transaction()` is refused with a `RuntimeError` naming it, before anything is read.
 
 ## Relations
 
@@ -721,7 +721,7 @@ It prints:
 201 {'id': 5, 'name': 'Grace', 'team_id': 1}
 ```
 
-The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value. A players resource whose `update=` class lists `team_id` is refused too when the teams resource hides any team, with its `scope=`, its `where=` or its own `within=`, unless the players resource declares `within={"team_id": teams}`, since its own `PATCH /players/{id}` would otherwise move a player onto a team the client cannot read.
+The list is the players resource's page, with its own read DTO, filters, sorts and page cursor, holding only team 1's players. The new player's `team_id` comes from the path, so a client cannot put a player in another team through this route. A players resource whose `create=` class lists `team_id` is refused when the teams router is built, as a column `scope=` fills would be. So is a players resource whose `scope=` or `server_values=` fills `team_id` from the context, since the path and the context would each give the column a value. A players resource whose `update=` class lists `team_id` is refused too when the teams resource hides any team, with its `scope=`, its `where=`, its own `within=` or row security on the team model, unless the players resource declares `within={"team_id": teams}`, since its own `PATCH /players/{id}` would otherwise move a player onto a team the client cannot read. That `within=` must name the very resource the teams router serves: one naming another teams resource is refused, since the players routes would then check a team under other rules than the sub-route reads it by.
 
 The team is fetched first, through the teams resource's own get, so a team that does not exist, or one the teams resource's scope hides, answers 404 before any player is read:
 

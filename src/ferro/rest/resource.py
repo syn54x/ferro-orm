@@ -6,7 +6,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import TypeAdapter
 
-from ferro._core import connection_backend
+from ferro._core import connection_backend, refuse_deferred_write_root
 from ferro.base import ManyToManyRelation, ReverseRelation
 from ferro.columns import secret_class_from_annotation
 from ferro.dto import Read, _listed_names, add_column_fix
@@ -14,8 +14,7 @@ from ferro.exceptions import FerroError, ForeignKeyViolationError, ModelDoesNotE
 from ferro.model_input import _ModelBody, _ModelBodyMeta
 from ferro.models import _field_eq, transaction
 from ferro.query.builder import Query
-from ferro.query.nodes import ExistsTest, Predicate, QueryNode, _row_name, _snake
-from ferro.query.wire import QueryJoin, QueryJoinHop, resolve_join_hops
+from ferro.query.nodes import Predicate, _row_name, _snake
 from ferro.reader import ModelReader
 from ferro.relations import _key_columns_to, _resolve_target, reverse_line
 from ferro.rest._page import Page, decode_page_cursor, encode_page_cursor
@@ -28,6 +27,7 @@ from ferro.rest._problems import (
     problem_for,
 )
 from ferro.session import current_session
+from ferro.state import resolve_operation_scope
 
 R = TypeVar("R", bound=ModelReader[Any])
 
@@ -285,13 +285,15 @@ def sub_route_column(
             and many-to-many relations and the declaration to add; the child
             router serves another model than the relation's; the child's
             resource fills the key column through `scope=` or
-            `server_values=`; the child serves `create` with a write DTO that
-            lists the key column, naming `within=` too when the parent hides
-            rows and the child has no parent rule for the key; the parent
-            hides rows with `scope=`, `where=` or `within=`, the child has no
-            parent rule for the key, and its update DTO, or a write DTO it
-            does not serve `create` from, lists the key column, so a client
-            could set it to a parent the parent resource hides; or,
+            `server_values=`; the child's `within=` names another resource
+            than `parent` for the key column; the child serves `create` with
+            a write DTO that lists the key column, naming `within=` too when
+            the parent hides rows and the child has no parent rule for the
+            key; the parent hides rows with `scope=`, `where=`, `within=` or
+            its model's row security, the child has no parent rule for the
+            key, and its update DTO, or a write DTO it does not serve
+            `create` from, lists the key column, so a client could set it to
+            a parent the parent resource hides; or,
             for a many-to-many relation whose membership writes are served,
             the parent's primary key has the name of the member's path
             parameter. Each names its fix.
@@ -381,20 +383,34 @@ def sub_route_column(
         f"the {name} sub-route fills it from the path key {model.__ferro_pk__!r}",
         f"{name!r} out of children=",
     )
+    declare = (
+        f"within={{{column!r}: <the {model.__name__} resource this router "
+        f"serves>}} on Resource({served.__name__})"
+    )
+    named = child.resource.within.get(column, parent)
+    if named is not parent:
+        # One parent resource per key: the sub-route reads the parent through
+        # this router's resource, so the child's own routes must too.
+        raise TypeError(
+            f"{where}: Resource({served.__name__}) declares "
+            f"within={{{column!r}: Resource({model.__name__})}} with another "
+            f"{model.__name__} resource than this router serves, so its own "
+            f"routes would check {column} under other rules than the {name} "
+            f"sub-route reads each {model.__name__} through. "
+            f"Fix it: declare {declare}."
+        )
     hides = [
         option
         for option, given in (
             ("scope=", parent.scope),
             ("where=", parent.where is not None),
             ("within=", parent.within),
+            # Postgres row security hides rows no scope declares.
+            ("row security", model.__ferro_rls__ is not None),
         )
         if given
     ]
     unchecked = bool(hides) and column not in child.resource.within
-    declare = (
-        f"within={{{column!r}: <the {model.__name__} resource>}} on "
-        f"Resource({served.__name__})"
-    )
     create, update = child.resource.create_dto, child.resource.update_dto
     if "create" in child.resource.routes and create is not None:
         # The path's key is one more server-filled column of the child's create.
@@ -708,33 +724,20 @@ def _within_parents(
 
 
 def _parent_rule(
-    model: type[Any], column: str, parent: "Resource[Any]", context: Mapping[str, Any]
+    column: str, parent: "Resource[Any]", context: Mapping[str, Any]
 ) -> Predicate[Any]:
     """The parent rule of one `within=` entry: `column` is null, or the parent resource reaches its row.
 
-    The parent's reachable conditions (its scope, its `where` and its own
-    parent rules) render inside one existence test correlated on the parent's
-    primary key, so a parent `where` over a reverse relation keeps its
-    meaning and the rule needs no index of its own.
+    The parent's reachable rows (its scope, its `where` and its own parent
+    rules) become one existence test correlated on the parent's primary key,
+    through `Query.exists_for`, so a parent `where` over any relation keeps
+    its meaning and the rule needs no index of its own.
     """
     parents = parent._reachable_rows(context)
-    hop = QueryJoinHop(
-        relation=column,
-        from_column=column,
-        to_table=parent.model.__ferro_table__,
-        to_column=parent.model.__ferro_pk__,
-        target=parent.model,
+    return lambda row: (
+        (getattr(row, column) == None)  # noqa: E711
+        | parents.exists_for(getattr(row, column))
     )
-    joins = tuple(
-        QueryJoin(join_type="inner", path=resolve_join_hops(parent.model, path))
-        for path in parents._joins
-    )
-    reached = QueryNode(
-        exists=ExistsTest(
-            hops=(hop,), where=tuple(parents.where_clause), joins=joins, owner=model
-        )
-    )
-    return lambda row: (getattr(row, column) == None) | reached  # noqa: E711
 
 
 class Resource(Generic[R]):
@@ -1081,7 +1084,7 @@ class Resource(Generic[R]):
         if self.where is not None:
             query = query.where(self.where)
         for column, parent in self.within.items():
-            query = query.where(_parent_rule(self.model, column, parent, context))
+            query = query.where(_parent_rule(column, parent, context))
         return query
 
     def _invalid_sort(self, detail: str) -> Problem:
@@ -1335,8 +1338,14 @@ class Resource(Generic[R]):
 
         The row is built with the body's `create_instance`, its `scope` and
         `server_values` columns filled from `context`, then saved and read
-        back through the read DTO in one transaction, a savepoint inside one
-        already open. The answer is what a later `get` of the row answers.
+        back through the read DTO in one `transaction(immediate=True)`, a
+        savepoint inside one already open. Each `within` parent it names is
+        checked first, through the parent's resource, so a parent that does
+        not exist and one the parent resource hides get the same conflict
+        before any statement writes. The answer is what a later `get` of the
+        row answers. On SQLite, a transaction your app opened around the
+        call of a resource with `within` must be opened with
+        `transaction(immediate=True)`, as for `update`.
 
         Args:
             context: The request's values, the dict the router's `context=`
@@ -1361,6 +1370,10 @@ class Resource(Generic[R]):
                 resource reads. Nothing is saved.
             ValidationError: The body has a key the `create` DTO does not
                 list, or the model refused a value. Nothing is saved.
+            RuntimeError: On SQLite, the resource has `within` and the call
+                runs inside a transaction that was not opened with
+                `transaction(immediate=True)`, naming it. Nothing is read or
+                saved.
             Problem: The conflict problem (409), for a repeated unique value
                 or a foreign key to a row that does not exist or whose parent
                 the resource's parent rule hides; or the
@@ -1400,9 +1413,20 @@ class Resource(Generic[R]):
                 **(fixed or {}),
             }
         )
+        if self.within:
+            # The parent check reads before the save writes, so the write lock
+            # must be held from the start: a savepoint under a deferred SQLite
+            # root takes none, and its lock upgrade can fail.
+            refuse_deferred_write_root(
+                resolve_operation_scope(using=None, session=None),
+                f"Resource({self.model.__name__}).create() on SQLite reads each "
+                "within= parent before it saves, under",
+                "another transaction could write first and the save fail with "
+                "`database is locked`",
+            )
         written: FerroError | None = None
         try:
-            async with transaction():
+            async with transaction(immediate=True):
                 await self._refuse_hidden_parents(context, row, self.within)
                 try:
                     await row.save()
@@ -1438,7 +1462,10 @@ class Resource(Generic[R]):
         open, the row is fetched with a lock under the scope, the `where`
         and the parent rule, changed with the body's `update_instance`,
         saved with only the columns that changed, and read back through the
-        read DTO. A second
+        read DTO. Each `within` key the body changes is checked first,
+        through the parent's resource, so a parent that does not exist and
+        one the parent resource hides get the same conflict before any
+        statement writes. A second
         update of the row waits for the first and is applied to the row the
         first stored. An empty body saves nothing and answers the row. On
         SQLite, a transaction your app opened around the call must be opened

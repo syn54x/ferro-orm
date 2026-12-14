@@ -3550,18 +3550,67 @@ fn refuse_unlockable_route(route: &crate::state::RouteHandle, backend: Dialect) 
              with the statement. Fetch inside `async with transaction():`.",
         ));
     };
+    refuse_deferred_sqlite_root(
+        route,
+        tx_id,
+        backend,
+        "for_update() on SQLite locks through",
+        "another transaction could write the rows first",
+    )
+}
+
+/// Refuse an operation that needs SQLite's write lock from its start, run
+/// inside a transaction whose root began without it.
+///
+/// A savepoint shares its root's lock, so `transaction(immediate=True)`
+/// nested under a deferred root takes none. Postgres locks rows itself, so
+/// only SQLite refuses. The one wording and fix line of every such refusal:
+/// `what` ends where "the database write lock" begins, `risk` says what the
+/// missing lock lets happen.
+///
+/// # Errors
+/// `PyRuntimeError` naming `transaction(immediate=True)`.
+fn refuse_deferred_sqlite_root(
+    route: &crate::state::RouteHandle,
+    tx_id: &str,
+    backend: Dialect,
+    what: &str,
+    risk: &str,
+) -> PyResult<()> {
     if matches!(backend, Dialect::Sqlite)
         && !tx_get(route.session_id.as_deref(), tx_id)?.is_some_and(|tx| tx.immediate)
     {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "for_update() on SQLite locks through the database write lock that \
-             `transaction(immediate=True)` takes when it begins, and this \
-             transaction began without it, so another transaction could write the \
-             rows first. Open the transaction with \
-             `async with transaction(immediate=True):`.",
-        ));
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "{what} the database write lock that `transaction(immediate=True)` \
+             takes when it begins, and this transaction began without it, so \
+             {risk}. Open the transaction with \
+             `async with transaction(immediate=True):`."
+        )));
     }
     Ok(())
+}
+
+/// Refuse, before any statement, a write that reads first inside a
+/// transaction whose SQLite root began without the write lock.
+///
+/// Outside a transaction there is nothing to refuse: the caller opens its
+/// own `transaction(immediate=True)` as a root.
+///
+/// # Errors
+/// `PyRuntimeError` naming `transaction(immediate=True)`, worded by
+/// [`refuse_deferred_sqlite_root`].
+#[pyfunction]
+pub fn refuse_deferred_write_root(
+    route: Py<crate::state::RouteHandle>,
+    what: &str,
+    risk: &str,
+) -> PyResult<()> {
+    let r = route.get();
+    let Some(tx_id) = r.tx_id.as_deref() else {
+        return Ok(());
+    };
+    let (_, _, _, backend) = route_engine(r)?;
+    refuse_deferred_sqlite_root(r, tx_id, backend, what, risk)
 }
 
 /// A fetch's statement, and what decoding its rows needs.

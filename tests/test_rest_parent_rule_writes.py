@@ -11,10 +11,12 @@ through the parent's resource, under the same request context, before the
 save. A null key passes: a free agent has no parent to check.
 """
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 
+import httpx
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient as FastAPIClient
@@ -25,7 +27,17 @@ from litestar.di import NamedDependency, Provide
 from litestar.params import Parameter
 from litestar.testing import TestClient as LitestarClient
 
-from ferro import Field, Model, Read, Update, Write, connect, engines
+from ferro import (
+    Check,
+    Field,
+    Model,
+    Read,
+    Update,
+    Write,
+    connect,
+    engines,
+    transaction,
+)
 from ferro.rest import Resource
 from ferro.rest.fastapi import FastAPIRouter, install
 from ferro.rest.litestar import FerroPlugin, LitestarRouter
@@ -66,9 +78,13 @@ class Player(Model):
         "PlayerNamed": Write(lambda pw_player: (pw_player.name,)),
         "PlayerPatch": Update(lambda pw_player: (pw_player.name, pw_player.team_id)),
     }
+    # A body can break these too, beside naming a missing or hidden team.
+    __ferro_checks__: ClassVar[tuple[Check, ...]] = (
+        Check("named", lambda pw_player: pw_player.name != ""),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
-    name: str
+    name: str = Field(unique=True)
     team_id: int | None = Field(default=None, foreign_key=Team)
 
 
@@ -232,10 +248,10 @@ async def test_a_create_under_a_hidden_team_answers_as_a_missing_team_and_sends_
         (99, 409),
         (None, 201),
     ]
+    # A missing team is answered by the same check as a hidden one, before any write.
     for team, answer, sent in answers:
         if team in (2, 3, 99):
             assert answer == CONFLICT
-        if team in (2, 3):
             assert sent == []
     assert await _stored() == {"Nine": 1, "P1": 1, "PNone": None}
 
@@ -266,7 +282,6 @@ async def test_an_update_onto_a_hidden_team_answers_as_a_missing_team_and_sends_
     for team, answer, sent in answers:
         if team in (2, 3, 99):
             assert answer == CONFLICT
-        if team in (2, 3):
             assert sent == []
     assert answers[3][1][2] == {"id": 9, "name": "Nine", "team_id": 4}
     assert answers[4][1][2] == {"id": 9, "name": "Nine", "team_id": None}
@@ -287,8 +302,119 @@ async def test_a_hand_written_route_is_refused_a_hidden_team_as_a_missing_one(
                 answers.append(
                     (team, _answer(send(path)), _writes_to_players(statement_records))
                 )
-    for team, answer, sent in answers:
+    for _, answer, sent in answers:
         assert answer == CONFLICT
-        if team == 2:
-            assert sent == []
+        assert sent == []
     assert await _stored() == {"Nine": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_body_that_also_breaks_a_constraint_gets_the_team_answer_for_a_missing_and_a_hidden_team(
+    db_url, framework, statement_records
+):
+    """A repeated unique name, or an empty one the check refuses, is never reached for a team the check does not find."""
+    await _seed(db_url)
+    async with engines.session():
+        await Player(id=10, name="Ten", team_id=1).save()
+    bodies = {"repeated": "Nine", "refused": ""}
+    answers = []
+    with _client(framework) as client:
+        for broken, name in bodies.items():
+            for team in (1, 2, 3, 99):
+                for send in ("post", "patch"):
+                    statement_records.clear()
+                    body = {"name": name, "team_id": team}
+                    sent = (
+                        client.post("/players", json=body)
+                        if send == "post"
+                        else client.patch("/players/10", json=body)
+                    )
+                    answers.append(
+                        (
+                            (broken, team, send),
+                            _answer(sent),
+                            _writes_to_players(statement_records),
+                        )
+                    )
+    for (broken, team, send), answer, sent in answers:
+        if team == 1:
+            # Under a team the resource reaches, the database refuses the row.
+            assert answer[2] != MISSING_TEAM, (broken, send, answer)
+            assert answer[0] == (409 if broken == "repeated" else 422)
+        else:
+            assert answer == CONFLICT, (broken, team, send, answer)
+            assert sent == [], (broken, team, send)
+    assert await _stored() == {"Nine": 1, "Ten": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+async def test_a_create_overlapping_another_write_waits_for_it_and_is_saved(
+    db_url, framework
+):
+    """The create takes the write lock when it begins, so its team check and save never lose a lock upgrade on SQLite."""
+    await _seed(db_url)
+    holding, go = asyncio.Event(), asyncio.Event()
+
+    async def holder() -> None:
+        async with engines.session():
+            async with transaction(immediate=True):
+                await Club(id=3, is_public=True).save()
+                holding.set()
+                await go.wait()
+
+    held = asyncio.create_task(holder())
+    await holding.wait()
+    app = _fastapi() if framework == "fastapi" else _litestar()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        sent = asyncio.create_task(
+            client.post("/players", json={"name": "Ada", "team_id": 1})
+        )
+        # Long enough for the create to reach the database while the holder writes.
+        await asyncio.sleep(0.3)
+        go.set()
+        await asyncio.wait_for(held, 10)
+        response = await asyncio.wait_for(sent, 10)
+    assert response.status_code == 201, response.text
+    assert await _stored() == {"Nine": 1, "Ada": 1}
+
+
+# The same players with no parent rule, whose create reads nothing before it saves.
+unruled_players = Resource(
+    Player, read=_players["PlayerCard"], create=_players["PlayerIn"]
+)
+DEFERRED_ROOT = (
+    "Resource(Player).create() on SQLite reads each within= parent before it "
+    "saves, under the database write lock that `transaction(immediate=True)` "
+    "takes when it begins, and this transaction began without it, so another "
+    "transaction could write first and the save fail with `database is locked`. "
+    "Open the transaction with `async with transaction(immediate=True):`."
+)
+
+
+@pytest.mark.asyncio
+async def test_a_create_with_a_parent_rule_in_a_plain_sqlite_transaction_is_refused_naming_immediate(
+    db_url, statement_records
+):
+    """As an update is refused there: a create that reads its parent first needs the write lock from the start."""
+    await _seed(db_url)
+    context = {"league_id": 1}
+    async with engines.session():
+        async with transaction():
+            statement_records.clear()
+            if db_url.startswith("postgres"):
+                await players.create(context, {"name": "Ada", "team_id": 1})
+            else:
+                with pytest.raises(RuntimeError) as refused:
+                    await players.create(context, {"name": "Ada", "team_id": 1})
+                assert str(refused.value) == DEFERRED_ROOT
+                assert statement_records == []
+            await unruled_players.create(context, {"name": "Bo", "team_id": 1})
+        async with transaction(immediate=True):
+            await players.create(context, {"name": "Cy", "team_id": 1})
+    expected = {"Nine": 1, "Bo": 1, "Cy": 1}
+    if db_url.startswith("postgres"):
+        expected["Ada"] = 1
+    assert await _stored() == expected

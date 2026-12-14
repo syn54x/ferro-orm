@@ -691,3 +691,61 @@ async def test_m2m_proxy_rejects_everything_but_exists(db_url):
         ExUser.where(lambda u: u.tags != None)  # noqa: E711
     with pytest.raises(TypeError, match=r"\.exists\(\)"):
         ExUser.where(lambda u: u.tags.in_([1]))
+
+
+# -- a query as an existence test correlated on a key column ---------------------
+
+
+@pytest.mark.asyncio
+async def test_exists_for_keeps_the_rows_whose_key_names_one_of_the_querys_rows(
+    db_url,
+):
+    """The inner query's own traversal (`ex_txn.category.name`) joins inside the test."""
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        seeded = await _seed_categories()
+        await ExLine.create(txn_id=seeded["plain"].id, amount=-1000)
+        await ExLine.create(txn_id=seeded["other"].id, amount=-500)
+        groceries = ExTxn.where(lambda ex_txn: ex_txn.category.name == "Groceries")
+
+        named = ExLine.where(lambda ex_line: groceries.exists_for(ex_line.txn_id))
+        not_named = ExLine.where(lambda ex_line: ~groceries.exists_for(ex_line.txn_id))
+
+        assert await _amounts(named) == [-1000]
+        assert await named.count() == 1
+        assert await _amounts(not_named) == [-3000, -2000, -2000, -500]
+
+
+@pytest.mark.asyncio
+async def test_exists_for_refuses_a_key_or_a_query_it_cannot_test_naming_the_fix(
+    db_url,
+):
+    await connect(db_url, auto_migrate=True)
+    txns = ExTxn.select()
+    with pytest.raises(TypeError) as other_model:
+        ExLine.where(lambda ex_line: txns.exists_for(ex_line.category_id))
+    with pytest.raises(TypeError) as traversed:
+        ExLine.where(lambda ex_line: txns.exists_for(ex_line.txn.category_id))
+    with pytest.raises(TypeError) as not_a_column:
+        ExLine.where(lambda ex_line: txns.exists_for(7))
+    with pytest.raises(ValueError) as paged:
+        ExLine.where(lambda ex_line: txns.limit(1).exists_for(ex_line.txn_id))
+
+    assert str(other_model.value) == (
+        "exists_for(ex_line.category_id): category_id is a foreign key to ExCat, "
+        "and this query reads ExTxn rows. Fix it: pass a foreign-key column to "
+        "ExTxn, as exists_for(ex_line.txn_id)."
+    )
+    assert str(traversed.value) == (
+        "exists_for(ex_line.txn.category_id) needs a column of the lambda's own "
+        "row, and this one follows a relation. Fix it: pass a foreign-key column "
+        "to ExTxn read from the row itself, as exists_for(ex_line.<column>)."
+    )
+    assert str(not_a_column.value) == (
+        "exists_for(7) needs a foreign-key column read from the lambda's row. "
+        "Fix it: pass one, as exists_for(<row>.<column>)."
+    )
+    assert str(paged.value) == (
+        "exists_for() tests whether any row of the query matches, and this query "
+        "has limit(). Fix it: drop limit() from the query."
+    )

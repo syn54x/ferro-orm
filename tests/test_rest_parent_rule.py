@@ -31,6 +31,7 @@ from litestar.testing import TestClient as LitestarClient
 import ferro
 from ferro import (
     Field,
+    Forward,
     Model,
     Read,
     Relation,
@@ -126,6 +127,57 @@ named_players = Resource(
 )
 
 CONTEXT = {"league_id": 1}
+
+
+class ForwardClub(Model):
+    __ferro_table__ = "within_forward_club"
+
+    id: int | None = Field(default=None, primary_key=True)
+    public: bool
+
+
+class ForwardTeam(Model):
+    __ferro_table__ = "within_forward_team"
+    __ferro_dtos__ = {"TeamCard": Read(lambda forward_team: (forward_team.id,))}
+
+    id: int | None = Field(default=None, primary_key=True)
+    club_id: int = Field(foreign_key=ForwardClub)
+
+    club: Relation[ForwardClub] = Forward("club_id")
+
+
+class ForwardPlayer(Model):
+    __ferro_table__ = "within_forward_player"
+    __ferro_dtos__ = {
+        "PlayerCard": Read(
+            lambda forward_player: (
+                forward_player.id,
+                forward_player.name,
+                forward_player.team_id,
+            )
+        ),
+        "PlayerRename": Update(lambda forward_player: (forward_player.name,)),
+    }
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    team_id: int | None = Field(default=None, foreign_key=ForwardTeam)
+
+
+# A parent `where` that follows a forward relation, so the rule's existence
+# test carries the join to the club inside it.
+public_club_teams = Resource(
+    ForwardTeam,
+    read=ForwardTeam.dtos()["TeamCard"],
+    where=lambda forward_team: forward_team.club.public == True,  # noqa: E712
+)
+public_club_players = Resource(
+    ForwardPlayer,
+    read=ForwardPlayer.dtos()["PlayerCard"],
+    update=ForwardPlayer.dtos()["PlayerRename"],
+    filters=lambda forward_player: (forward_player.team_id,),
+    within={"team_id": public_club_teams},
+)
 
 
 async def _seed(db_url: str) -> None:
@@ -355,6 +407,59 @@ async def test_a_player_with_no_team_is_left_out_when_the_players_own_where_excl
             {"items": [{"id": 1, "name": "Ada", "team_id": 1}], "next_cursor": None},
         ),
         (404, PROBLEM, _not_found("WithinPlayer", 4)),
+    ]
+    assert answers["litestar"] == answers["fastapi"]
+
+
+@pytest.mark.asyncio
+async def test_a_parent_where_over_a_forward_relation_leaves_its_hidden_teams_players_out(
+    db_url,
+):
+    """Team 2's club is private, so the teams resource hides it and every read leaves player 2 out."""
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await ForwardClub.bulk_create(
+            [ForwardClub(id=1, public=True), ForwardClub(id=2, public=False)]
+        )
+        await ForwardTeam.bulk_create(
+            [
+                ForwardTeam(id=1, club_id=1),
+                ForwardTeam(id=2, club_id=2),
+                ForwardTeam(id=3, club_id=1),
+            ]
+        )
+        await ForwardPlayer.bulk_create(
+            [
+                ForwardPlayer(id=1, name="Ada", team_id=1),
+                ForwardPlayer(id=2, name="Bea", team_id=2),
+                ForwardPlayer(id=3, name="Cy", team_id=3),
+                ForwardPlayer(id=4, name="Dee", team_id=None),
+            ]
+        )
+    answers: dict[str, list[tuple[int, str, Any]]] = {}
+    for framework in FRAMEWORKS:
+        with _client(framework, public_club_players) as client:
+            answers[framework] = [
+                _answer(client.get("/players")),
+                *(_answer(client.get(f"/players/{pk}")) for pk in (2, 3)),
+                _answer(client.get("/roster")),
+            ]
+
+    def card(pk: int, name: str, team: int | None) -> dict[str, Any]:
+        return {"id": pk, "name": name, "team_id": team}
+
+    assert answers["fastapi"] == [
+        (
+            200,
+            JSON,
+            {
+                "items": [card(1, "Ada", 1), card(3, "Cy", 3), card(4, "Dee", None)],
+                "next_cursor": None,
+            },
+        ),
+        (404, PROBLEM, _not_found("ForwardPlayer", 2)),
+        (200, JSON, card(3, "Cy", 3)),
+        (200, JSON, {"ids": [1, 3, 4], "fixed": [[], [3]], "count": 3}),
     ]
     assert answers["litestar"] == answers["fastapi"]
 
