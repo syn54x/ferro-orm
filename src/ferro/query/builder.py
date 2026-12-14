@@ -694,6 +694,7 @@ class Query(Generic[T]):
         self._before: tuple[Any, ...] | None = None
         self._m2m_context: M2mContext | None = None
         self._m2m_label = ""  # "post.tags": names the relation in refusals
+        self._m2m_owner = ""  # "Post": the owner class, for the fix a refusal prints
         self._for_update = False
         # With _for_update, lock FOR NO KEY UPDATE on Postgres: membership only.
         self._no_key_update = False
@@ -749,6 +750,7 @@ class Query(Generic[T]):
         target_col: str,
         source_id: Any,
         label: str = "",
+        owner: str = "",
     ) -> Self:
         """Store many-to-many linkage context for relationship operations.
 
@@ -756,6 +758,7 @@ class Query(Generic[T]):
         """
         new = self._clone()
         new._m2m_label = label
+        new._m2m_owner = owner
         new._m2m_context = M2mContext(
             join_table=join_table,
             source_col=source_col,
@@ -1712,14 +1715,22 @@ class Query(Generic[T]):
                     for relation, spec in reverse.items()
                     if getattr(spec, "join_table", None) == join_table
                 ),
-                "<its many-to-many relation>",
+                None,
             )
+            declare = ""
+            if back is None:
+                from ..relations import reverse_line
+
+                back = f"{_snake(self._m2m_owner)}s"
+                attribute = self._m2m_label.split(".", 1)[1]
+                line = reverse_line(back, self._m2m_owner, attribute, None)
+                declare = f"declare {line} on {name} and "
             raise ValueError(
                 f"_exists_for() cannot test {self._m2m_label}, a many-to-many "
                 f"relation's query: it keeps only the {name} rows linked to one "
                 f"owner, and an existence test would drop that link and test every "
-                f"{name} row. Fix it: start the query from {name} with a where() "
-                f"over the join, as {name}.where(lambda {row}: "
+                f"{name} row. Fix it: {declare}start the query from {name} with a "
+                f"where() over the join, as {name}.where(lambda {row}: "
                 f"{row}.{back}.exists(...)), or serve the members through the "
                 "membership sub-route or page(member_of=...)."
             )
