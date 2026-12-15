@@ -71,7 +71,7 @@ permissions:
   - Add labels or comments to PRs
 
 **What It Does:**
-- **Preflight** builds all release wheels at the workflow SHA (same matrix as post-release wheel builds), in parallel with the CI gate and packaging smoke jobs. If any platform fails, the Create Release job does not run.
+- **Preflight** builds the `linux-aarch64` wheel at the workflow SHA, in parallel with the CI gate and packaging smoke jobs. The packaging smoke check builds and installs the other three wheels (`linux-x86_64`, `macos-aarch64`, `windows-x64`) at the same SHA. If any of them fails, the Create Release job does not run.
 - Analyzes conventional commits
 - Determines next version
 - Updates version in both Python and Rust files
@@ -95,7 +95,7 @@ Build, test, and publish jobs are defined directly in `release.yml` so PyPI Trus
 
 **Permissions:**
 
-**For build-wheels, build-sdist, test-wheels:** (default - read-only)
+**For build-wheels, build-sdist:** (default - read-only)
 
 **For publish-pypi job:**
 ```yaml
@@ -109,7 +109,7 @@ permissions:
 **What It Does:**
 - Builds wheels for multiple platforms from the release tag
 - Builds source distribution
-- Tests built packages
+- Installs and smoke-tests each native wheel (`linux-x86_64`, `macos-aarch64`, `windows-x64`) in the job that built it, before upload
 - Publishes to PyPI using OIDC authentication
 
 ---
