@@ -462,15 +462,15 @@ async def test_a_membership_request_table_answers_alike_on_both_frameworks(
         listed = client.get(members, params={"sort": "-rating"}, headers=HEADERS)
         answers.append(_answer(listed))
         first = client.get(
-            members, params={"sort": "-rating", "limit": 2}, headers=HEADERS
+            members, params={"sort": "-rating", "page[limit]": 2}, headers=HEADERS
         ).json()
         rest = client.get(
             members,
-            params={"sort": "-rating", "limit": 2, "after": first["next_cursor"]},
+            params={"sort": "-rating", "page[limit]": 2, "page[after]": first["next_cursor"]},
             headers=HEADERS,
         ).json()
         in_club = client.get(
-            members, params={"sort": "-rating", "club_id": rows.reds}, headers=HEADERS
+            members, params={"sort": "-rating", "filter[club_id]": rows.reds}, headers=HEADERS
         ).json()
         async with engines.session():
             direct = await players.page(

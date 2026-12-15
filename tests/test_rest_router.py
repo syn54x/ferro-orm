@@ -804,7 +804,7 @@ async def test_a_filter_on_a_column_litestar_reserves_the_name_of_reads_its_para
     litestar_app = Litestar(
         [LitestarRouter(orders, path="/orders")], plugins=[FerroPlugin()]
     )
-    params = {"state": "open", "request": "a"}
+    params = {"filter[state]": "open", "filter[request]": "a"}
     with FastAPIClient(fastapi_app) as client:
         on_fastapi = client.get("/orders", params=params).json()
     with LitestarClient(app=litestar_app) as client:

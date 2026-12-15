@@ -35,7 +35,26 @@ MAX_LIMIT = 100
 """The most rows one page answers."""
 
 LIST_PARAMETERS = ("sort", "limit", "after")
-"""The query parameters a list route reads itself, besides its filters."""
+"""A list handler's own arguments, besides its filters, which a filter's argument is renamed around."""
+
+SORT = "sort"
+"""The query parameter a list reads its sort from: Ferro's one bare name."""
+
+PAGE_LIMIT = "page[limit]"
+"""The query parameter a list reads its page size from."""
+
+PAGE_AFTER = "page[after]"
+"""The query parameter a list reads its page cursor from."""
+
+
+def filter_parameter(column: str) -> str:
+    """The query parameter a list reads the filter on `column` from, as `filter[author_id]`."""
+    return f"filter[{column}]"
+
+
+def list_query_names(resource: "Resource[Any]") -> list[str]:
+    """Every query parameter a resource's list reads: the one source both frameworks bind from."""
+    return [*map(filter_parameter, resource.filter_columns), SORT, PAGE_LIMIT, PAGE_AFTER]
 
 INVALID_SORT = "https://ferro-orm.x54.sh/reference/problems/invalid-sort/"
 """The type of the problem a `sort=` the list does not sort by answers."""
@@ -79,59 +98,6 @@ def context_refusal(router: str, resource: "Resource[Any]", recipe: str) -> str:
     )
 
 
-def query_filters(
-    filter_columns: Sequence[str],
-    query: Mapping[str, str],
-    parsed: Mapping[str, Any],
-    read_elsewhere: Collection[str],
-) -> dict[str, Any]:
-    """The `filters` a list request hands `page`: every query parameter but the list's own.
-
-    A filter column's value is the one the framework parsed, in `parsed`;
-    any other name keeps its raw text, so `page` refuses it, unless the
-    route's dependencies read it, in `read_elsewhere`.
-    """
-    return {
-        name: parsed[name] if name in filter_columns else query[name]
-        for name in dict.fromkeys(query)
-        if name not in LIST_PARAMETERS and name not in read_elsewhere
-    }
-
-
-def refuse_filters_read_elsewhere(
-    resource: "Resource[Any]", read_elsewhere: Collection[str], route: str
-) -> None:
-    """Refuse a list route whose dependencies read a query parameter one of its filters reads.
-
-    Args:
-        resource: The resource the route lists.
-        read_elsewhere: The query parameters the route's dependencies read,
-            by the name a client sends.
-        route: The route, as `"GET /widgets"`.
-
-    Raises:
-        TypeError: A filter column has the name of such a parameter, naming
-            both and the fixes.
-    """
-    for column in resource.filter_columns:
-        if column in read_elsewhere:
-            raise TypeError(
-                f"{route} filters {resource.model.__name__} rows by ?{column}=, "
-                f"and a dependency of the route reads ?{column}= too, so one "
-                f"value would answer both. Fix it: leave {column} out of the "
-                f"resource's filters=, or have the dependency read its query "
-                f"parameter under another name."
-            )
-
-
-_ROUTER_FIX = (
-    " If a check of this route reads it, declare it as a query parameter of a "
-    "dependency the router's context= function takes: a list leaves the query "
-    "parameters its dependencies declare to them."
-)
-"""The fix a router's list names for an unknown query parameter, which a check may read undeclared."""
-
-
 def unknown_query_parameter(
     resource: "Resource[Any]", name: str, fix: str = ""
 ) -> Problem:
@@ -151,30 +117,44 @@ def unknown_query_parameter(
     )
 
 
+def unknown_list_name(resource: "Resource[Any]", name: str) -> Problem:
+    """The unknown-query-parameter problem for a bracketed name the list does not read."""
+    return Problem(
+        UNKNOWN_QUERY_PARAMETER,
+        "Unknown query parameter",
+        422,
+        f"The query parameter {name} is not one this list reads; it reads "
+        f"{_joined(list_query_names(resource))}. A list claims every query "
+        f"parameter whose name holds a bracket: if the app reads {name} itself, "
+        f"rename it without brackets.",
+    )
+
+
 def page_options(
     resource: "Resource[Any]",
     filter_arguments: Mapping[str, str],
     query: Mapping[str, str],
     values: Mapping[str, Any],
-    *,
-    read_elsewhere: Collection[str],
 ) -> dict[str, Any]:
     """The keywords a list handler hands `page`, from the values the framework parsed.
 
     `filter_arguments` maps each handler argument to the filter column it
-    reads, `query` is the request's query parameters, and `read_elsewhere`
-    the ones the route's dependencies read, which are theirs. A handler
-    calls it inside its session, so the unknown-query-parameter problem it
-    raises, naming the router's fix, is answered as `page`'s would be.
+    reads, and `query` is the request's query parameters. A bare name other
+    than `sort` is the app's and is never looked at; a bracketed name the
+    list does not read is refused. A handler calls it inside its session,
+    so the problem is answered as `page`'s would be.
     """
-    parsed = {column: values[arg] for arg, column in filter_arguments.items()}
-    filters = query_filters(resource.filter_columns, query, parsed, read_elsewhere)
-    for name in filters:
-        if name not in resource.filter_columns:
-            raise unknown_query_parameter(resource, name, _ROUTER_FIX)
+    known = set(list_query_names(resource))
+    for name in dict.fromkeys(query):
+        if "[" in name and name not in known:
+            raise unknown_list_name(resource, name)
     return {
         "sort": values["sort"],
-        "filters": filters,
+        "filters": {
+            column: values[arg]
+            for arg, column in filter_arguments.items()
+            if filter_parameter(column) in query
+        },
         "limit": values["limit"],
         "after": values["after"],
     }
@@ -490,11 +470,6 @@ def _filter_columns(model: type[Any], filters: Any) -> tuple[str, ...]:
                 f"{where} lists {row}.{name}, a secret column, whose value a "
                 f"client could find one request at a time by filtering on it: "
                 f"drop {row}.{name} from filters=."
-            )
-        if name in LIST_PARAMETERS:
-            raise TypeError(
-                f"{where} lists {row}.{name}, but the list route reads the "
-                f"query parameter {name}= itself: drop {row}.{name} from filters=."
             )
     return names
 

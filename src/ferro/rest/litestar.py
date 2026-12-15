@@ -24,7 +24,6 @@ try:
     # Private to Litestar: the error its own Pydantic decoder raises, which it
     # answers as its 400 for a body (litestar/_signature/model.py,
     # `parse_values_from_connection_kwargs`).
-    from litestar._kwargs import KwargsModel
     from litestar._signature.types import ExtendedMsgSpecValidationError
     from litestar.config.app import AppConfig
     from litestar.datastructures import URL
@@ -76,12 +75,15 @@ from ferro.rest.resource import (
     CHILD_CONTEXT_ARGUMENT,
     CONTEXT_ARGUMENT,
     LIST_PARAMETERS,
+    PAGE_AFTER,
+    PAGE_LIMIT,
+    SORT,
+    filter_parameter,
     MAX_LIMIT,
     Resource,
     context_refusal,
     member_parameter,
     page_options,
-    refuse_filters_read_elsewhere,
     sub_route_column,
 )
 
@@ -401,26 +403,8 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                             router.resource._refuse_unfiltered_on(using)
                             child.resource._refuse_unfiltered_on(using)
 
-        def check_lists(app: Any) -> None:
-            """Refuse a list whose dependencies read a query parameter a filter reads.
-
-            It runs before the document is written, where Litestar would
-            refuse the two parameters as its own error.
-            """
-            for route in app.routes:
-                for handler in getattr(route, "route_handlers", ()):
-                    listed = getattr(handler.fn, "__ferro_list__", None)
-                    if listed is not None:
-                        router = handler.fn.__ferro_router__
-                        refuse_filters_read_elsewhere(
-                            listed,
-                            router._dependency_query(handler, route.path_parameters),
-                            f"GET {route.path}",
-                        )
-
         app_config.on_startup = [
             *app_config.on_startup,
-            check_lists,
             check_document,
             check_served,
         ]
@@ -517,13 +501,14 @@ def _list_parameters(
     parameters = {
         **{
             arg: Annotated[
-                columns[column].annotation | None, _query_parameter(arg, column)
+                columns[column].annotation | None,
+                _query_parameter(arg, filter_parameter(column)),
             ]
             for arg, column in filter_arguments.items()
         },
-        "sort": Annotated[str | None, Parameter()],
-        "limit": Annotated[int, Parameter(ge=1, le=MAX_LIMIT)],
-        "after": Annotated[str | None, Parameter()],
+        "sort": Annotated[str | None, _query_parameter("sort", SORT)],
+        "limit": Annotated[int, _query_parameter("limit", PAGE_LIMIT, ge=1, le=MAX_LIMIT)],
+        "after": Annotated[str | None, _query_parameter("after", PAGE_AFTER)],
     }
     defaults = {
         **dict.fromkeys(filter_arguments),
@@ -613,13 +598,13 @@ _PATH_TYPES: dict[type, str] = {
 """The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
 
 
-def _query_parameter(argument: str, name: str) -> KwargDefinition:
+def _query_parameter(argument: str, name: str, **bounds: Any) -> KwargDefinition:
     """Declare a handler argument that reads the query parameter `name`."""
     if argument == name:
-        return Parameter()
+        return Parameter(**bounds)
     if QueryParameter is not None:
-        return QueryParameter(name=name)
-    return Parameter(query=name)
+        return QueryParameter(name=name, **bounds)
+    return Parameter(query=name, **bounds)
 
 
 def _path_type(key_type: Any) -> str | None:
@@ -814,7 +799,6 @@ class LitestarRouter(Router):
         self.children = dict(children or {})
         self.require_session = require_session
         self.using = using
-        self._dependency_queries: dict[Any, frozenset[str]] = {}
         read = resource.read
         key = resource.model.__ferro_pk__
         key_type = read.model_fields[key].annotation
@@ -849,9 +833,6 @@ class LitestarRouter(Router):
                 filter_arguments,
                 request.query_params,
                 values,
-                read_elsewhere=self._dependency_query(
-                    request.scope["route_handler"], request.path_params
-                ),
             )
             return await _in_route(
                 self, lambda: resource.page(values[CONTEXT_ARGUMENT], **options())
@@ -983,35 +964,6 @@ class LitestarRouter(Router):
             **kwargs,
         )
 
-    def _dependency_query(
-        self, handler: Any, path_parameters: Iterable[str]
-    ) -> frozenset[str]:
-        """The query parameters a list handler's dependencies read, by the name a client sends.
-
-        Litestar resolves a dependency the handler or another dependency
-        takes, so each context the handler takes is followed through what it
-        takes in turn, under every layer's dependencies, as Litestar's own
-        kwargs model follows them. The handler's own filters, sort, limit and
-        cursor are not among them. `handler` is the copy the app registered.
-        """
-        names = self._dependency_queries.get(handler)
-        if names is None:
-            dependencies = handler.resolve_dependencies()
-            layered = handler.resolve_layered_parameters()
-            names = frozenset(
-                parameter.field_alias
-                for key in handler.parsed_fn_signature.parameters
-                if key in dependencies
-                for parameter in KwargsModel.create_for_signature_model(
-                    signature_model=dependencies[key].signature_model,
-                    parsed_signature=handler.parsed_fn_signature,
-                    dependencies=dependencies,
-                    path_parameters=set(path_parameters),
-                    layered_parameters=layered,
-                ).expected_query_params
-            )
-            self._dependency_queries[handler] = names
-        return names
 
     def _sub_routes(
         self,
@@ -1082,9 +1034,6 @@ class LitestarRouter(Router):
                     filter_arguments,
                     request.query_params,
                     values,
-                    read_elsewhere=self._dependency_query(
-                        request.scope["route_handler"], request.path_params
-                    ),
                 )
                 return await under_parent(
                     values,
