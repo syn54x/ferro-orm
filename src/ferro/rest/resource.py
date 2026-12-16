@@ -860,8 +860,8 @@ class Resource(Generic[R]):
             TypeError: `read` is not a read DTO of `model`, naming the
                 model's read DTOs, or it does not list the primary key or a
                 column `sorts` lists, naming the column to add; or `filters`
-                lists a secret column or one named `sort`, `limit` or
-                `after`, naming the column to drop; or either lambda lists
+                lists a secret column, naming the column to drop; or
+                either lambda lists
                 anything but a tuple of the model's columns; or `scope`
                 names a column the model does not have, naming its columns;
                 or `where` is not callable, naming the lambda form. Or

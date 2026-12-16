@@ -523,9 +523,10 @@ class FastAPIRouter(APIRouter):
     FastAPI's own 405. Every keyword is `APIRouter`'s own and means what
     FastAPI documents: `prefix`, `tags` and `dependencies` apply to every
     route, and Ferro derives no path or tag from the model. The list takes
-    one query parameter per filter column of the resource, typed as the
-    model types it, `sort`, `limit` (1 to 100, default 50) and `after`, the
-    page cursor a previous page gave. Each route runs in the request's
+    `filter[<column>]` for each filter column of the resource, typed as the
+    model types it, `sort`, `page[limit]` (1 to 100, default 50) and
+    `page[after]`, the page cursor a previous page gave; every other bare
+    query parameter is the app's. Each route runs in the request's
     current session, or opens its own on the connection `using=` names when
     none is open. A read route opens no transaction; a write route runs in
     one.

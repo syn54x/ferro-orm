@@ -636,10 +636,11 @@ class LitestarRouter(Router):
     `transaction(immediate=True)`. A method the resource does not serve is
     Litestar's own 405. Every keyword is `Router`'s own and means what
     Litestar documents: `path` and `guards` apply to every handler, and
-    Ferro derives no path or tag from the model. The list takes one query
-    parameter per filter column of the resource, typed as the model types
-    it, `sort`, `limit` (1 to 100, default 50) and `after`, the page cursor
-    a previous page gave. Each handler runs in the request's current
+    Ferro derives no path or tag from the model. The list takes
+    `filter[<column>]` for each filter column of the resource, typed as the
+    model types it, `sort`, `page[limit]` (1 to 100, default 50) and
+    `page[after]`, the page cursor a previous page gave; every other bare
+    query parameter is the app's. Each handler runs in the request's current
     session, or opens its own on the connection `using=` names when none is
     open. A read handler opens no transaction; a write handler runs in one.
 
