@@ -342,7 +342,7 @@ async def test_a_hidden_teams_players_are_left_out_of_every_route_on_both_framew
         with _client(framework, players) as client:
             answers[framework] = [
                 _answer(client.get("/players")),
-                _answer(client.get("/players", params={"team_id": 2})),
+                _answer(client.get("/players", params={"filter[team_id]": 2})),
                 *(_answer(client.get(f"/players/{pk}")) for pk in (1, 2, 3, 4, 99)),
                 *(
                     _answer(client.patch(f"/players/{pk}", json={"name": "X"}))

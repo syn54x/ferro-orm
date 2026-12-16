@@ -216,11 +216,11 @@ def main() -> None:
         client.portal.call(add_articles)
 
         # --8<-- [start:list]
-        first = client.get("/articles", params={"limit": 2}).json()
+        first = client.get("/articles", params={"page[limit]": 2}).json()
         print(json.dumps(first, indent=2))
 
         rest = client.get(
-            "/articles", params={"limit": 2, "after": first["next_cursor"]}
+            "/articles", params={"page[limit]": 2, "page[after]": first["next_cursor"]}
         ).json()
         print(json.dumps(rest, indent=2))
         # --8<-- [end:list]
@@ -236,18 +236,18 @@ def main() -> None:
         # --8<-- [end:not-found]
 
         # --8<-- [start:invalid-cursor]
-        refused = client.get("/articles", params={"after": "not-a-cursor"})
+        refused = client.get("/articles", params={"page[after]": "not-a-cursor"})
         print(refused.status_code, refused.headers["content-type"])
         print(json.dumps(refused.json(), indent=2))
         # --8<-- [end:invalid-cursor]
 
         # --8<-- [start:sorted]
-        params = {"author_id": 1, "sort": "-title", "limit": 1}
+        params = {"filter[author_id]": 1, "sort": "-title", "page[limit]": 1}
         first = client.get("/articles", params=params).json()
         print(json.dumps(first, indent=2))
 
         rest = client.get(
-            "/articles", params={**params, "after": first["next_cursor"]}
+            "/articles", params={**params, "page[after]": first["next_cursor"]}
         ).json()
         print(json.dumps(rest, indent=2))
         # --8<-- [end:sorted]
@@ -259,10 +259,15 @@ def main() -> None:
         # --8<-- [end:invalid-sort]
 
         # --8<-- [start:unknown-query-parameter]
-        refused = client.get("/articles", params={"auther_id": 1})
+        refused = client.get("/articles", params={"filter[auther_id]": 1})
         print(refused.status_code, refused.headers["content-type"])
         print(json.dumps(refused.json(), indent=2))
         # --8<-- [end:unknown-query-parameter]
+
+        # --8<-- [start:unknown-bare-name]
+        refused = client.get("/articles", params={"author_id": 1})
+        print(refused.json()["detail"])
+        # --8<-- [end:unknown-bare-name]
 
     # The second app connects in its own lifespan, as the first one did.
     from ferro import reset_engine
@@ -350,7 +355,7 @@ def main() -> None:
 
         # --8<-- [start:sub-routes]
         coach = {"x-coach": "yes"}
-        first = client.get("/teams/1/players", params={"limit": 2}, headers=coach)
+        first = client.get("/teams/1/players", params={"page[limit]": 2}, headers=coach)
         print(json.dumps(first.json(), indent=2))
 
         created = client.post("/teams/1/players", json={"name": "Grace"}, headers=coach)

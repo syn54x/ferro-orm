@@ -62,7 +62,7 @@ INVALID_CURSOR = {
     "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
     "title": "Invalid cursor",
     "status": 422,
-    "detail": "The after= cursor is not one this list gave out.",
+    "detail": "The page[after] cursor is not one this list gave out.",
 }
 
 
@@ -286,7 +286,6 @@ def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
     for name, options in {
         "unlisted sort": {"sorts": lambda article: (article.body,)},
         "secret filter": {"filters": lambda article: (article.token,)},
-        "list parameter filter": {"filters": lambda article: (article.limit,)},
         "bare sort": {"sorts": lambda article: article.likes},
         "missing column": {"filters": lambda article: (article.liks,)},
     }.items():
@@ -298,17 +297,17 @@ def test_a_resource_refuses_a_sort_or_filter_it_cannot_serve_naming_the_fix():
     assert "drop article.body from sorts=" in refused["unlisted sort"]
     assert "a secret column" in refused["secret filter"]
     assert "drop article.token from filters=" in refused["secret filter"]
-    assert "drop article.limit from filters=" in refused["list parameter filter"]
     assert "return a tuple of columns" in refused["bare sort"]
     assert "article.liks, which is not a column of Article" in refused["missing column"]
     assert "list article.likes if you meant it" in refused["missing column"]
     allowed = Resource(
         Article,
         read=card,
-        filters=lambda article: (article.body, article.likes),
+        filters=lambda article: (article.body, article.likes, article.limit),
         sorts=lambda article: (article.likes,),
     )
-    assert allowed.filter_columns == ("body", "likes")
+    # A list reads a filter on `limit` as `filter[limit]`, so nothing clashes.
+    assert allowed.filter_columns == ("body", "likes", "limit")
     assert allowed.sort_columns == ("likes",)
     plain = Resource(Article, read=card)
     assert (plain.filter_columns, plain.sort_columns) == ((), ())

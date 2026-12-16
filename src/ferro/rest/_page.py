@@ -42,7 +42,7 @@ class Page(BaseModel, Generic[R]):
     items: list[R]
     """The page's rows, in the list's order."""
     next_cursor: str | None
-    """The page cursor to send as `after=` for the next page, or `None` on the last page."""
+    """The page cursor of the next page, or `None` on the last page: a list route reads it back as `page[after]`, and `page` as `after`."""
 
 
 def invalid_cursor() -> Problem:
@@ -51,7 +51,7 @@ def invalid_cursor() -> Problem:
         INVALID_CURSOR,
         "Invalid cursor",
         422,
-        "The after= cursor is not one this list gave out.",
+        "The page[after] cursor is not one this list gave out.",
     )
 
 

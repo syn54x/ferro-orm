@@ -100,7 +100,7 @@ INVALID_CURSOR = {
     "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
     "title": "Invalid cursor",
     "status": 422,
-    "detail": "The after= cursor is not one this list gave out.",
+    "detail": "The page[after] cursor is not one this list gave out.",
 }
 
 
@@ -193,12 +193,14 @@ async def test_one_request_table_answers_alike_on_both_frameworks(db_url):
     for framework in FRAMEWORKS:
         with _client(framework) as client:
             every = client.get("/articles")
-            first = client.get("/articles", params={"limit": 2})
+            first = client.get("/articles", params={"page[limit]": 2})
             cursor = first.json()["next_cursor"]
-            rest = client.get("/articles", params={"limit": 2, "after": cursor})
+            rest = client.get(
+                "/articles", params={"page[limit]": 2, "page[after]": cursor}
+            )
             one = client.get("/articles/1")
             missing = client.get("/articles/99")
-            bad_cursor = client.get("/articles", params={"after": "not-a-cursor"})
+            bad_cursor = client.get("/articles", params={"page[after]": "not-a-cursor"})
         answers[framework] = [
             _answer(r) for r in (every, first, rest, one, missing, bad_cursor)
         ]
@@ -252,13 +254,13 @@ async def test_a_limit_out_of_range_is_the_frameworks_own_answer_and_reads_nothi
     await _seed(db_url)
     statement_records.clear()
     with _client(framework) as client:
-        response = client.get("/articles", params={"limit": limit})
+        response = client.get("/articles", params={"page[limit]": limit})
     if framework == "fastapi":
         assert response.status_code == 422
-        assert response.json()["detail"][0]["loc"] == ["query", "limit"]
+        assert response.json()["detail"][0]["loc"] == ["query", "page[limit]"]
     else:
         assert response.status_code == 400
-        assert response.json()["extra"][0]["key"] == "limit"
+        assert response.json()["extra"][0]["key"] == "page[limit]"
     assert _fetches(statement_records) == []
 
 
@@ -305,7 +307,7 @@ def test_every_reference_in_a_fastapi_routers_document_resolves(responses, regis
         "$ref": "#/components/schemas/HTTPValidationError"
     }
     with FastAPIClient(app, raise_server_exceptions=False) as client:
-        refused = client.get("/articles", params={"limit": 101})
+        refused = client.get("/articles", params={"page[limit]": 101})
     assert (refused.status_code, refused.headers["content-type"]) == (
         422,
         "application/json",
@@ -675,7 +677,7 @@ def _walk(client: Any, params: dict[str, Any]) -> list[int]:
     after = None
     while True:
         page = client.get(
-            "/articles", params={**params, **({"after": after} if after else {})}
+            "/articles", params={**params, **({"page[after]": after} if after else {})}
         )
         assert page.status_code == 200, page.text
         ids += [item["id"] for item in page.json()["items"]]
@@ -695,8 +697,15 @@ async def test_a_list_sorts_filters_and_pages_alike_on_both_frameworks(db_url):
                 _answer(
                     client.get("/articles", params={"sort": "-likes,published_at"})
                 ),
-                _walk(client, {"sort": "-likes,published_at", "limit": 2}),
-                _walk(client, {"status": "published", "author_id": 1, "limit": 1}),
+                _walk(client, {"sort": "-likes,published_at", "page[limit]": 2}),
+                _walk(
+                    client,
+                    {
+                        "filter[status]": "published",
+                        "filter[author_id]": 1,
+                        "page[limit]": 1,
+                    },
+                ),
                 _answer(client.get("/articles", params={"sort": "-id"})),
             ]
     assert answers["fastapi"] == answers["litestar"]
@@ -724,11 +733,10 @@ UNKNOWN_QUERY_PARAMETER = {
     "title": "Unknown query parameter",
     "status": 422,
     "detail": (
-        "The query parameter stauts is not one this list reads; it reads status, "
-        "author_id, sort, limit and after. If a check of this route reads it, "
-        "declare it as a query parameter of a dependency the router's context= "
-        "function takes: a list leaves the query parameters its dependencies "
-        "declare to them."
+        "The query parameter filter[stauts] is not one this list reads; it reads "
+        "filter[status], filter[author_id], sort, page[limit] and page[after]. A "
+        "list claims every query parameter whose name holds a bracket: if the app "
+        "reads filter[stauts] itself, rename it without brackets."
     ),
 }
 
@@ -742,11 +750,11 @@ async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
     await _seed_ranked(db_url)
     problem = "application/problem+json"
     with _ranked_client(framework) as client:
-        by_likes = client.get("/articles", params={"sort": "-likes", "limit": 1})
-        by_key = client.get("/articles", params={"limit": 1})
+        by_likes = client.get("/articles", params={"sort": "-likes", "page[limit]": 1})
+        by_key = client.get("/articles", params={"page[limit]": 1})
         statement_records.clear()
         other_sort = [
-            client.get("/articles", params={"sort": sort, "after": cursor})
+            client.get("/articles", params={"sort": sort, "page[after]": cursor})
             for sort, cursor in (
                 ("likes", by_likes.json()["next_cursor"]),
                 ("-likes", by_key.json()["next_cursor"]),
@@ -757,8 +765,8 @@ async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
             client.get("/articles", params={"sort": sort})
             for sort in ("likes,likes", "", "likes,")
         ]
-        typo = client.get("/articles", params={"stauts": "published"})
-        wrong_type = client.get("/articles", params={"author_id": "abc"})
+        typo = client.get("/articles", params={"filter[stauts]": "published"})
+        wrong_type = client.get("/articles", params={"filter[author_id]": "abc"})
         fetches = _fetches(statement_records)
 
     assert [_answer(r) for r in other_sort] == [(422, problem, INVALID_CURSOR)] * 2
@@ -769,10 +777,10 @@ async def test_a_list_refuses_a_sort_parameter_or_cursor_it_does_not_take(
     assert _answer(typo) == (422, problem, UNKNOWN_QUERY_PARAMETER)
     if framework == "fastapi":
         assert wrong_type.status_code == 422
-        assert wrong_type.json()["detail"][0]["loc"] == ["query", "author_id"]
+        assert wrong_type.json()["detail"][0]["loc"] == ["query", "filter[author_id]"]
     else:
         assert wrong_type.status_code == 400
-        assert wrong_type.json()["extra"][0]["key"] == "author_id"
+        assert wrong_type.json()["extra"][0]["key"] == "filter[author_id]"
     assert fetches == []
 
 
@@ -804,7 +812,7 @@ async def test_a_filter_on_a_column_litestar_reserves_the_name_of_reads_its_para
     litestar_app = Litestar(
         [LitestarRouter(orders, path="/orders")], plugins=[FerroPlugin()]
     )
-    params = {"state": "open", "request": "a"}
+    params = {"filter[state]": "open", "filter[request]": "a"}
     with FastAPIClient(fastapi_app) as client:
         on_fastapi = client.get("/orders", params=params).json()
     with LitestarClient(app=litestar_app) as client:
@@ -835,11 +843,12 @@ def test_each_apps_document_lists_the_lists_sort_and_filters_as_query_parameters
             parameter["name"]: parameter
             for parameter in document["paths"]["/articles"]["get"]["parameters"]
         }
-        assert {"sort", "status", "author_id"} <= set(parameters), framework
-        for name in ("sort", "status", "author_id"):
+        names = ("sort", "filter[status]", "filter[author_id]")
+        assert set(names) <= set(parameters), framework
+        for name in names:
             assert parameters[name]["in"] == "query", framework
             assert not parameters[name].get("required", False), framework
-        schema = parameters["author_id"]["schema"]
+        schema = parameters["filter[author_id]"]["schema"]
         types = [schema.get("type")] + [
             option.get("type")
             for option in schema.get("anyOf", schema.get("oneOf", []))

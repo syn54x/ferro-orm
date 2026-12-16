@@ -466,10 +466,10 @@ async def test_a_sub_route_request_table_answers_alike_on_both_frameworks(
     await _seed(db_url)
     with _client(framework) as client:
         every = client.get("/teams/1/players")
-        first = client.get("/teams/1/players", params={"limit": 2})
+        first = client.get("/teams/1/players", params={"page[limit]": 2})
         rest = client.get(
             "/teams/1/players",
-            params={"limit": 2, "after": first.json()["next_cursor"]},
+            params={"page[limit]": 2, "page[after]": first.json()["next_cursor"]},
         )
         created = client.post("/teams/1/players", json={"name": "Grace"})
         missing_list = client.get("/teams/99/players")

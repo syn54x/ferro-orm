@@ -52,7 +52,7 @@ A `Resource` takes the model and one of its read DTOs, and holds no web framewor
 
 ## The list
 
-`GET /articles` answers a page of rows ordered by primary key unless the request asks for [another order](#sorting-and-filtering), as `{"items": [...], "next_cursor": ...}`. The requests below go through each framework's `TestClient`, used with `with` so the app's own startup connects Ferro. Ask for two rows, then send the page's `next_cursor` back as `after=`:
+`GET /articles` answers a page of rows ordered by primary key unless the request asks for [another order](#sorting-and-filtering), as `{"items": [...], "next_cursor": ...}`. The requests below go through each framework's `TestClient`, used with `with` so the app's own startup connects Ferro. Ask for two rows with `page[limit]`, then send the page's `next_cursor` back as `page[after]`:
 
 ```python
 --8<-- "docs/examples/rest_router_fastapi.py:list"
@@ -103,7 +103,7 @@ It prints:
 }
 ```
 
-Each item carries its nested author, or `null` for the unsigned letter. The second page is the last, so its `next_cursor` is `null`. A list answers 50 rows when the request sends no `limit`, and at most 100. A `limit` outside 1 to 100 gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. The Litestar app answers each request on this page with the same status, content type and body.
+Each item carries its nested author, or `null` for the unsigned letter. The second page is the last, so its `next_cursor` is `null`. A list answers 50 rows when the request sends no `page[limit]`, and at most 100. A `page[limit]` outside 1 to 100 gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. Either one names `page[limit]`, the parameter the client sent. The Litestar app answers each request on this page with the same status, content type and body.
 
 ## The get
 
@@ -158,7 +158,7 @@ It prints:
   "type": "https://ferro-orm.x54.sh/reference/problems/invalid-cursor/",
   "title": "Invalid cursor",
   "status": 422,
-  "detail": "The after= cursor is not one this list gave out."
+  "detail": "The page[after] cursor is not one this list gave out."
 }
 ```
 
@@ -172,7 +172,7 @@ A resource lists the columns a client may filter and sort on, each as a lambda o
 --8<-- "docs/examples/rest_router_fastapi.py:resource"
 ```
 
-`filters=` makes each column a query parameter of the list, typed as the model types it, and a row is listed only when it equals every value the request sends. Filters compare by equality only. `sorts=` names the columns `sort=` may order by. Each sort column must be one the read DTO lists, because the page cursor reads its position from the rows the DTO fetches; a resource whose sort column the DTO does not list is refused when it is built, naming the line to add.
+`filters=` makes each column a query parameter of the list, `filter[<column>]`, typed as the model types it, and a row is listed only when it equals every value the request sends. Filters compare by equality only. `sorts=` names the columns `sort=` may order by. Each sort column must be one the read DTO lists, because the page cursor reads its position from the rows the DTO fetches; a resource whose sort column the DTO does not list is refused when it is built, naming the line to add.
 
 `sort=` takes comma-separated column names, each with a leading `-` for descending. The primary key is always allowed and is appended last unless `sort=` names it, so rows that tie on every sort column still come in one fixed order. Ask for Ada's articles by title, descending, one at a time, and send the first page's `next_cursor` back with the same filter and sort:
 
@@ -233,7 +233,7 @@ It prints:
 }
 ```
 
-FastAPI and Litestar ignore a query parameter a route does not declare, so a misspelt filter would answer the whole list unfiltered. A Ferro list route refuses it instead, with the unknown-query-parameter problem body naming the parameters it reads:
+A list reads its own query parameters under a prefix: `filter[<column>]` for each filter, `page[limit]` and `page[after]` for the page, and a bare `sort`. Every other bare name, such as `?region=east`, belongs to the app, and the list never looks at it. FastAPI and Litestar ignore a query parameter a route does not declare, so a misspelt filter would answer the whole list unfiltered. A Ferro list route refuses it instead. It claims every query parameter whose name holds a bracket, and answers one it does not read with the unknown-query-parameter problem body, naming the parameters it reads:
 
 ```python
 --8<-- "docs/examples/rest_router_fastapi.py:unknown-query-parameter"
@@ -248,15 +248,15 @@ It prints:
   "type": "https://ferro-orm.x54.sh/reference/problems/unknown-query-parameter/",
   "title": "Unknown query parameter",
   "status": 422,
-  "detail": "The query parameter auther_id is not one this list reads; it reads is_draft, author_id, sort, limit and after. If a check of this route reads it, declare it as a query parameter of a dependency the router's context= function takes: a list leaves the query parameters its dependencies declare to them."
+  "detail": "The query parameter filter[auther_id] is not one this list reads; it reads filter[is_draft], filter[author_id], sort, page[limit] and page[after]. A list claims every query parameter whose name holds a bracket: if the app reads filter[auther_id] itself, rename it without brackets."
 }
 ```
 
-A filter value of the wrong type, such as `author_id=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time, nor be named `sort`, `limit` or `after`, which the list reads itself; the resource refuses either when it is built.
+The list also claims the bare names a client would send by habit: each filter column, `limit` and `after`. A request that sends `?author_id=1` answers the same problem, whose `detail` names the spelling the list reads, `Send it as filter[author_id]`, rather than answering every row. So on a list route those names are the list's, never the app's; any other bare name is free. A filter column may be named `sort`, `limit` or `after`, since the list reads it as `filter[sort]`, and bare `sort` stays the sort.
 
-A query parameter the route's own dependencies declare is theirs, not an unknown one: an `?api_key=` a dependency checks, or a `?tenant=` the router's `context=` function reads, reaches them, on a sub-route's list too. On FastAPI a list accepts a dependency's own `Query()` parameters and the name of a security scheme FastAPI reads from the query string, such as `APIKeyQuery(name="api_key")`, whether the dependency is given to the app, to `include_router` or to the router. A FastAPI dependency that takes its values as a query parameter model, `params: Annotated[KeyParams, Query()]`, is not counted yet, so the list answers its fields with the unknown-query-parameter 422. Declare each of those fields as a plain `Query()` parameter of the dependency instead. The fix is tracked in [ferro-orm issue 1181](https://github.com/syn54x/ferro-orm/issues/1181). On Litestar a list accepts the query parameters of a dependency at any layer that the router's `context=` function takes, since Litestar runs only the dependencies something takes. A filter column with the name of such a parameter would read the same value, so the app refuses to start, naming the route and the parameter, whichever level the dependency is given at.
+A filter value of the wrong type, such as `filter[author_id]=abc`, gets the framework's own validation error, FastAPI's 422 or Litestar's 400, before any row is read. A filter column may not be a secret column, whose value a client could find one request at a time; the resource refuses one when it is built.
 
-A check that reads the request's query string itself declares no parameter, so a list cannot know it reads one, and answers the unknown-query-parameter problem for it, the same on both frameworks, naming the fix: declare the value as a query parameter of a dependency the router's `context=` function takes. That covers a FastAPI dependency that reads `request.query_params` and a Litestar guard. On Litestar, a check that reads a query parameter is a dependency the router's `context=` function takes, not a guard.
+A query parameter the app reads is the app's, whatever reads it: a dependency's own parameter, a FastAPI query parameter model, a parameter hidden from the docs with `include_in_schema=False`, an `APIKeyQuery` scheme, or a check that reads `request.query_params` itself, such as a Litestar guard. It reaches them on every list route, a sub-route's list too, at whatever level the dependency is given, and no startup check compares it with the list's names. A dependency may read `sort`, or one of the list's bracketed names, and it reads the value the list reads. If it reads one as another type, each framework fails loudly: on FastAPI every request that sends the name gets the dependency's own 422, and on Litestar the app refuses to start with `ImproperlyConfiguredException`, naming the two parameters, as it builds the OpenAPI document. A Litestar app built without OpenAPI starts, and every request that sends the name gets the dependency's own 400.
 
 ## Request context
 
@@ -321,7 +321,7 @@ The route reads under the same scope as the router's own routes, so it lists onl
 
 ## Access checks
 
-An access check is the framework router's own: `dependencies=` on FastAPI and `guards=` on Litestar, which the router passes to the framework unchanged. Ferro adds no guard type, so the check your other routes use works here as written, with one exception on Litestar: a check that reads a query parameter, such as `?api_key=`, is a dependency the router's `context=` function takes, not a guard, because a list refuses a query parameter it cannot see read (see [sorting and filtering](#sorting-and-filtering)). The app above checks a header, that a request names a user:
+An access check is the framework router's own: `dependencies=` on FastAPI and `guards=` on Litestar, which the router passes to the framework unchanged. Ferro adds no guard type, so the check your other routes use works here as written. A check may read any query parameter but the list's own (see [sorting and filtering](#sorting-and-filtering)). The app above checks a header, that a request names a user:
 
 === "FastAPI"
 
