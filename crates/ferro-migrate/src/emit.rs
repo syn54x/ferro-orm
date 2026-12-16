@@ -984,8 +984,17 @@ pub(crate) fn emit_alter_column_type(
                 ));
             };
             let target = pg_alter_type_target(new_canonical);
+            // PROTOTYPE #1083
+            use ferro_ddl_lowering::CanonicalType as C;
+            let old = canonical_from_schema_column(old_col, ld).ok();
+            let text_like = matches!(old, Some(C::Text | C::Varchar(_) | C::Char(_) | C::Json | C::Jsonb) | None);
+            let using = match new_canonical {
+                C::Jsonb if !text_like => format!("to_jsonb({})", quote_ident(column)),
+                C::Json if !text_like => format!("to_json({})", quote_ident(column)),
+                _ => format!("{}::{}", quote_ident(column), target),
+            };
             result.statements.push(format!(
-                "ALTER TABLE {table} ALTER COLUMN {col} TYPE {target} USING {col}::{target}",
+                "ALTER TABLE {table} ALTER COLUMN {col} TYPE {target} USING {using}",
                 table = quote_ident(table),
                 col = quote_ident(column),
                 target = target,
