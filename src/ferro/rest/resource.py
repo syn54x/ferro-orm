@@ -136,10 +136,10 @@ def page_options(
     """The keywords a list handler hands `page`, from the values the framework parsed.
 
     `query` is the request's query parameters, and `values` the handler's
-    arguments, as `list_parameters` names them. A list claims
-    every bracketed name and, as bare names, its filter columns, `limit`
-    and `after`, refusing one it does not read; every other bare name is
-    the app's and is never looked at. A handler calls it before any
+    arguments, as `list_parameters` names them. A list claims every
+    bracketed name and, as bare names, its filter columns, `limit` and
+    `after`, refusing one it does not read; every other bare name is the
+    app's and is never looked at. A handler calls it before any
     statement is sent, inside its session, so the unknown-query-parameter
     problem it raises is answered as `page`'s would be.
     """
@@ -860,9 +860,8 @@ class Resource(Generic[R]):
             TypeError: `read` is not a read DTO of `model`, naming the
                 model's read DTOs, or it does not list the primary key or a
                 column `sorts` lists, naming the column to add; or `filters`
-                lists a secret column, naming the column to drop; or
-                either lambda lists
-                anything but a tuple of the model's columns; or `scope`
+                lists a secret column, naming the column to drop; or either
+                lambda lists anything but a tuple of the model's columns; or `scope`
                 names a column the model does not have, naming its columns;
                 or `where` is not callable, naming the lambda form. Or
                 `create` is not a write DTO of `model`, or `update` not an

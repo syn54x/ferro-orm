@@ -73,8 +73,8 @@ from ferro.rest._signature import with_parameters
 from ferro.rest.resource import (
     CHILD_CONTEXT_ARGUMENT,
     CONTEXT_ARGUMENT,
-    Resource,
     ListParameter,
+    Resource,
     context_refusal,
     list_parameters,
     member_parameter,
@@ -375,6 +375,7 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
         def answer_invalid(
             request: Request[Any, Any, Any], error: ValidationException
         ) -> Response[Any]:
+            """Answer Litestar's 400 as the app would, keyed on a list by the name the client sent."""
             handlers = dict(request.route_handler.resolve_exception_handlers())
             if handlers.get(ValidationException) is answer_invalid:
                 del handlers[ValidationException]
@@ -385,7 +386,6 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                 for entry in error.extra:
                     if isinstance(entry, dict) and entry.get("key") in sent:
                         entry["key"] = sent[entry["key"]]
-            # Otherwise the answer the app gives without the plugin.
             return _answer_as_litestar(request, error, handlers)
 
         app_config.exception_handlers = {  # ty: ignore[invalid-assignment]
