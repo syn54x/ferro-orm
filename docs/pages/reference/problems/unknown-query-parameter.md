@@ -23,8 +23,15 @@ It prints:
 }
 ```
 
-The body is sent as `application/problem+json`, the same on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: a `filter[<column>]` for each column of the resource's `filters=`, in that order, then `sort`, `page[limit]` and `page[after]`. Then it names the fix. For a bracketed name, the fix is to rename the app's own parameter without brackets. For a bare filter column, `limit` or `after`, the fix is the spelling the list reads:
+The body is sent as `application/problem+json`, the same on FastAPI and Litestar. Its `detail` names the parameter sent and every parameter the list reads: a `filter[<column>]` for each column of the resource's `filters=`, in that order, then `sort`, `page[limit]` and `page[after]`. Then it names the fix. For a bracketed name, the fix is to rename the app's own parameter without brackets. For a bare filter column, `limit` or `after`, the fix is the spelling the list reads. Here is the same list sent the bare `author_id`:
 
+```python
+--8<-- "docs/examples/rest_router_fastapi.py:unknown-bare-name"
+```
+
+It prints:
+
+<!-- prints: rest_router_fastapi.py:unknown-bare-name -->
 ```text
 The query parameter author_id is not one this list reads; it reads filter[is_draft], filter[author_id], sort, page[limit] and page[after]. Send it as filter[author_id]; if the app reads author_id itself, rename it, since a list claims its filter columns, limit and after as bare names.
 ```

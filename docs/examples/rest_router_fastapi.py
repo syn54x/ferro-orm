@@ -264,6 +264,11 @@ def main() -> None:
         print(json.dumps(refused.json(), indent=2))
         # --8<-- [end:unknown-query-parameter]
 
+        # --8<-- [start:unknown-bare-name]
+        refused = client.get("/articles", params={"author_id": 1})
+        print(refused.json()["detail"])
+        # --8<-- [end:unknown-bare-name]
+
     # The second app connects in its own lifespan, as the first one did.
     from ferro import reset_engine
 

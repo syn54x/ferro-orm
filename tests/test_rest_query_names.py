@@ -159,15 +159,13 @@ class Paging(BaseModel):
 def fastapi_reads(
     request: fastapi.Request,
     region: str | None = None,
-    paging: Annotated[Paging, Query()] = Paging(),
     secret: Annotated[str | None, Query(include_in_schema=False)] = None,
     api_key: str | None = Depends(APIKeyQuery(name="api_key", auto_error=False)),
     sort: str | None = None,
 ) -> None:
-    """A plain parameter, a query model field, a hidden one, a raw read, a scheme and Ferro's `sort`."""
+    """A plain parameter, a hidden one, a raw read, a scheme and Ferro's `sort`."""
     SEEN.update(
         region=region,
-        hint=paging.hint,
         secret=secret,
         raw=request.query_params.get("raw"),
         api_key=api_key,
@@ -175,9 +173,17 @@ def fastapi_reads(
     )
 
 
+def fastapi_reads_paging(paging: Annotated[Paging, Query()] = Paging()) -> None:
+    """A query model field."""
+    SEEN["hint"] = paging.hint
+
+
 def _fastapi(level: str, dependency: Any = fastapi_reads) -> FastAPI:
     """The articles, authors and tags routers, under one dependency given at `level`."""
     given = [Depends(dependency)]
+    if dependency is fastapi_reads:
+        # FastAPI 0.128 fills a query model only in a dependency of its own.
+        given.append(Depends(fastapi_reads_paging))
     mine = given if level == "router" else None
     articles_router = FastAPIRouter(articles, prefix="/articles", dependencies=mine)
     authors_router = FastAPIRouter(
