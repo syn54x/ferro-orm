@@ -4902,3 +4902,43 @@ async def test_destructive_reads_a_bare_keyword_named_column_in_a_hand_written_c
         assert schema_steps(report) == [
             ("gadget", f'ALTER TABLE "gadget" DROP COLUMN "{column}"')
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize(
+    ("source", "literal", "stored"),
+    [
+        ("integer", "5", "5"),
+        ("bigint", "5", "5"),
+        ("double precision", "2.5", "2.5"),
+        ("numeric", "2.5", "2.5"),
+        ("boolean", "true", "true"),
+        ("date", "'2026-01-02'", '"2026-01-02"'),
+        (
+            "uuid",
+            "'00000000-0000-0000-0000-000000000001'",
+            '"00000000-0000-0000-0000-000000000001"',
+        ),
+    ],
+)
+async def test_pg_scalar_to_jsonb_declaration_edit_keeps_each_value(
+    db_url, clean_registry, source, literal, stored
+):
+    """prototype #1083: a live scalar column the model now declares as JSON
+    converts in place and keeps its value."""
+
+    await ferro.connect(db_url)
+    async with ferro.engines.session():
+        await execute(f'CREATE TABLE "scalartojsonb" ("id" serial PRIMARY KEY, "pet" {source})')
+        await execute(f'INSERT INTO "scalartojsonb" ("pet") VALUES ({literal})')
+    ferro.reset_engine()
+
+    class ScalarToJsonb(Model):
+        id: Annotated[int | None, FerroField(primary_key=True)] = None
+        pet: dict | int | None = None
+
+    await auto_migrate(db_url, updates=True)
+    async with ferro.engines.session():
+        rows = await fetch_all('SELECT "pet"::text AS pet FROM "scalartojsonb"')
+    assert rows == [{"pet": stored}]
