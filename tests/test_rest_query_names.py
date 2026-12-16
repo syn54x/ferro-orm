@@ -20,9 +20,10 @@ import pytest
 from fastapi import Depends, FastAPI, Query
 from fastapi.security import APIKeyQuery
 from fastapi.testclient import TestClient as FastAPIClient
-from litestar import Litestar, Request, Router
+from litestar import Litestar, Request, Response, Router
+from litestar import get as litestar_get
 from litestar.di import NamedDependency, Provide
-from litestar.exceptions import ImproperlyConfiguredException
+from litestar.exceptions import ImproperlyConfiguredException, ValidationException
 from litestar.params import QueryParameter
 from litestar.testing import TestClient as LitestarClient
 from pydantic import BaseModel
@@ -462,6 +463,60 @@ async def test_a_bad_value_is_the_frameworks_own_answer_naming_what_the_client_s
         assert body["detail"].startswith("Validation failed for GET ")
         assert [entry["key"] for entry in body["extra"]] == [name]
         assert body["extra"][0]["source"] == "query"
+
+
+def own_400(request: Request[Any, Any, Any], error: Any) -> Response[Any]:
+    """The app's own answer to a 400, shaped its own way."""
+    keys = [entry.get("key") for entry in error.extra]
+    return Response(
+        {"own": keys}, status_code=400, media_type="application/vnd.own+json"
+    )
+
+
+@litestar_get("/plain", sync_to_thread=False)
+def plain(limit: Annotated[int, QueryParameter(le=100)] = 1) -> None:
+    """A route Ferro does not build, whose 400 Ferro leaves alone."""
+
+
+def _litestar_with_own_400(where: str) -> Litestar:
+    """The articles router in an app that answers a 400 itself, at `where`."""
+    routers: list[Any] = [LitestarRouter(articles, path="/articles"), plain]
+    if where == "router ValidationException":
+        routers = [
+            Router(
+                "/",
+                route_handlers=routers,
+                exception_handlers={ValidationException: own_400},
+            )
+        ]
+    handlers = {
+        "app 400": {400: own_400},
+        "app ValidationException": {ValidationException: own_400},
+    }.get(where, {})
+    return Litestar(routers, plugins=[FerroPlugin()], exception_handlers=handlers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.backend_matrix
+@pytest.mark.parametrize(
+    "where", ["app 400", "router ValidationException", "app ValidationException"]
+)
+async def test_an_apps_own_400_handler_shapes_the_answer_keyed_by_the_name_sent(
+    db_url, where
+):
+    await _seed(db_url)
+    with LitestarClient(app=_litestar_with_own_400(where)) as client:
+        answers = {
+            name: client.get("/articles", params={name: value})
+            for name, value in (("page[limit]", "500"), ("filter[author_id]", "abc"))
+        }
+        untouched = client.get("/plain", params={"limit": "500"})
+    for name, response in answers.items():
+        assert response.status_code == 400, response.text
+        assert response.headers["content-type"] == "application/vnd.own+json"
+        assert response.json() == {"own": [name]}
+    assert untouched.status_code == 400, untouched.text
+    assert untouched.json() == {"own": ["limit"]}
 
 
 @pytest.mark.asyncio
