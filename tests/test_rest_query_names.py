@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient as FastAPIClient
 from litestar import Litestar, Request, Router
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import ImproperlyConfiguredException
-from litestar.params import Parameter, QueryParameter
+from litestar.params import QueryParameter
 from litestar.testing import TestClient as LitestarClient
 from pydantic import BaseModel
 
@@ -43,7 +43,9 @@ READS = "filter[author_id], filter[is_draft], sort, page[limit] and page[after]"
 
 class QnAuthor(Model):
     __ferro_table__ = "qn_author"
-    __ferro_dtos__ = {"AuthorCard": Read(lambda qn_author: (qn_author.id, qn_author.name))}
+    __ferro_dtos__ = {
+        "AuthorCard": Read(lambda qn_author: (qn_author.id, qn_author.name))
+    }
 
     id: int | None = Field(default=None, primary_key=True)
     name: str
@@ -191,9 +193,9 @@ def _fastapi(level: str, dependency: Any = fastapi_reads) -> FastAPI:
 
 async def litestar_reads(
     request: Request[Any, Any, Any],
-    region: str | None = None,
-    secret: Annotated[str | None, Parameter(include_in_schema=False)] = None,
-    sort: str | None = None,
+    region: Annotated[str | None, QueryParameter()] = None,
+    secret: Annotated[str | None, QueryParameter(include_in_schema=False)] = None,
+    sort: Annotated[str | None, QueryParameter()] = None,
 ) -> bool:
     """A plain parameter, a hidden one, a raw read and Ferro's `sort`."""
     SEEN.update(
@@ -326,7 +328,9 @@ def fastapi_reads_author_id(author_id: str | None = None) -> None:
     SEEN["author_id"] = author_id
 
 
-async def litestar_reads_author_id(author_id: str | None = None) -> bool:
+async def litestar_reads_author_id(
+    author_id: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
     SEEN["author_id"] = author_id
     return True
 
@@ -351,7 +355,7 @@ async def test_a_dependency_reading_a_filter_columns_bare_name_starts_and_reads_
         SEEN.clear()
         bare = client.get("/articles", params={"author_id": "7"})
     assert one.status_code == 200, one.text
-    assert on_item == {"author_id": "7"}
+    assert on_item["author_id"] == "7"
     assert filtered.status_code == 200, filtered.text
     assert _titles(filtered) == ["Delta"]
     # The dependency ran, and the list claims the filter column's bare name.
@@ -396,7 +400,11 @@ async def test_a_bracketed_name_the_list_does_not_read_is_refused_before_any_sta
 @pytest.mark.backend_matrix
 @pytest.mark.parametrize(
     ("name", "spelling"),
-    [("author_id", "filter[author_id]"), ("limit", "page[limit]"), ("after", "page[after]")],
+    [
+        ("author_id", "filter[author_id]"),
+        ("limit", "page[limit]"),
+        ("after", "page[after]"),
+    ],
 )
 @pytest.mark.parametrize("listed", list(LISTS))
 @pytest.mark.parametrize("framework", FRAMEWORKS)
@@ -405,7 +413,9 @@ async def test_a_bare_name_written_by_habit_is_refused_naming_its_spelling(
 ):
     await _seed(db_url)
     with _client(framework) as client:
-        cursor = client.get("/articles", params={"page[limit]": 1}).json()["next_cursor"]
+        cursor = client.get("/articles", params={"page[limit]": 1}).json()[
+            "next_cursor"
+        ]
         value = {"author_id": "2", "limit": "1", "after": cursor}[name]
         statement_records.clear()
         response = client.get(LISTS[listed], params={name: value})
@@ -434,7 +444,11 @@ async def test_a_bad_value_is_the_frameworks_own_answer_naming_what_the_client_s
     db_url, framework, name
 ):
     await _seed(db_url)
-    value = {"page[limit]": "500", "filter[author_id]": "abc", "filter[is_draft]": "maybe"}
+    value = {
+        "page[limit]": "500",
+        "filter[author_id]": "abc",
+        "filter[is_draft]": "maybe",
+    }
     with _client(framework) as client:
         response = client.get("/articles", params={name: value[name]})
     if framework == "fastapi":
@@ -471,7 +485,9 @@ def fastapi_reads_sort_as_int(sort: int | None = None) -> None:
     """A dependency that reads Ferro's `sort` as another type."""
 
 
-async def litestar_reads_sort_as_int(sort: int | None = None) -> bool:
+async def litestar_reads_sort_as_int(
+    sort: Annotated[int | None, QueryParameter()] = None,
+) -> bool:
     return True
 
 
@@ -489,11 +505,16 @@ async def test_a_fastapi_dependency_reading_sort_as_another_type_refuses_each_re
 
 
 def test_a_litestar_dependency_reading_sort_as_another_type_stops_the_app():
-    with pytest.raises(ImproperlyConfiguredException, match="sort"):
+    with pytest.raises(BaseException) as info:
         with LitestarClient(
             app=_litestar("router", dependency=litestar_reads_sort_as_int)
         ):
             pass
+    error = info.value
+    while isinstance(error, BaseExceptionGroup):
+        error = error.exceptions[0]
+    assert isinstance(error, ImproperlyConfiguredException), repr(error)
+    assert "multiple parameters named 'sort' with different types" in str(error)
 
 
 # -- a filter column named like one of the list's bare names ----------------------------
@@ -533,7 +554,9 @@ def fastapi_reads_sort(sort: str | None = None) -> None:
     """A dependency that reads Ferro's own `sort`, as the same type."""
 
 
-async def litestar_reads_sort(sort: str | None = None) -> bool:
+async def litestar_reads_sort(
+    sort: Annotated[str | None, QueryParameter()] = None,
+) -> bool:
     return True
 
 

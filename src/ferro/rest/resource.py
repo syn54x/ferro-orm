@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 import difflib
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, NamedTuple, TypeVar
 
 from pydantic import TypeAdapter
 
@@ -35,7 +35,7 @@ MAX_LIMIT = 100
 """The most rows one page answers."""
 
 LIST_PARAMETERS = ("sort", "limit", "after")
-"""The query parameters a list route reads itself, besides its filters."""
+"""The keywords of `Resource.page` besides `filters`, which its unknown-filter refusal names."""
 
 INVALID_SORT = "https://ferro-orm.x54.sh/reference/problems/invalid-sort/"
 """The type of the problem a `sort=` the list does not sort by answers."""
@@ -79,104 +79,103 @@ def context_refusal(router: str, resource: "Resource[Any]", recipe: str) -> str:
     )
 
 
-def query_filters(
-    filter_columns: Sequence[str],
-    query: Mapping[str, str],
-    parsed: Mapping[str, Any],
-    read_elsewhere: Collection[str],
-) -> dict[str, Any]:
-    """The `filters` a list request hands `page`: every query parameter but the list's own.
+class ListParameter(NamedTuple):
+    """One query parameter a list handler reads."""
 
-    A filter column's value is the one the framework parsed, in `parsed`;
-    any other name keeps its raw text, so `page` refuses it, unless the
-    route's dependencies read it, in `read_elsewhere`.
+    name: str
+    """The query parameter, as a client sends it."""
+    annotation: Any
+    """The type the framework parses its value as."""
+    default: Any
+    """Its value when the request does not send it."""
+    bounds: dict[str, int]
+    """The framework's `ge` and `le` for it, or none."""
+
+
+def list_parameters(resource: "Resource[Any]") -> dict[str, ListParameter]:
+    """Each argument of a resource's list handler, mapped to the query parameter it reads.
+
+    The one source of a list's query names, from which both frameworks bind
+    their list handlers: `filter[<column>]` for each column `filters=`
+    lists, in its order and typed as the model types the column, then a
+    bare `sort`, `page[limit]` (1 to 100, default 50) and `page[after]`.
+    Each argument is named `ferro_...`, so it shares no name with an
+    argument of the app's own dependencies, since Litestar hands two
+    arguments of one name one value.
     """
+    fields = resource.model.model_fields
     return {
-        name: parsed[name] if name in filter_columns else query[name]
-        for name in dict.fromkeys(query)
-        if name not in LIST_PARAMETERS and name not in read_elsewhere
+        **{
+            f"ferro_filter_{column}": ListParameter(
+                f"filter[{column}]", fields[column].annotation | None, None, {}
+            )
+            for column in resource.filter_columns
+        },
+        "ferro_sort": ListParameter("sort", str | None, None, {}),
+        "ferro_page_limit": ListParameter(
+            "page[limit]", int, 50, {"ge": 1, "le": MAX_LIMIT}
+        ),
+        "ferro_page_after": ListParameter("page[after]", str | None, None, {}),
     }
 
 
-def refuse_filters_read_elsewhere(
-    resource: "Resource[Any]", read_elsewhere: Collection[str], route: str
-) -> None:
-    """Refuse a list route whose dependencies read a query parameter one of its filters reads.
-
-    Args:
-        resource: The resource the route lists.
-        read_elsewhere: The query parameters the route's dependencies read,
-            by the name a client sends.
-        route: The route, as `"GET /widgets"`.
-
-    Raises:
-        TypeError: A filter column has the name of such a parameter, naming
-            both and the fixes.
-    """
-    for column in resource.filter_columns:
-        if column in read_elsewhere:
-            raise TypeError(
-                f"{route} filters {resource.model.__name__} rows by ?{column}=, "
-                f"and a dependency of the route reads ?{column}= too, so one "
-                f"value would answer both. Fix it: leave {column} out of the "
-                f"resource's filters=, or have the dependency read its query "
-                f"parameter under another name."
-            )
-
-
-_ROUTER_FIX = (
-    " If a check of this route reads it, declare it as a query parameter of a "
-    "dependency the router's context= function takes: a list leaves the query "
-    "parameters its dependencies declare to them."
-)
-"""The fix a router's list names for an unknown query parameter, which a check may read undeclared."""
-
-
-def unknown_query_parameter(
-    resource: "Resource[Any]", name: str, fix: str = ""
-) -> Problem:
-    """The unknown-query-parameter problem for `name`, which the resource's list does not read.
-
-    `fix` follows the detail: a router's list names the dependency fix,
-    while `Resource.page`, which sees only the filters its caller passes,
-    names none.
-    """
-    reads = _joined([*resource.filter_columns, *LIST_PARAMETERS])
+def unknown_query_parameter(name: str, reads: Sequence[str], fix: str) -> Problem:
+    """The unknown-query-parameter problem for `name`, naming the parameters `reads` and the fix."""
     return Problem(
         UNKNOWN_QUERY_PARAMETER,
         "Unknown query parameter",
         422,
         f"The query parameter {name} is not one this list reads; it reads "
-        f"{reads}.{fix}",
+        f"{_joined(reads)}.{fix}",
     )
 
 
 def page_options(
-    resource: "Resource[Any]",
-    filter_arguments: Mapping[str, str],
-    query: Mapping[str, str],
-    values: Mapping[str, Any],
-    *,
-    read_elsewhere: Collection[str],
+    resource: "Resource[Any]", query: Mapping[str, str], values: Mapping[str, Any]
 ) -> dict[str, Any]:
     """The keywords a list handler hands `page`, from the values the framework parsed.
 
-    `filter_arguments` maps each handler argument to the filter column it
-    reads, `query` is the request's query parameters, and `read_elsewhere`
-    the ones the route's dependencies read, which are theirs. A handler
-    calls it inside its session, so the unknown-query-parameter problem it
-    raises, naming the router's fix, is answered as `page`'s would be.
+    `query` is the request's query parameters, and `values` the handler's
+    arguments, as `list_parameters` names them. A list claims
+    every bracketed name and, as bare names, its filter columns, `limit`
+    and `after`, refusing one it does not read; every other bare name is
+    the app's and is never looked at. A handler calls it before any
+    statement is sent, inside its session, so the unknown-query-parameter
+    problem it raises is answered as `page`'s would be.
     """
-    parsed = {column: values[arg] for arg, column in filter_arguments.items()}
-    filters = query_filters(resource.filter_columns, query, parsed, read_elsewhere)
-    for name in filters:
-        if name not in resource.filter_columns:
-            raise unknown_query_parameter(resource, name, _ROUTER_FIX)
+    reads = [parameter.name for parameter in list_parameters(resource).values()]
+    # A filter column named `sort` is `filter[sort]`: bare `sort` is the sort.
+    habits = {
+        **{column: f"filter[{column}]" for column in resource.filter_columns},
+        "limit": "page[limit]",
+        "after": "page[after]",
+    }
+    habits.pop("sort", None)
+    for name in dict.fromkeys(query):
+        if "[" in name and name not in reads:
+            raise unknown_query_parameter(
+                name,
+                reads,
+                f" A list claims every query parameter whose name holds a "
+                f"bracket: if the app reads {name} itself, rename it without "
+                f"brackets.",
+            )
+        if name in habits:
+            raise unknown_query_parameter(
+                name,
+                reads,
+                f" Send it as {habits[name]}; if the app reads {name} itself, "
+                f"rename it, since a list claims its filter columns, limit and "
+                f"after as bare names.",
+            )
     return {
-        "sort": values["sort"],
-        "filters": filters,
-        "limit": values["limit"],
-        "after": values["after"],
+        "sort": values["ferro_sort"],
+        "filters": {
+            column: values[f"ferro_filter_{column}"]
+            for column in resource.filter_columns
+        },
+        "limit": values["ferro_page_limit"],
+        "after": values["ferro_page_after"],
     }
 
 
@@ -480,7 +479,7 @@ def _sort_columns(model: type[Any], read: type[Any], sorts: Any) -> tuple[str, .
 
 
 def _filter_columns(model: type[Any], filters: Any) -> tuple[str, ...]:
-    """The columns `filters=` lists, refusing a secret one or one a list parameter names."""
+    """The columns `filters=` lists, refusing a secret one."""
     row = _row_name(filters, model)
     where = f"Resource({model.__name__}, filters=...)"
     names = _listed_columns(model, "filters", filters)
@@ -490,11 +489,6 @@ def _filter_columns(model: type[Any], filters: Any) -> tuple[str, ...]:
                 f"{where} lists {row}.{name}, a secret column, whose value a "
                 f"client could find one request at a time by filtering on it: "
                 f"drop {row}.{name} from filters=."
-            )
-        if name in LIST_PARAMETERS:
-            raise TypeError(
-                f"{where} lists {row}.{name}, but the list route reads the "
-                f"query parameter {name}= itself: drop {row}.{name} from filters=."
             )
     return names
 
@@ -1264,7 +1258,9 @@ class Resource(Generic[R]):
         filters = filters or {}
         for name in filters:
             if name not in self.filter_columns:
-                raise unknown_query_parameter(self, name)
+                raise unknown_query_parameter(
+                    name, [*self.filter_columns, *LIST_PARAMETERS], ""
+                )
         order = self._order(sort)
         query = self.read._query(source=reachable)
         for name, value in filters.items():

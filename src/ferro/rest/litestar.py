@@ -10,7 +10,7 @@ import decimal
 import functools
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from typing import Annotated, Any
 
@@ -19,12 +19,10 @@ from pydantic_core import ErrorDetails
 
 try:
     from litestar import Request, Response, Router, delete, get, patch, post, put
-    from litestar.constants import RESERVED_KWARGS
 
     # Private to Litestar: the error its own Pydantic decoder raises, which it
     # answers as its 400 for a body (litestar/_signature/model.py,
     # `parse_values_from_connection_kwargs`).
-    from litestar._kwargs import KwargsModel
     from litestar._signature.types import ExtendedMsgSpecValidationError
     from litestar.config.app import AppConfig
     from litestar.datastructures import URL
@@ -71,17 +69,16 @@ from ferro.rest._membership import add_member, remove_member
 from ferro.rest._page import Page
 from ferro.rest._problems import PROBLEM_JSON, Problem, ProblemBody
 from ferro.rest._session import route_session, served_session
-from ferro.rest._signature import argument_names, with_parameters
+from ferro.rest._signature import with_parameters
 from ferro.rest.resource import (
     CHILD_CONTEXT_ARGUMENT,
     CONTEXT_ARGUMENT,
-    LIST_PARAMETERS,
-    MAX_LIMIT,
     Resource,
+    ListParameter,
     context_refusal,
+    list_parameters,
     member_parameter,
     page_options,
-    refuse_filters_read_elsewhere,
     sub_route_column,
 )
 
@@ -373,9 +370,28 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
             )
             return _answer_as_litestar(request, refused, handlers)
 
+        own_invalid = app_config.exception_handlers.get(ValidationException)
+
+        def answer_invalid(
+            request: Request[Any, Any, Any], error: ValidationException
+        ) -> Response[Any]:
+            handlers = dict(request.route_handler.resolve_exception_handlers())
+            if handlers.get(ValidationException) is answer_invalid:
+                del handlers[ValidationException]
+                if own_invalid is not None:
+                    handlers[ValidationException] = own_invalid
+            sent = getattr(request.route_handler.fn, "__ferro_list__", None)
+            if sent is not None and isinstance(error.extra, list):
+                for entry in error.extra:
+                    if isinstance(entry, dict) and entry.get("key") in sent:
+                        entry["key"] = sent[entry["key"]]
+            # Otherwise the answer the app gives without the plugin.
+            return _answer_as_litestar(request, error, handlers)
+
         app_config.exception_handlers = {  # ty: ignore[invalid-assignment]
             **app_config.exception_handlers,
             ValidationError: answer,
+            ValidationException: answer_invalid,
             Problem: _answer_problem,
         }
         app_config.middleware = [_served, *app_config.middleware]
@@ -401,26 +417,8 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
                             router.resource._refuse_unfiltered_on(using)
                             child.resource._refuse_unfiltered_on(using)
 
-        def check_lists(app: Any) -> None:
-            """Refuse a list whose dependencies read a query parameter a filter reads.
-
-            It runs before the document is written, where Litestar would
-            refuse the two parameters as its own error.
-            """
-            for route in app.routes:
-                for handler in getattr(route, "route_handlers", ()):
-                    listed = getattr(handler.fn, "__ferro_list__", None)
-                    if listed is not None:
-                        router = handler.fn.__ferro_router__
-                        refuse_filters_read_elsewhere(
-                            listed,
-                            router._dependency_query(handler, route.path_parameters),
-                            f"GET {route.path}",
-                        )
-
         app_config.on_startup = [
             *app_config.on_startup,
-            check_lists,
             check_document,
             check_served,
         ]
@@ -501,37 +499,14 @@ def _provided(context: Callable[..., Any] | None) -> Provide:
     return Provide(context, sync_to_thread=False)
 
 
-def _list_parameters(
-    resource: Resource[Any], taken: set[str]
-) -> tuple[dict[str, str], dict[str, Any], dict[str, Any]]:
-    """A list handler's query parameters: its filter arguments, their annotations and defaults.
-
-    Each filter's argument reads its column's query parameter, and is
-    renamed where Litestar reserves the column's name, as `state`, or one of
-    the handler's other arguments, `taken`, has it.
-    """
-    filter_arguments = argument_names(
-        resource.filter_columns, {*RESERVED_KWARGS, *taken, *LIST_PARAMETERS}
-    )
-    columns = resource.model.model_fields
+def _list_parameters(resource: Resource[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A list handler's query parameters, from `list_parameters`: their annotations and defaults."""
+    listed = list_parameters(resource)
     parameters = {
-        **{
-            arg: Annotated[
-                columns[column].annotation | None, _query_parameter(arg, column)
-            ]
-            for arg, column in filter_arguments.items()
-        },
-        "sort": Annotated[str | None, Parameter()],
-        "limit": Annotated[int, Parameter(ge=1, le=MAX_LIMIT)],
-        "after": Annotated[str | None, Parameter()],
+        arg: Annotated[parameter.annotation, _query_parameter(parameter)]
+        for arg, parameter in listed.items()
     }
-    defaults = {
-        **dict.fromkeys(filter_arguments),
-        "sort": None,
-        "limit": 50,
-        "after": None,
-    }
-    return filter_arguments, parameters, defaults
+    return parameters, {arg: parameter.default for arg, parameter in listed.items()}
 
 
 def _provider_function(provider: Any) -> Any:
@@ -613,13 +588,24 @@ _PATH_TYPES: dict[type, str] = {
 """The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
 
 
-def _query_parameter(argument: str, name: str) -> KwargDefinition:
-    """Declare a handler argument that reads the query parameter `name`."""
-    if argument == name:
-        return Parameter()
+def _name_sent_keys(page: Callable[..., Any], resource: Resource[Any]) -> None:
+    """Have `FerroPlugin` key a list handler's 400 by the query parameter the client sent.
+
+    Litestar keys each entry of its 400 by the handler argument, as
+    `ferro_page_limit`, where the client sent `page[limit]`.
+    """
+    setattr(
+        page,
+        "__ferro_list__",
+        {arg: parameter.name for arg, parameter in list_parameters(resource).items()},
+    )
+
+
+def _query_parameter(parameter: ListParameter) -> KwargDefinition:
+    """Declare a list handler argument that reads its query parameter, within its bounds."""
     if QueryParameter is not None:
-        return QueryParameter(name=name)
-    return Parameter(query=name)
+        return QueryParameter(name=parameter.name, **parameter.bounds)
+    return Parameter(query=parameter.name, **parameter.bounds)
 
 
 def _path_type(key_type: Any) -> str | None:
@@ -814,7 +800,6 @@ class LitestarRouter(Router):
         self.children = dict(children or {})
         self.require_session = require_session
         self.using = using
-        self._dependency_queries: dict[Any, frozenset[str]] = {}
         read = resource.read
         key = resource.model.__ferro_pk__
         key_type = read.model_fields[key].annotation
@@ -829,9 +814,7 @@ class LitestarRouter(Router):
                 f"{', '.join(kind.__name__ for kind in _PATH_TYPES)}."
             )
 
-        filter_arguments, list_parameters, list_defaults = _list_parameters(
-            resource, {CONTEXT_ARGUMENT}
-        )
+        list_query, list_defaults = _list_parameters(resource)
         # Registered even with no context=, or the handlers' argument would
         # become a query parameter.
         kwargs["dependencies"] = {
@@ -846,12 +829,8 @@ class LitestarRouter(Router):
             options = functools.partial(
                 page_options,
                 resource,
-                filter_arguments,
                 request.query_params,
                 values,
-                read_elsewhere=self._dependency_query(
-                    request.scope["route_handler"], request.path_params
-                ),
             )
             return await _in_route(
                 self, lambda: resource.page(values[CONTEXT_ARGUMENT], **options())
@@ -859,7 +838,7 @@ class LitestarRouter(Router):
 
         with_parameters(
             page,
-            {"request": Request[Any, Any, Any], **context_parameter, **list_parameters},
+            {"request": Request[Any, Any, Any], **context_parameter, **list_query},
             Page[read],
             defaults=list_defaults,
         )
@@ -918,8 +897,7 @@ class LitestarRouter(Router):
         # The app's startup check finds the router, and its resource, from here.
         for handler in (page, one, create, change, remove):
             setattr(handler, "__ferro_router__", self)
-        # The list whose query parameters the app's startup check compares.
-        setattr(page, "__ferro_list__", resource)
+        _name_sent_keys(page, resource)
         item = f"/{{{key}:{path_type}}}"
         served = {
             "page": lambda: get(
@@ -983,36 +961,6 @@ class LitestarRouter(Router):
             **kwargs,
         )
 
-    def _dependency_query(
-        self, handler: Any, path_parameters: Iterable[str]
-    ) -> frozenset[str]:
-        """The query parameters a list handler's dependencies read, by the name a client sends.
-
-        Litestar resolves a dependency the handler or another dependency
-        takes, so each context the handler takes is followed through what it
-        takes in turn, under every layer's dependencies, as Litestar's own
-        kwargs model follows them. The handler's own filters, sort, limit and
-        cursor are not among them. `handler` is the copy the app registered.
-        """
-        names = self._dependency_queries.get(handler)
-        if names is None:
-            dependencies = handler.resolve_dependencies()
-            layered = handler.resolve_layered_parameters()
-            names = frozenset(
-                parameter.field_alias
-                for key in handler.parsed_fn_signature.parameters
-                if key in dependencies
-                for parameter in KwargsModel.create_for_signature_model(
-                    signature_model=dependencies[key].signature_model,
-                    parsed_signature=handler.parsed_fn_signature,
-                    dependencies=dependencies,
-                    path_parameters=set(path_parameters),
-                    layered_parameters=layered,
-                ).expected_query_params
-            )
-            self._dependency_queries[handler] = names
-        return names
-
     def _sub_routes(
         self,
         name: str,
@@ -1057,8 +1005,11 @@ class LitestarRouter(Router):
         async def under_parent(
             values: Mapping[str, Any],
             answer: Callable[[Any], Awaitable[Any]],
+            check: Callable[[], Any] = lambda: None,
         ) -> Any:
             async def answered() -> Any:
+                # A list refuses a query parameter before the parent is read.
+                check()
                 await parent.get(values[CONTEXT_ARGUMENT], values[key])
                 return await answer(values[key])
 
@@ -1070,21 +1021,15 @@ class LitestarRouter(Router):
         )
         handlers: list[Any] = []
         if "page" in resource.routes:
-            filter_arguments, list_parameters, list_defaults = _list_parameters(
-                resource, {key, *contexts}
-            )
+            list_query, list_defaults = _list_parameters(resource)
 
             async def page(**values: Any) -> Any:
                 request = values["request"]
                 options = functools.partial(
                     page_options,
                     resource,
-                    filter_arguments,
                     request.query_params,
                     values,
-                    read_elsewhere=self._dependency_query(
-                        request.scope["route_handler"], request.path_params
-                    ),
                 )
                 return await under_parent(
                     values,
@@ -1095,6 +1040,7 @@ class LitestarRouter(Router):
                         **narrowed(pk),
                         read_parent=False,
                     ),
+                    check=options,
                 )
 
             with_parameters(
@@ -1103,13 +1049,13 @@ class LitestarRouter(Router):
                     "request": Request[Any, Any, Any],
                     **contexts,
                     key: Annotated[key_type, Parameter()],
-                    **list_parameters,
+                    **list_query,
                 },
                 Page[resource.read],
                 defaults=list_defaults,
             )
             setattr(page, "__ferro_router__", self)
-            setattr(page, "__ferro_list__", resource)
+            _name_sent_keys(page, resource)
             handlers.append(
                 get(
                     path,
