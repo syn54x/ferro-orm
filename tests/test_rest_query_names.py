@@ -23,7 +23,11 @@ from fastapi.testclient import TestClient as FastAPIClient
 from litestar import Litestar, Request, Response, Router
 from litestar import get as litestar_get
 from litestar.di import NamedDependency, Provide
-from litestar.exceptions import ImproperlyConfiguredException, ValidationException
+from litestar.exceptions import (
+    ClientException,
+    ImproperlyConfiguredException,
+    ValidationException,
+)
 from litestar.params import QueryParameter
 from litestar.testing import TestClient as LitestarClient
 from pydantic import BaseModel
@@ -467,7 +471,7 @@ async def test_a_bad_value_is_the_frameworks_own_answer_naming_what_the_client_s
 
 def own_400(request: Request[Any, Any, Any], error: Any) -> Response[Any]:
     """The app's own answer to a 400, shaped its own way."""
-    keys = [entry.get("key") for entry in error.extra]
+    keys = [entry.get("key") for entry in error.extra or []]
     return Response(
         {"own": keys}, status_code=400, media_type="application/vnd.own+json"
     )
@@ -478,9 +482,18 @@ def plain(limit: Annotated[int, QueryParameter(le=100)] = 1) -> None:
     """A route Ferro does not build, whose 400 Ferro leaves alone."""
 
 
+def refuse_on_header(connection: Any, _: Any) -> None:
+    """A guard that answers a 400 of its own, not a validation error."""
+    if connection.headers.get("x-refuse"):
+        raise ClientException(detail="refused")
+
+
 def _litestar_with_own_400(where: str) -> Litestar:
     """The articles router in an app that answers a 400 itself, at `where`."""
-    routers: list[Any] = [LitestarRouter(articles, path="/articles"), plain]
+    routers: list[Any] = [
+        LitestarRouter(articles, path="/articles", guards=[refuse_on_header]),
+        plain,
+    ]
     if where == "router ValidationException":
         routers = [
             Router(
@@ -511,12 +524,19 @@ async def test_an_apps_own_400_handler_shapes_the_answer_keyed_by_the_name_sent(
             for name, value in (("page[limit]", "500"), ("filter[author_id]", "abc"))
         }
         untouched = client.get("/plain", params={"limit": "500"})
+        guarded = client.get("/articles", headers={"x-refuse": "1"})
     for name, response in answers.items():
         assert response.status_code == 400, response.text
         assert response.headers["content-type"] == "application/vnd.own+json"
         assert response.json() == {"own": [name]}
     assert untouched.status_code == 400, untouched.text
     assert untouched.json() == {"own": ["limit"]}
+    # Any other 400 reaches the handler the app's layers pick, or Litestar's own.
+    assert guarded.status_code == 400, guarded.text
+    if where == "app 400":
+        assert guarded.json() == {"own": []}
+    else:
+        assert guarded.json() == {"status_code": 400, "detail": "refused"}
 
 
 @pytest.mark.asyncio

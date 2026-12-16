@@ -370,28 +370,9 @@ class FerroPlugin(InitPlugin, OpenAPISchemaPlugin):
             )
             return _answer_as_litestar(request, refused, handlers)
 
-        own_invalid = app_config.exception_handlers.get(ValidationException)
-
-        def answer_invalid(
-            request: Request[Any, Any, Any], error: ValidationException
-        ) -> Response[Any]:
-            """Answer Litestar's 400 as the app would, keyed on a list by the name the client sent."""
-            handlers = dict(request.route_handler.resolve_exception_handlers())
-            if handlers.get(ValidationException) is answer_invalid:
-                del handlers[ValidationException]
-                if own_invalid is not None:
-                    handlers[ValidationException] = own_invalid
-            sent = getattr(request.route_handler.fn, "__ferro_list__", None)
-            if sent is not None and isinstance(error.extra, list):
-                for entry in error.extra:
-                    if isinstance(entry, dict) and entry.get("key") in sent:
-                        entry["key"] = sent[entry["key"]]
-            return _answer_as_litestar(request, error, handlers)
-
         app_config.exception_handlers = {  # ty: ignore[invalid-assignment]
             **app_config.exception_handlers,
             ValidationError: answer,
-            ValidationException: answer_invalid,
             Problem: _answer_problem,
         }
         app_config.middleware = [_served, *app_config.middleware]
@@ -588,17 +569,31 @@ _PATH_TYPES: dict[type, str] = {
 """The Litestar path parameter type of each primary-key type, in the order a subclass is matched."""
 
 
-def _name_sent_keys(page: Callable[..., Any], resource: Resource[Any]) -> None:
-    """Have `FerroPlugin` key a list handler's 400 by the query parameter the client sent.
+def _list_400(resource: Resource[Any]) -> dict[Any, Any]:
+    """A list handler's own handlers of its 400, keyed by the query parameter the client sent.
 
     Litestar keys each entry of its 400 by the handler argument, as
-    `ferro_page_limit`, where the client sent `page[limit]`.
+    `ferro_page_limit`, where the client sent `page[limit]`. The handler is
+    the route's closest layer, keyed by the status as well as the class, so
+    it runs whatever handlers the app, its routers or Litestar would pick.
+    It renames each key, then hands the error to the handler those outer
+    layers pick for it, so the answer stays theirs.
     """
-    setattr(
-        page,
-        "__ferro_list__",
-        {arg: parameter.name for arg, parameter in list_parameters(resource).items()},
-    )
+    sent = {arg: parameter.name for arg, parameter in list_parameters(resource).items()}
+
+    def answer(request: Request[Any, Any, Any], error: Exception) -> Response[Any]:
+        extra = getattr(error, "extra", None)
+        if isinstance(error, ValidationException) and isinstance(extra, list):
+            for entry in extra:
+                if isinstance(entry, dict) and entry.get("key") in sent:
+                    entry["key"] = sent[entry["key"]]
+        outer: dict[Any, Any] = {}
+        # Every layer but the handler itself, whose handlers these are.
+        for layer in request.route_handler.ownership_layers[:-1]:
+            outer.update(layer.exception_handlers or {})
+        return _answer_as_litestar(request, error, outer)
+
+    return {400: answer, ValidationException: answer}
 
 
 def _query_parameter(parameter: ListParameter) -> KwargDefinition:
@@ -898,11 +893,11 @@ class LitestarRouter(Router):
         # The app's startup check finds the router, and its resource, from here.
         for handler in (page, one, create, change, remove):
             setattr(handler, "__ferro_router__", self)
-        _name_sent_keys(page, resource)
         item = f"/{{{key}:{path_type}}}"
         served = {
             "page": lambda: get(
                 "/",
+                exception_handlers=_list_400(resource),
                 responses={
                     422: _problem_response(
                         "A sort, query parameter or page cursor this list does not take"
@@ -1056,12 +1051,12 @@ class LitestarRouter(Router):
                 defaults=list_defaults,
             )
             setattr(page, "__ferro_router__", self)
-            _name_sent_keys(page, resource)
             handlers.append(
                 get(
                     path,
                     guards=list(child.guards),
                     dependencies=dependencies,
+                    exception_handlers=_list_400(resource),
                     responses={
                         404: missing_parent,
                         422: _problem_response(
