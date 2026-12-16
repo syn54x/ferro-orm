@@ -684,3 +684,18 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
             bytes(value) if isinstance(value, (bytes, bytearray)) else canonical[key]
         )
     return payload
+
+
+def update_stored_payload(model_cls: type, validated: Mapping[str, Any]) -> dict[str, Any]:
+    """Prototype #1085: the stored form save() writes, for the validated sent fields only."""
+    instance = model_cls.__new__(model_cls)
+    object.__setattr__(instance, "__dict__", dict(validated))
+    object.__setattr__(instance, "__pydantic_fields_set__", set(validated))
+    object.__setattr__(instance, "__pydantic_extra__", None)
+    object.__setattr__(instance, "__pydantic_private__", None)
+    for name, value in validated.items():
+        refuse_offset_seconds(value, where=f"{model_cls.__name__}.{name}: ")
+    raw = {k: v for k, v in _raw_bound_fields(instance).items() if k in validated}
+    others = set(model_cls.model_fields) - set(validated)
+    dumped = stored_fields(instance, exclude=others | set(raw))
+    return {name: raw[name] if name in raw else dumped[name] for name in validated}

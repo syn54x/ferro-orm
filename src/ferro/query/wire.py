@@ -766,13 +766,28 @@ def _literal_set(
     do: a misspelled or retired one (ADR-0053) fails here, naming it, before
     any statement reaches the database, and so does a retired enum label.
     """
-    compiled: list[SetAssignment] = []
+    from .._patch import validate_update
+    from ..metaclass import refuse_retired_label_write
+
     for column, value in (assignments or {}).items():
         _reject_relation(model_cls, column, role="target")
         validate_query_column(model_cls, column)
         _refuse_generated_target(model_cls, column)
         _reject_kwargs_value_expr(model_cls, value)
-        compiled.append(_guarded_literal_assignment(model_cls, column, value))
+        refuse_retired_label_write(model_cls, column, value)
+    if not assignments:
+        return ()
+    validated = validate_update(model_cls, assignments)
+    stored = _bind_payload.update_stored_payload(model_cls, validated)
+    compiled: list[SetAssignment] = []
+    for column in assignments:
+        canon = stored[column]
+        refuse_changed_stored_form(model_cls, column, validated[column], canon)
+        if isinstance(canon, bytes):
+            query_value = QueryValue(kind="bytes", value=list(canon))
+        else:
+            query_value = QueryValue(kind=_query_value_kind(canon), value=canon)
+        compiled.append(SetAssignment(column=column, value=LiteralValueExpr(value=query_value)))
     return tuple(compiled)
 
 

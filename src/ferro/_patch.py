@@ -584,3 +584,25 @@ def _rebuilt(
                 line["ctx"] = context
             line_errors.append(line)
     return ValidationError.from_exception_data(title, line_errors)
+
+
+def validate_update(model_cls: type[Model], sent: Mapping[str, Any]) -> dict[str, Any]:
+    """Prototype #1085: each sent field validated as an assignment, in field order, over the earlier sent fields."""
+    node, definitions, path = fields_schema(model_cls, reader="update()", fix=_FIX)
+    config = next(n.get("config") for n in path if n["type"] == "model")
+    fields = SchemaValidator(
+        core_schema.definitions_schema(node, definitions) if definitions else node,
+        config,
+    )
+    row: dict[str, Any] = {}
+    refusals: list[ValidationError] = []
+    for name in node["fields"]:
+        if name not in sent:
+            continue
+        try:
+            row, _, _ = fields.validate_assignment(row, name, sent[name])
+        except ValidationError as refused:
+            refusals.append(refused)
+    if refusals:
+        raise _rebuilt(model_cls.__name__, refusals, sent)
+    return {name: row[name] for name in sent}
