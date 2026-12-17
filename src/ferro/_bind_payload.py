@@ -664,9 +664,12 @@ def apply_save_exclude(
 
 
 def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Column->value map for ``Query.update(**fields)``.
+    """Column->value map for the literal operands of an ``update()`` recipe.
 
-    Every value goes through ``canonicalize_wire_scalar`` (which unwraps a
+    These are the literals inside ``+`` / ``-`` arithmetic and a ``.merge()``
+    patch, which are not a column's whole value, so no field validates them;
+    a column's whole new value goes through ``update_stored_payload``. Every
+    value goes through ``canonicalize_wire_scalar`` (which unwraps a
     secret as ``save()`` binds it), then ``stored_json`` (enums still
     stringify on this path). Bytes, an unwrapped ``SecretBytes`` included, are
     overlaid raw.

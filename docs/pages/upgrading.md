@@ -83,6 +83,40 @@ A nested validator that takes `info` now sees `info.mode == "json"` on a fetch, 
 
 ## After 0.30 {#after-030}
 
+### `update()` validates each value by its field
+
+Through this release, a query's `update(**values)` bound each keyword as given, so a value its field refuses was stored: `update(title="x")` past a `min_length=3`, text in an `int` column on SQLite (Postgres refused it at the server), or an encoded field's plain text, whose row then raised on its next fetch. Each keyword, and each literal a recipe returns, is now validated by its field as the constructor validates it. A value the field refuses raises `pydantic.ValidationError` naming the field before any statement is sent, and a value the field converts is stored converted: `update(views="5")` stores `5`. A frozen field is refused, and the model's `@model_validator`s do not run on an update. Where your code passed `update()` a loosely typed value, pass the value the field declares; the error names each field to change.
+
+??? example "Automate this: copy this prompt to your coding agent"
+
+    <!-- shows: a prompt to paste into a coding agent -->
+    ```text
+    You are helping upgrade a Python codebase to the Ferro ORM release after 0.30.
+    Reference: https://ferro-orm.x54.sh/upgrading/#after-030
+
+    A query's update(**values) used to bind each keyword as given, so a value
+    its field refuses was stored. Each keyword, and each literal a recipe
+    (update(lambda row: {...})) returns, is now validated by its field as the
+    constructor validates it, and a refused value raises
+    pydantic.ValidationError naming the field before any statement is sent.
+    A value the field converts is stored converted. A frozen field is
+    refused, and the model's @model_validators do not run on an update.
+
+    1. Search the repo for every `.update(` called on a Ferro query
+       (Model.where(...).update(...) and similar). List each as file:line.
+    2. For each, check every keyword and every literal recipe value against
+       the field it sets: its type, its constraints (min_length, ge, ...),
+       its @field_validators, and whether it is frozen. An encoded field
+       (Base64Str, Base64Bytes, ...) takes the encoded text.
+    3. Where a value is loosely typed (a str for an int field, plain text for
+       an encoded field, a dict the field would refuse), change it to the
+       value the field declares. Do not change the model.
+    4. Where an update sets a frozen field, list it as file:line and ask me
+       how to proceed; do not unfreeze the field.
+    5. Run the test suite; a ValidationError from update() names each field
+       still to change.
+    ```
+
 ### `pk` is the primary-key accessor
 
 Every model now has [`pk`][ferro.Model.pk], which returns a saved instance's key typed without `None`. Two declarations that `0.30` accepted are refused when Python defines the class, because each would make `pk` read wrong.
@@ -105,7 +139,7 @@ Code that caught the Pydantic error to detect an unloaded relation no longer see
 
 ### An encoded field is stored as its encoded text
 
-A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`. `update()` stores its literal as given, so it must be the encoded text: one that is not is stored, and the next fetch of the row raises ([issue 1085](https://github.com/syn54x/ferro-orm/issues/1085) tracks validating it).
+A `Base64Bytes`, `Base64UrlBytes`, `Base64Str` or `Base64UrlStr` field, and any other `Annotated[bytes, EncodedBytes(...)]` or `Annotated[str, EncodedStr(...)]` field, is a text column that stores what Pydantic dumps: the encoded text. A fetch decodes it, so a fetched instance holds what the built one does: `b"hi"` for a `Base64Bytes` built from `"aGk="`. A filter or `update()` literal is the stored text, as the constructor's argument is: `Note.where(lambda note: note.body == "aGk=")`. `update()` validates its literal as the constructor does, so one that is not encoded text is refused with a `ValidationError`.
 
 Through `0.30` the column was text too, but two things were wrong. A bytes field was written raw, so Postgres kept the hex text of the bytes (`'\x6869'` for `b"hi"`) and SQLite the bytes themselves. A `Base64Str` field was written encoded and fetched without decoding, so it came back as `'aGk='` where the built instance held `'hi'`.
 

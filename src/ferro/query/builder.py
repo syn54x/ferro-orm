@@ -1545,6 +1545,8 @@ class Query(Generic[T]):
             ValueError: The recipe assigns nothing, the query has a
                 `limit()`, `offset()`, `after()` or `before()`, or it reaches
                 into a related model.
+            ValidationError: A value its field refuses, each refused field
+                named; the model's model validators do not run.
 
         Examples:
             Keywords write literal values:

@@ -339,8 +339,8 @@ def refuse_retired_label(
 def refuse_retired_label_write(model_cls: type, column: str, value: Any) -> None:
     """Refuse a retired enum label written without Pydantic validation.
 
-    Assigning an attribute (without `validate_assignment`) and `update()`
-    write a column without validating it, so they check here and raise the
+    Assigning an attribute (without `validate_assignment`) writes a column
+    without validating it, so it checks here and raises the
     `ValidationError` that validation would have raised.
 
     Args:

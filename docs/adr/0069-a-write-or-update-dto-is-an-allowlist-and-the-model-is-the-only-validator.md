@@ -28,6 +28,8 @@ Amended 2026-12-07 (Taylor, "Adopt with fixes"), for Epic #1074: a model input i
 
 Amended 2026-12-08, for Epic #1074 (the main gate's rounds 1 and 2, Chief of Staff wording): an update's patch carries the columns a validator changes, as the consequences below say, where the decision first said an update never validates an unsent column. A validator that derives a column from a sent one is common Pydantic, and dropping its result would save the new `title` beside a stale `slug` with no error. The empty update saves as a no-op (Taylor, 2026-12-08).
 
+Amended 2026-12-16, for #1085 (Chief of Staff as Proxy for Taylor, citing this decision and AGENTS.md I-13 and I-19): a query's `update(**values)` is validated by the model too. Each keyword, and each recipe value that is a literal, is validated as an assignment by its field, in field order, before the statement is built, and the value bound is what `save()` writes for the validated value. A refused value raises the `ValidationError` `patch()` raises, naming each refused field. The model's `@model_validator`s do not run, since an update has no row to run them on, and a field validator's `info.data` holds only the update's earlier keywords in field order. A frozen field is refused, as an assignment refuses it.
+
 Rejected alternatives:
 
 - **A Pydantic class per DTO that parses the body before the model does** (Epic #1034): the two-class pass above. Turned down by Taylor on 2026-12-04.

@@ -856,6 +856,11 @@ second datetime/UUID/Decimal cascade — including `datetime.isoformat()` or a
 “mirrors save_bind_payload” comment — is an I-13 violation. Enums on the
 query wire are out of scope for this invariant.
 
+An `update()` keyword, and a recipe value that is a literal, is first
+validated by its field and then binds what `save()` writes for the validated
+value, through the same dump, so `update(views="5")` binds `5` and an encoded
+field binds its encoded text.
+
 A raw SQL bind goes through the same function: `_marshal` in
 `src/ferro/raw.py` calls `canonicalize_wire_scalar` for these five types, so
 a raw `WHERE col = ?` on SQLite matches the text `save()` stored (#976).
@@ -1132,7 +1137,8 @@ Today it is called by:
 - `bulk_create()`, through `stored_as_held`, for every row before the first
   statement;
 - the `SET` literals of a query `update()`, keyword and recipe, in
-  `_literal_assignment` (`src/ferro/query/wire.py`).
+  `_validated_literals` (`src/ferro/query/wire.py`), which checks each
+  literal's validated value, the one its field returns.
 
 The stored form has one owner, `src/ferro/_stored_json.py`: `stored_fields`
 and `stored_json` are the only dumps of a JSON column's value for storage,
