@@ -741,12 +741,15 @@ def _operand_literal(column: str, value: Any) -> LiteralValueExpr:
 
 def _validated_literals(
     model_cls: type, literals: Mapping[str, Any]
-) -> dict[str, SetAssignment]:
+) -> tuple[dict[str, SetAssignment], dict[str, Any]]:
     """Compile the literals an `update()` sets, each validated by its field.
 
     The literals are validated together, as assignments in field order, and
     each binds what `save()` writes for its validated value. A JSON column is
     refused when its stored form would not read back as the validated value.
+
+    Returns:
+        Each column's SET node, and its validated value, by column.
 
     Raises:
         ValidationError: A field refuses its value; every refused field is
@@ -757,7 +760,7 @@ def _validated_literals(
     from .._patch import validate_update
 
     if not literals:
-        return {}
+        return {}, {}
     validated = validate_update(model_cls, literals)
     stored = _bind_payload.update_stored_payload(model_cls, validated)
     compiled: dict[str, SetAssignment] = {}
@@ -766,13 +769,16 @@ def _validated_literals(
         compiled[column] = SetAssignment(
             column=column, value=_bound_literal(stored[column])
         )
-    return compiled
+    return compiled, validated
 
 
 def _literal_set(
     model_cls: type, assignments: Mapping[str, Any] | None
-) -> tuple[SetAssignment, ...]:
+) -> tuple[tuple[SetAssignment, ...], tuple[Any, ...]]:
     """Compile kwargs literals into ordered, typed SET value-expression nodes.
+
+    Returns them with the validated value of each, the values the statement
+    binds, so its secrets are read from what is bound.
 
     Each keyword names a queryable column of ``model_cls``, as a recipe's keys
     do: a misspelled or retired one (ADR-0053) fails here, naming it, before
@@ -785,8 +791,8 @@ def _literal_set(
         validate_query_column(model_cls, column)
         _refuse_generated_target(model_cls, column)
         _reject_kwargs_value_expr(model_cls, value)
-    compiled = _validated_literals(model_cls, literals)
-    return tuple(compiled[column] for column in literals)
+    compiled, validated = _validated_literals(model_cls, literals)
+    return tuple(compiled[column] for column in literals), tuple(validated.values())
 
 
 def _relation_names(model_cls: type) -> set[str]:
@@ -982,8 +988,8 @@ def _recipe_set(
     model_cls: type,
     recipe: Mapping[str, Any],
     using: str | None = None,
-) -> tuple[SetAssignment, ...]:
-    """Compile a recipe dict into the same SET list kwargs use.
+) -> tuple[tuple[SetAssignment, ...], tuple[Any, ...]]:
+    """Compile a recipe dict into the same SET list kwargs use, with its literals' validated values.
 
     A value that is a literal, the column's whole new value, is validated by
     its field together with the recipe's other literals, as keywords are; a
@@ -1050,8 +1056,11 @@ def _recipe_set(
             continue
         literals[column] = value
         compiled.append(column)
-    bound = _validated_literals(model_cls, literals)
-    return tuple(bound[item] if isinstance(item, str) else item for item in compiled)
+    bound, validated = _validated_literals(model_cls, literals)
+    return (
+        tuple(bound[item] if isinstance(item, str) else item for item in compiled),
+        tuple(validated.values()),
+    )
 
 
 def _after_query_values(position: tuple[Any, ...]) -> tuple[QueryValue, ...]:
@@ -1176,24 +1185,21 @@ def _collect_node_literals(node: QueryNode, out: list[object]) -> None:
 
 
 def _secret_literals(
-    query: "Query[Any]",
-    verb: QueryVerb,
-    assignments: Mapping[str, Any] | None,
-    recipe: Mapping[str, Any] | None,
+    query: "Query[Any]", verb: QueryVerb, set_values: tuple[Any, ...]
 ) -> tuple[object, ...]:
     """What every secret-typed literal the compile unwraps hides.
 
     Read from the same values the payload compiles from (predicate literals,
-    the SET values of an update, a fetch's position bounds), so the set and
-    the wire cannot disagree about which literals were secrets, and collected
-    in one call to the one collector.
+    the validated SET literals of an update, a fetch's position bounds), so
+    the set and the wire cannot disagree about which literals were secrets:
+    a plain string a secret column's field validates into a secret is
+    masked. Collected in one call to the one collector.
     """
     literals: list[object] = []
     for node in query.where_clause:
         _collect_node_literals(node, literals)
     if verb == "update":
-        sets = recipe if recipe is not None else assignments or {}
-        literals.extend(sets.values())
+        literals.extend(set_values)
     if verb == "fetch":
         for bound in (query._after, query._before):
             literals.extend(bound or ())
@@ -1257,6 +1263,7 @@ def compile_query(
     """
     identity = model_identity(query.model_cls)
     where = tuple(node.to_ir_dict() for node in query.where_clause)
+    set_values: tuple[Any, ...] = ()
     if verb in ("update", "delete"):
         _reject_mutation_misuse(query, verb)
         if verb == "update":
@@ -1264,7 +1271,7 @@ def compile_query(
                 raise TypeError(
                     "compile_query() accepts either recipe or assignments, not both"
                 )
-            set_assignments = (
+            set_assignments, set_values = (
                 _recipe_set(
                     query.model_cls,
                     recipe,
@@ -1322,7 +1329,7 @@ def compile_query(
         payload=payload,
         wire_json=to_wire_json(payload),
         hop_classes=_payload_hop_classes(payload),
-        secret_values=_secret_literals(query, verb, assignments, recipe),
+        secret_values=_secret_literals(query, verb, set_values),
     )
 
 
