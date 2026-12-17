@@ -142,6 +142,34 @@ A column is now typed from the field's own annotation. Through `0.30` it was typ
 
 For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From a number, boolean, date or UUID column the change stores each value as JSON: `5` stays `5`, and a date becomes the string `"2026-01-02"`.
 
+### A UUID version field is a uuid column
+
+A `UUID1`, `UUID3`, `UUID4`, `UUID5`, `UUID6`, `UUID7` or `UUID8` field now gets the column a plain `UUID` field gets: `uuid` on Postgres, `CHAR(32)` on SQLite. Through `0.33` it was a text column, and a fetch returned the stored text, so `fetched.id` was a `str` where the instance you built held a `UUID`. It now fetches as a `UUID`. The version only limits which UUIDs the field accepts; the stored value is a UUID either way.
+
+What an existing database needs depends on the backend and on whether the column is a primary key:
+
+- **SQLite:** nothing for the data, which is already the hyphenated text a `UUID` column stores. `connect(auto_migrate=True)` warns that SQLite cannot change a column's type in place, and `ferro migrate new` rebuilds the table.
+- **Postgres, a column that is not a primary key:** `ferro migrate new` or `connect(migrate_updates=True)` changes it from `varchar` to `uuid`.
+- **Postgres, a primary key:** no migration strategy changes a key's type in place, and until it changes, every lookup by key fails with `operator does not exist: character varying = uuid`.
+
+For each such key, change the key and every foreign-key column that points at it once, in one transaction, before you connect with the new release. For a `ticket` table whose key a `task.ticket_id` column references:
+
+```sql
+BEGIN;
+ALTER TABLE "task" DROP CONSTRAINT "fk_task_ticket_id_ticket";
+ALTER TABLE "ticket" ALTER COLUMN "id" TYPE uuid USING "id"::uuid;
+ALTER TABLE "task" ALTER COLUMN "ticket_id" TYPE uuid USING "ticket_id"::uuid;
+ALTER TABLE "task" ADD CONSTRAINT "fk_task_ticket_id_ticket"
+    FOREIGN KEY ("ticket_id") REFERENCES "ticket" ("id");
+COMMIT;
+```
+
+The foreign key comes off first because, between the two `ALTER COLUMN` statements, one column is `uuid` and the other `varchar`, and Postgres refuses a foreign key between those types. It goes back on once both columns are `uuid`. If the foreign key was declared with `on_delete`, add it back with the same `ON DELETE` clause. [Changing a primary key](guide/schema/migrations.md#changing-a-primary-key) gives the general recipe.
+
+The same change lets a plain `UUID` foreign key reference a `UUID4` key, and the reverse. Through `0.33` such a model was refused when Python defined the class, with a fix that repeated the line already written.
+
+A union of a UUID version alias and a type stored as text, such as `ref: str | UUID4`, was one text column through `0.33`. It now raises `TypeError: Doc.ref is declared str | UUID4, and str and UUID4 are stored as different column types` when Python defines the class, as `str | UUID` always has. Declare `ref: UUID4` if every value is a UUID, and the column becomes `uuid` as above. If some values are not UUIDs, declare `ref: str` and pass a UUID as `str(value)`, since a `str` field does not accept a `UUID`.
+
 ### A nested value is stored as held, or the write is refused
 
 Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.
