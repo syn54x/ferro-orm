@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping, cast
 
 from .. import _bind_payload
 from .._bind_payload import (
@@ -53,6 +53,7 @@ from .nodes import (
 )
 
 if TYPE_CHECKING:
+    from ..models import Model
     from .builder import Query
 
 # ``update`` and ``delete`` share the mutate arm; they stay distinct values
@@ -728,7 +729,9 @@ def _bound_literal(canon: Any) -> LiteralValueExpr:
     """The SET node that binds one value already in the form it is stored in."""
     if isinstance(canon, bytes):
         return LiteralValueExpr(value=QueryValue(kind="bytes", value=list(canon)))
-    return LiteralValueExpr(value=QueryValue(kind=_query_value_kind(canon), value=canon))
+    return LiteralValueExpr(
+        value=QueryValue(kind=_query_value_kind(canon), value=canon)
+    )
 
 
 def _operand_literal(column: str, value: Any) -> LiteralValueExpr:
@@ -761,7 +764,7 @@ def _validated_literals(
 
     if not literals:
         return {}, {}
-    validated = validate_update(model_cls, literals)
+    validated = validate_update(cast("type[Model]", model_cls), literals)
     stored = _bind_payload.update_stored_payload(model_cls, validated)
     compiled: dict[str, SetAssignment] = {}
     for column, value in validated.items():

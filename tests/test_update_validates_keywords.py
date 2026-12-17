@@ -11,7 +11,13 @@ from datetime import datetime
 from typing import Any
 
 import pytest
-from pydantic import Base64Str, ValidationError, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Base64Str,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 import ferro
 from ferro import Field, Model, connect, engines, now
@@ -96,7 +102,9 @@ async def test_update_refuses_a_value_its_field_refuses(db_url, keywords, kind):
         assert refused.value.errors()[0]["type"] == kind
         assert refused.value.errors()[0]["input"] == next(iter(keywords.values()))
         rows = await fetch_all('SELECT views, title, body FROM "uvpost"')
-        assert [dict(row) for row in rows] == [{"views": 0, "title": "abc", "body": "aGk="}]
+        assert [dict(row) for row in rows] == [
+            {"views": 0, "title": "abc", "body": "aGk="}
+        ]
 
 
 async def test_update_binds_what_save_writes_for_the_validated_value(db_url):
@@ -107,7 +115,9 @@ async def test_update_binds_what_save_writes_for_the_validated_value(db_url):
             views="5", body="aGk=", name="ABC"
         )
         rows = await fetch_all('SELECT views, body, name FROM "uvpost"')
-        assert [dict(row) for row in rows] == [{"views": 5, "body": "aGk=", "name": "abc"}]
+        assert [dict(row) for row in rows] == [
+            {"views": 5, "body": "aGk=", "name": "abc"}
+        ]
         assert (await UvPost.get(1)).body == "hi"
 
 
