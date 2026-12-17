@@ -1,6 +1,48 @@
 # CHANGELOG
 
 
+## v0.34.0 (2026-12-17)
+
+### Bug Fixes
+
+- A nested model with a strict datetime cannot be saved: the read-back check refuses its JSON text
+  (#1107) ([#1214](https://github.com/syn54x/ferro-orm/pull/1214),
+  [`f0810ef`](https://github.com/syn54x/ferro-orm/commit/f0810efce1827c40237012db8a91ee7f756e445d))
+
+- A type change from integer to jsonb renders to_jsonb (#1083)
+  ([#1213](https://github.com/syn54x/ferro-orm/pull/1213),
+  [`9eedd60`](https://github.com/syn54x/ferro-orm/commit/9eedd6014dad811236c1c2c3a914afa5aa541d20))
+
+- A UUID4 field fetches as a str (#1084) ([#1215](https://github.com/syn54x/ferro-orm/pull/1215),
+  [`af93770`](https://github.com/syn54x/ferro-orm/commit/af937702e2db5aa14bb282e03a7536d8b10c959f))
+
+- Long table names collide on Postgres's 63-byte constraint names (#897)
+  ([#1217](https://github.com/syn54x/ferro-orm/pull/1217),
+  [`7b1f49a`](https://github.com/syn54x/ferro-orm/commit/7b1f49a84f5e7bb81a3067bf581db265e55a4a38))
+
+- Query.update() writes a literal without validating it against the field (#1085)
+  ([#1216](https://github.com/syn54x/ferro-orm/pull/1216),
+  [`fcf502d`](https://github.com/syn54x/ferro-orm/commit/fcf502dec09bece986207f5bb3b878633e67ea46))
+
+### Continuous Integration
+
+- A release asks GitHub for a macOS runner twice, not four times (#1208)
+  ([#1209](https://github.com/syn54x/ferro-orm/pull/1209),
+  [`e3af317`](https://github.com/syn54x/ferro-orm/commit/e3af3177299d4e655e1de6358d2825e51b05887d))
+
+### Documentation
+
+- Put the UUID version and 63-byte name upgrade entries under After 0.33
+  ([#1219](https://github.com/syn54x/ferro-orm/pull/1219),
+  [`cee3bad`](https://github.com/syn54x/ferro-orm/commit/cee3badd285f9fb06b4d9afc16bb2b4a5b111146))
+
+### Features
+
+- A list refuses query names its dependencies read from a query model or a parameter hidden from the
+  docs (#1181) ([#1210](https://github.com/syn54x/ferro-orm/pull/1210),
+  [`ad18503`](https://github.com/syn54x/ferro-orm/commit/ad1850311bc8142c6a4d50f73037414316ddd87a))
+
+
 ## v0.33.0 (2026-12-14)
 
 ### Bug Fixes
