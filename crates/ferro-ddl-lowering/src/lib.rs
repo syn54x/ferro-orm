@@ -895,24 +895,16 @@ pub fn render_pg_enum_drop_type(type_name: &str) -> String {
     format!("DROP TYPE {}", quote_ident(type_name))
 }
 
-/// Single-column index name (`idx_<table>_<col>`) with 63-char guard.
+/// Single-column index name (`idx_<table>_<col>`), cut to 63 bytes.
 pub fn single_index_name(table_lower: &str, col_name: &str) -> String {
-    let raw = format!("idx_{table_lower}_{col_name}");
-    if raw.chars().count() > 63 {
-        return format!("{}_idx", raw.chars().take(59).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("idx_{table_lower}_{col_name}"), "_idx")
 }
 
-/// Foreign-key constraint name (`fk_<table>_<col>_<to_table>`) with 63-char guard.
+/// Foreign-key constraint name (`fk_<table>_<col>_<to_table>`), cut to 63 bytes.
 /// Single source for both emitters (AGENTS.md § I-1); the IR compiler sets
 /// `SchemaForeignKey.name` with this and both emitters render it.
 pub fn fk_name(table_lower: &str, col_name: &str, to_table: &str) -> String {
-    let raw = format!("fk_{table_lower}_{col_name}_{to_table}");
-    if raw.chars().count() > 63 {
-        return format!("{}_fk", raw.chars().take(60).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("fk_{table_lower}_{col_name}_{to_table}"), "_fk")
 }
 
 /// The column-constraint `REFERENCES "<to_table>"("<to_column>") ON DELETE <action>`
@@ -941,33 +933,21 @@ pub fn is_ferro_fk_name(name: &str) -> bool {
     name.starts_with("fk_")
 }
 
-/// Single-column unique name with 63-char guard.
+/// Single-column unique name (`uq_<table>_<col>`), cut to 63 bytes.
 pub fn single_unique_index_name(table_lower: &str, col_name: &str) -> String {
-    let raw = format!("uq_{table_lower}_{col_name}");
-    if raw.chars().count() > 63 {
-        return format!("{}_uq", raw.chars().take(60).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("uq_{table_lower}_{col_name}"), "_uq")
 }
 
-/// Composite index name (`idx_<table>_<cols>`).
+/// Composite index name (`idx_<table>_<cols>`), cut to 63 bytes.
 pub fn composite_index_name(table_lower: &str, col_names: &[&str]) -> String {
     let joined = col_names.join("_");
-    let raw = format!("idx_{table_lower}_{joined}");
-    if raw.chars().count() > 63 {
-        return format!("{}_idx", raw.chars().take(59).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("idx_{table_lower}_{joined}"), "_idx")
 }
 
-/// Composite unique name (`uq_<table>_<cols>`).
+/// Composite unique name (`uq_<table>_<cols>`), cut to 63 bytes.
 pub fn composite_unique_index_name(table_lower: &str, col_names: &[&str]) -> String {
     let joined = col_names.join("_");
-    let raw = format!("uq_{table_lower}_{joined}");
-    if raw.chars().count() > 63 {
-        return format!("{}_uq", raw.chars().take(60).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("uq_{table_lower}_{joined}"), "_uq")
 }
 
 /// Check constraint name (`ck_<table>_<col>`).
@@ -975,13 +955,9 @@ pub fn db_check_constraint_name(table_lower: &str, col_name: &str) -> String {
     table_check_constraint_name(table_lower, col_name)
 }
 
-/// Table-check constraint name (`ck_<table>_<suffix>`) with 63-char guard.
+/// Table-check constraint name (`ck_<table>_<suffix>`), cut to 63 bytes.
 pub fn table_check_constraint_name(table_lower: &str, suffix: &str) -> String {
-    let raw = format!("ck_{table_lower}_{suffix}");
-    if raw.chars().count() > 63 {
-        return format!("{}_ck", raw.chars().take(60).collect::<String>());
-    }
-    raw
+    truncate_identifier_bytes(&format!("ck_{table_lower}_{suffix}"), "_ck")
 }
 
 /// Render a structured check predicate to its CHECK body SQL fragment, for
@@ -1930,11 +1906,12 @@ const NAMEDATALEN_BYTES: usize = 63;
 /// and never splitting a UTF-8 character.
 ///
 /// Byte-accurate on purpose: a name of 63 multi-byte characters is well over
-/// the server's limit, so a character-counted guard would hand Postgres two
-/// long names it silently truncates to the SAME identifier. The existing
-/// `idx_`/`uq_`/`fk_`/`ck_` builders still count characters and are deliberately
-/// left alone — changing them would rename artifacts in every database ferro
-/// has ever created (I-1). `rls_` has no installed base, so it starts correct.
+/// the server's limit, so a character-counted guard would hand Postgres a
+/// long name it cuts itself, and the live name would never match the declared
+/// one. Every `idx_`/`uq_`/`fk_`/`ck_`/`rls_` builder cuts here. For an ASCII
+/// name a byte is a character, so its cut is the one the old character-counted
+/// guard made and no ASCII artifact is renamed (I-1). Two names can still agree
+/// once cut; the IR compiler refuses that rather than make them unique.
 fn truncate_identifier_bytes(raw: &str, suffix: &str) -> String {
     if raw.len() <= NAMEDATALEN_BYTES {
         return raw.to_string();
@@ -6449,13 +6426,37 @@ mod tests {
     }
 
     #[test]
-    fn fk_name_guard_counts_chars_not_bytes() {
-        // Multibyte identifiers must be truncated by char count, not byte offset
-        // (a byte-offset slice would panic mid-codepoint).
-        let table = "é".repeat(70);
-        let name = fk_name(&table, "col", "other");
-        assert_eq!(name.chars().count(), 63);
-        assert!(name.ends_with("_fk"));
+    fn every_name_builder_cuts_a_multi_byte_name_to_63_bytes() {
+        // Postgres cuts an identifier at 63 BYTES: this column's index name is
+        // 60 characters and 67 bytes, so a character-counted guard left it for
+        // the server to cut, and every pass planned the index again.
+        let col = "größenänderungsüberprüfungsübertragungsfähigkeit";
+        let named = [
+            (single_index_name("messung", col), "_idx", "idx"),
+            (single_unique_index_name("messung", col), "_uq", "uq"),
+            (composite_index_name("messung", &[col, "x"]), "_idx", "idx"),
+            (
+                composite_unique_index_name("messung", &[col, "x"]),
+                "_uq",
+                "uq",
+            ),
+            (fk_name("messung", col, "account"), "_fk", "fk"),
+            (db_check_constraint_name("messung", col), "_ck", "ck"),
+            (table_check_constraint_name("messung", col), "_ck", "ck"),
+        ];
+        for (name, suffix, prefix) in named {
+            assert!(name.len() <= 63, "{} bytes: {name}", name.len());
+            let stem = name.strip_suffix(suffix).expect("ends with its suffix");
+            // The stem is whole characters of the uncut name, as long as fits.
+            assert!(
+                format!("{prefix}_messung_{col}").starts_with(stem),
+                "{name}"
+            );
+            assert!(name.len() > 63 - "ü".len(), "{name} cut too short");
+        }
+        // A long multi-byte table never splits a character either.
+        let name = fk_name(&"é".repeat(70), "col", "other");
+        assert!(name.len() <= 63 && name.ends_with("_fk"));
     }
 
     #[test]
