@@ -157,7 +157,11 @@ A field declared `strict=True` now validates from JSON. Before, `model_validate_
 
 ### A long index or constraint name is cut to 63 bytes
 
-Ferro cuts an index, unique, foreign-key or check name longer than Postgres's 63-byte limit to 63 bytes, where it used to cut at 63 characters. An ASCII name is unchanged, because each of its characters is one byte. A name with non-ASCII characters, such as `idx_messung_größenänderungsüberprüfungsübertragungsfähigkeit` (60 characters, 67 bytes), now gets a shorter name. The next pass or `ferro migrate new` plans that as it plans any other Ferro-named artifact whose name changed, per the [auto-migrate table](reference/migrations.md#auto-migrate-changes-per-backend): it creates the index or constraint under the new name and drops the old one, on the connect only with `migrate_destructive=True`.
+Ferro cuts an index, unique, foreign-key or check name longer than Postgres's 63-byte limit to 63 bytes, where it used to cut at 63 characters. An ASCII name is unchanged, because each of its characters is one byte. A name with non-ASCII characters, such as `idx_messung_größenänderungsüberprüfungsübertragungsfähigkeit` (60 characters, 67 bytes), now gets a shorter name. What the next pass does depends on the kind, per the [auto-migrate table](reference/migrations.md#auto-migrate-changes-per-backend):
+
+- An index or a `uq_` unique is created under its new name, and the old one is dropped as an orphaned Ferro-named index with `migrate_destructive=True`.
+- A check is added under its new name on Postgres, and the old one is dropped with `migrate_destructive=True`. On SQLite the pass warns and changes nothing, since only a table rebuild changes a check; `ferro migrate new` writes that rebuild.
+- A foreign key keeps the name it has: Ferro matches a foreign key by its column, never by its name, so neither the pass nor a migration touches it.
 
 A model whose names collided after the cut is now refused with `TypeError` before any table is created. Two foreign keys, indexes, uniques or checks on one table are refused when the model is defined, and two tables whose index names agree are refused when you connect. The message names both fields or tables and the rename that fixes it: a shorter `__ferro_table__` with `__ferro_renamed_from__`, a shorter `through=` with `renamed_from=` on a `ManyToMany`, or a renamed field with `Field(renamed_from=...)`.
 

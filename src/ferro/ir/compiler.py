@@ -267,48 +267,94 @@ def _group(columns: Sequence[str]) -> str:
     return columns[0] if len(columns) == 1 else repr(tuple(columns))
 
 
-def _refuse_shared_names(
-    model_name: str,
-    table_name: str,
-    families: Sequence[Sequence[tuple[str, tuple[str, ...], str]]],
-    *,
-    join_table: bool,
-) -> None:
-    """Refuse two artifacts of one table that derive one name.
+_Family = Sequence[tuple[str, tuple[str, ...], str]]
+"""One family of a table's derived names: ``(name, what it covers, description)``."""
 
-    Each family is a list of ``(name, what it covers, description)``; two
-    entries share a name only by covering the same thing, a column group
-    declared both as a single index and a composite one.
 
-    Raises:
-        TypeError: Two entries of one family share a name, naming both, the
-            name and the rename that fixes it.
+def _shared_name(families: Sequence[_Family]) -> tuple[str, str, str] | None:
+    """The first name two artifacts of one family share, with both descriptions.
+
+    Two entries share a name harmlessly only by covering the same thing, a
+    column group declared both as a single index and a composite one.
     """
     for family in families:
         seen: dict[str, tuple[tuple[str, ...], str]] = {}
         for name, covers, description in family:
             first = seen.setdefault(name, (covers, description))
-            if first[0] == covers:
-                continue
-            clash = (
-                f"{first[1]} and {description} both derive the name {name!r}, "
-                "and two indexes or constraints on one table cannot share a name"
-            )
-            if join_table:
-                raise TypeError(
-                    f"The join table {table_name!r} of the ManyToMany declared with "
-                    f"through={table_name!r}: {clash}. Pass that ManyToMany a "
-                    f"shorter through=, with renamed_from={table_name!r} if the "
-                    "table already exists."
-                )
-            model = model_name.rsplit(".", 1)[-1]
+            if first[0] != covers:
+                return name, first[1], description
+    return None
+
+
+def _foreign_key_family(foreign_keys: Sequence[Mapping[str, Any]]) -> _Family:
+    """A table's foreign-key names as a family for `_shared_name`."""
+    return [
+        (fk["name"], (fk["column"],), f"the foreign key of {fk['column']}")
+        for fk in foreign_keys
+    ]
+
+
+def shared_foreign_key_name(
+    table_name: str, keys: Sequence[tuple[str, str]]
+) -> str | None:
+    """The name two of a table's foreign keys would share, or ``None``.
+
+    The check the schema compile runs on the table's foreign keys, for a
+    table not declared yet: a fix that writes a join table asks it before
+    suggesting a name.
+
+    Args:
+        table_name: The table the keys would be on.
+        keys: Each key's column and the table it points at.
+
+    Returns:
+        The derived ``fk_`` name two keys share, or ``None`` when they are apart.
+    """
+    family = _foreign_key_family(
+        [
+            {"column": column, "name": _fk_name(table_name, column, to_table)}
+            for column, to_table in keys
+        ]
+    )
+    shared = _shared_name([family])
+    return None if shared is None else shared[0]
+
+
+def _refuse_shared_names(
+    model_name: str,
+    table_name: str,
+    families: Sequence[_Family],
+    *,
+    join_table: bool,
+) -> None:
+    """Refuse two artifacts of one table that derive one name.
+
+    Raises:
+        TypeError: Two entries of one family share a name (`_shared_name`),
+            naming both, the name and the rename that fixes it.
+    """
+    shared = _shared_name(families)
+    if shared is not None:
+        name, first, second = shared
+        clash = (
+            f"{first} and {second} both derive the name {name!r}, "
+            "and two indexes or constraints on one table cannot share a name"
+        )
+        if join_table:
             raise TypeError(
-                f"{model} on table {table_name!r}: {clash}. Rename one of the "
-                "fields (or table checks) involved, with Field(renamed_from=...) "
-                "naming a field's old name; or, where the name was cut to "
-                f"Postgres's 63-byte limit, give {model} a shorter __ferro_table__, "
-                f"with __ferro_renamed_from__ = {table_name!r} naming the old table."
+                f"The join table {table_name!r} of the ManyToMany declared with "
+                f"through={table_name!r}: {clash}. Pass that ManyToMany a "
+                f"shorter through=, with renamed_from={table_name!r} if the "
+                "table already exists."
             )
+        model = model_name.rsplit(".", 1)[-1]
+        raise TypeError(
+            f"{model} on table {table_name!r}: {clash}. Rename one of the "
+            "fields (or table checks) involved, with Field(renamed_from=...) "
+            "naming a field's old name; or, where the name was cut to "
+            f"Postgres's 63-byte limit, give {model} a shorter __ferro_table__, "
+            f"with __ferro_renamed_from__ = {table_name!r} naming the old table."
+        )
 
 
 def _refuse_index_names_shared_across_tables(models: Sequence[dict[str, Any]]) -> None:
@@ -557,10 +603,7 @@ def compile_schema_ir_payload(
         model_name,
         resolved_table_name,
         [
-            [
-                (fk["name"], (fk["column"],), f"the foreign key of {fk['column']}")
-                for fk in foreign_keys
-            ],
+            _foreign_key_family(foreign_keys),
             [
                 (
                     index["name"],

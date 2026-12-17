@@ -592,8 +592,12 @@ def _cases(storage: str) -> dict[str, dict]:
         Player=[f'{_LONG_FIELD}: Relation[list["Tag"]] = ManyToMany()'],
     )
     # The fix's join table is free of every other declaration: here the name
-    # the long field's derived one shortens to is taken already.
-    shortened = f"player_{_LONG_FIELD}"[:63]
+    # the long field's derived one shortens to is taken already. That is 55
+    # characters, the longest whose two join keys keep their fk_ names apart:
+    # fk_<through>_player_id_player and fk_<through>_tag_id_tag (or
+    # _tournament_id_tournament) first differ at character 4 + 55, inside
+    # the 60 a cut name keeps.
+    shortened = f"player_{_LONG_FIELD}"[:55]
     cases["many-to-many whose shortened join table another one holds"] = _case(
         "many-to-many",
         f"{_LONG_FIELD}_b",
@@ -1219,3 +1223,30 @@ def test_a_name_no_model_answers_is_refused_at_its_declaration(tmp_path):
     assert isinstance(refusal, TypeError)
     assert (refusal.model, refusal.field) == ("Player", "team_id")
     assert "no model named Ghost is defined" in str(refusal)
+
+
+def test_a_suggested_join_table_keeps_its_two_keys_names_apart():
+    from ferro.ir.compiler import shared_foreign_key_name
+    from ferro.relations import _free_table_name
+
+    keys = [("player_id", "player"), ("tag_id", "tag")]
+    # A short name is kept as it is.
+    assert _free_table_name("player_tags", set(), keys) == "player_tags"
+    # Cut to 63 characters, both keys would be fk_<63 characters>_fk; the
+    # suggestion is cut until the compile's own check passes.
+    long = f"player_{_LONG_FIELD}"
+    assert shared_foreign_key_name(long[:63], keys) is not None
+    suggested = _free_table_name(long, set(), keys)
+    assert shared_foreign_key_name(suggested, keys) is None
+    assert suggested == long[: len(suggested)]
+    assert shared_foreign_key_name(long[: len(suggested) + 1], keys) is not None
+    # A suggestion another declaration holds is numbered, and still checked.
+    numbered = _free_table_name(long, {suggested}, keys)
+    assert numbered != suggested and numbered.endswith("_2")
+    assert shared_foreign_key_name(numbered, keys) is None
+    # A self join model's two keys point at one table.
+    self_keys = [("player_id", "player"), ("other_player_id", "player")]
+    assert (
+        shared_foreign_key_name(_free_table_name(long, set(), self_keys), self_keys)
+        is None
+    )
