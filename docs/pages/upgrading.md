@@ -159,6 +159,8 @@ The foreign key comes off first because, between the two `ALTER COLUMN` statemen
 
 The same change lets a plain `UUID` foreign key reference a `UUID4` key, and the reverse. Through `0.33` such a model was refused when Python defined the class, with a fix that repeated the line already written.
 
+A union of a UUID version alias and a type stored as text, such as `ref: str | UUID4`, was one text column through `0.33`. It now raises `TypeError: Doc.ref is declared str | UUID4, and str and UUID4 are stored as different column types` when Python defines the class, as `str | UUID` always has. Declare `ref: UUID4` if every value is a UUID, and the column becomes `uuid` as above. If some values are not UUIDs, declare `ref: str` and pass a UUID as `str(value)`, since a `str` field does not accept a `UUID`.
+
 ### A nested value is stored as held, or the write is refused
 
 Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.
