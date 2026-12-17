@@ -649,7 +649,7 @@ async def test_a_row_holding_a_strict_datetime_as_json_is_fetched(db_url):
     async with ferro.engines.session():
         await execute(
             "INSERT INTO ssstrictrow (id, card) "
-            "VALUES (1, '{\"value\": \"2026-12-07T10:00:00\"}')"
+            'VALUES (1, \'{"value": "2026-12-07T10:00:00"}\')'
         )
     async with ferro.engines.session():
         assert (await SsStrictRow.get(1)).card.value == datetime(2026, 12, 7, 10, 0)

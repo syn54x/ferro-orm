@@ -54,9 +54,7 @@ def read_stored_json(adapter: TypeAdapter[Any]) -> Callable[[Any], Any]:
     validate = adapter.validate_json
 
     def read(document: Any) -> Any:
-        return validate(
-            to_json(document), by_alias=True, by_name=True, context=LOADING
-        )
+        return validate(to_json(document), by_alias=True, by_name=True, context=LOADING)
 
     return read
 
