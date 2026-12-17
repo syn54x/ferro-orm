@@ -131,7 +131,7 @@ A column is now typed from the field's own annotation. Through `0.30` it was typ
 - A union with a JSON-family member after a scalar, such as `int | Dimensions` or `str | list[str]`, is a JSON column. It was the column of its first member.
 - A union of types stored as different columns, such as `float | int` or `str | int`, raises `TypeError` when the class is defined. Declare one of the types, or a type stored as JSON.
 
-For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From an `integer` column on Postgres the change fails with `cannot cast type integer to jsonb`; run `ALTER TABLE "<table>" ALTER COLUMN "<column>" TYPE jsonb USING to_jsonb("<column>")` yourself first.
+For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From a number, boolean, date or UUID column the change stores each value as JSON: `5` stays `5`, and a date becomes the string `"2026-01-02"`.
 
 ### A nested value is stored as held, or the write is refused
 

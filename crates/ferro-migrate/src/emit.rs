@@ -5,10 +5,11 @@ use ferro_ddl_lowering::{
     self, CheckEmission, ConstraintMode, IndexMode, ResolvedStorage, apply_canonical_type_for,
     canonical_from_schema_column, canonical_to_db_type_token, db_check_constraint_name,
     fk_action_from_str, fk_action_sql, fk_name, literal_default_value, pg_alter_type_target,
-    quote_ident, refused_conversion_warning, refused_scalar_conversion, render_db_check,
-    render_generated_clause, render_json_backfill_default, render_pg_enum_create_type,
-    render_sqlite_add_column_references, render_table_check_body, resolve_column_storage,
-    row_security_statements, single_index_name, single_unique_index_name, sqlite_generated_guard,
+    pg_alter_type_using, quote_ident, refused_conversion_warning, refused_scalar_conversion,
+    render_db_check, render_generated_clause, render_json_backfill_default,
+    render_pg_enum_create_type, render_sqlite_add_column_references, render_table_check_body,
+    resolve_column_storage, row_security_statements, single_index_name, single_unique_index_name,
+    sqlite_generated_guard,
 };
 use ferro_ddl_lowering::{
     InPlaceChange, Report, Subject, sqlite_column_type, sqlite_in_place_report,
@@ -983,12 +984,16 @@ pub(crate) fn emit_alter_column_type(
                         .to_string(),
                 ));
             };
-            let target = pg_alter_type_target(new_canonical);
+            let using = pg_alter_type_using(
+                column,
+                canonical_from_schema_column(old_col, Dialect::Postgres).ok(),
+                new_canonical,
+            );
             result.statements.push(format!(
-                "ALTER TABLE {table} ALTER COLUMN {col} TYPE {target} USING {col}::{target}",
-                table = quote_ident(table),
-                col = quote_ident(column),
-                target = target,
+                "ALTER TABLE {} ALTER COLUMN {} TYPE {} USING {using}",
+                quote_ident(table),
+                quote_ident(column),
+                pg_alter_type_target(new_canonical),
             ));
         }
         Dialect::Sqlite => {
