@@ -54,12 +54,9 @@ async def test_not_null_violation_is_typed(db_url, db_backend):
 
     await connect(db_url, auto_migrate=True)
     async with engines.session():
-        note = NotNullNote(body="text")
-        await note.save()
-        pk = note.id
-
+        # Written past the model's validation, which refuses None for body.
         with pytest.raises(NotNullViolationError) as excinfo:
-            await NotNullNote.where(lambda note: note.id == pk).update(body=None)
+            await NotNullNote.model_construct(body=None).save()
 
         exc = excinfo.value
         assert isinstance(exc, IntegrityError)
@@ -73,6 +70,7 @@ async def test_not_null_violation_is_typed(db_url, db_backend):
 # CheckViolationError can only originate on Postgres.
 @pytest.mark.postgres_only
 @pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
 async def test_check_violation_is_typed(db_url, db_backend):
     import enum
 
@@ -86,14 +84,10 @@ async def test_check_violation_is_typed(db_url, db_backend):
 
     await connect(db_url, auto_migrate=True)
     async with engines.session():
-        doc = CheckedDoc(format=DocFormat.MARKDOWN)
-        await doc.save()
-        pk = doc.id
-
-        # Pydantic validation is bypassed on the bulk-update path by design;
-        # the DB CHECK constraint is the enforcement of record.
+        # Written past the model's validation, which refuses "bogus"; the
+        # database's CHECK constraint is what refuses it here.
         with pytest.raises(CheckViolationError) as excinfo:
-            await CheckedDoc.where(lambda doc: doc.id == pk).update(format="bogus")
+            await CheckedDoc.model_construct(format="bogus").save()
 
         exc = excinfo.value
         assert isinstance(exc, IntegrityError)

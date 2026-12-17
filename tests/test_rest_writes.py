@@ -324,7 +324,7 @@ async def _raised(write: Any) -> FerroError:
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
-# The column check's value is written past the model's validation, as a client cannot.
+# The column check's and the not-null value are written past the model's validation, as a client cannot.
 @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
 async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databases(
     db_url,
@@ -357,7 +357,9 @@ async def test_problem_for_maps_each_error_the_core_raises_alike_on_both_databas
             ),
             "not null": (
                 Box,
-                await _raised(Box.where(lambda box: box.id == 1).update(must=None)),
+                await _raised(
+                    Box.model_construct(label="n", a=7, b=8, must=None).save()
+                ),
             ),
             "overflow": (Box, await _raised(Box.create(label="w", a=2**62, b=2**62))),
             "operational": (
