@@ -7,6 +7,7 @@ import decimal
 from typing import Annotated
 from uuid import UUID, uuid4
 
+import pydantic
 import pytest
 
 import ferro
@@ -172,7 +173,7 @@ async def test_bulk_create_preserves_rich_types(db_url):
 
 
 @pytest.mark.asyncio
-async def test_update_unbindable_value_raises_clear_typeerror(db_url):
+async def test_update_refuses_an_unbindable_value_at_its_field(db_url):
     class FloorDoc(Model):
         id: Annotated[UUID | None, FerroField(primary_key=True)] = None
         name: str = ""
@@ -182,16 +183,11 @@ async def test_update_unbindable_value_raises_clear_typeerror(db_url):
         rid = uuid4()
         await FloorDoc(id=rid, name="x").save()
 
-        import pydantic_core
-
-        # Use an object() — genuinely unbindable (pydantic_core.to_json rejects it with
-        # PydanticSerializationError; a raw set is silently coerced to a list by to_json
-        # and would not trigger the error floor).
-        with pytest.raises(
-            (TypeError, pydantic_core.PydanticSerializationError)
-        ) as exc:
-            await FloorDoc.where(lambda d: d.id == rid).update(name=object())
-        # Whichever layer rejects it, the message must not be an opaque deep-DB error.
-        # pydantic_core says "Unable to serialize unknown type" — clear, not a DB error.
-        msg = str(exc.value).lower()
-        assert "serialize" in msg or "type" in msg or "name" in msg
+        # The field refuses an object() before anything is bound, never a database error.
+        with pytest.raises(pydantic.ValidationError) as exc:
+            await FloorDoc.where(lambda floor_doc: floor_doc.id == rid).update(
+                name=object()
+            )
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [
+            (("name",), "string_type")
+        ]

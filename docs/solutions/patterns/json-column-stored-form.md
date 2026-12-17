@@ -46,10 +46,13 @@ for the model's own columns. The other direction cannot work:
 
 `src/ferro/_stored_json.py` holds the pair:
 
-- `stored_json(value)` is the document a query `update()` literal and a
-  `default_factory` default store.
-- `stored_fields(instance, exclude=...)` is the dump `save()` and
-  `bulk_create()` bind.
+- `stored_json(value)` is the document a `.merge()` patch in an `update()`
+  recipe and a `default_factory` default store.
+- `stored_fields(instance, exclude=...)` is the dump `save()`,
+  `bulk_create()` and a query `update()` literal bind. An `update()` literal
+  is validated by its field first, and `update_stored_payload` dumps the
+  validated values over an instance that holds only them, so the literal
+  stores what `save()` would.
 - `read_stored_json(adapter)` is the hydration converter of a JSON column. It
   validates with `by_alias=True, by_name=True`, so a document under field
   names loads, and so does one stored under aliases before this rule.

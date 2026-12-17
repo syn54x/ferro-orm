@@ -31,6 +31,7 @@ class CQLedger(Model):
 class CQAccount(Model):
     id: Annotated[int | None, FerroField(primary_key=True)] = None
     label: str = ""
+    token: SecretStr = SecretStr("")
     ledger_id: Annotated[int, FerroField(foreign_key=CQLedger)]
     ledger: Relation[CQLedger] = Forward("ledger_id")
 
@@ -122,7 +123,12 @@ def test_secret_values_carry_update_assignments():
     secret = compile_query(
         Query(CQAccount).where(lambda account: account.id == 1),
         "update",
-        assignments={"label": SecretStr("hunter2")},
+        assignments={"token": SecretStr("hunter2")},
+    )
+    validated = compile_query(
+        Query(CQAccount).where(lambda account: account.id == 1),
+        "update",
+        assignments={"token": "hunter2"},
     )
     plain = compile_query(
         Query(CQAccount).where(lambda account: account.id == 1),
@@ -130,5 +136,7 @@ def test_secret_values_carry_update_assignments():
         assignments={"label": "hunter2"},
     )
     assert secret.secret_values == ("hunter2",)
+    # The secret column's field validates the plain string into a secret.
+    assert validated.secret_values == ("hunter2",)
     assert plain.secret_values == ()
-    assert secret.wire_json == plain.wire_json
+    assert secret.wire_json == validated.wire_json

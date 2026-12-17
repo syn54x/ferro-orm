@@ -470,6 +470,8 @@ Three free customers moved to the `"trial"` plan, and Erin's row is gone.
 
 Each is one statement over every matching row, with the query's filter as its `WHERE`.
 
+Each keyword, and each literal a [recipe](#expression-updates) returns, is validated by its field before the statement is sent, as the constructor validates it. A value its field refuses raises `pydantic.ValidationError` naming the field, and no row changes. A value its field converts is stored converted, so `update(views="5")` on an `int` field stores `5`. An update has no row to check as a whole, so the model's `@model_validator`s do not run. When a change needs them, fetch the row and use [`patch()`](#partial-updates-from-a-mapping-with-patch), which runs them.
+
 !!! warning "Batch updates do not touch instances you hold"
     `where(...).update(...)` writes to the database only. Instances already in memory, including those in the identity map, keep their old values until you call `refresh()` on them.
 

@@ -390,12 +390,14 @@ async def test_a_write_that_changes_nothing_is_not_refused(db_url):
         assert lamp.card == SfMaskedCard(number="1")
         lamp.title = "new"
         await lamp.save(only={"title"})
-        await SfLamp.where(lambda sf_lamp: sf_lamp.id == 1).update(
-            card={"number": NUMBER}
-        )
+        # The field validates the dict into the masked card, as save() holds it.
+        with pytest.raises(ferro.DataError, match="number in"):
+            await SfLamp.where(lambda sf_lamp: sf_lamp.id == 1).update(
+                card={"number": NUMBER}
+            )
         await SfWallet.where(lambda sf_wallet: sf_wallet.id == 1).update(meta={"a": 1})
         assert await _rows(SfLamp) == [
-            {"id": 1, "title": "new", "card": {"number": NUMBER}}
+            {"id": 1, "title": "new", "card": {"number": "1"}}
         ]
         assert (await _rows(SfWallet))[0]["meta"] == {"a": 1}
     async with ferro.engines.session():
@@ -530,12 +532,6 @@ async def test_a_read_back_that_raises_is_refused_naming_the_column(db_url):
             "password is declared exclude=True",
         ),
         (
-            lambda: SfShelf.where(lambda sf_shelf: sf_shelf.id == 1).update(
-                pair=(NUMBER, date(2026, 1, 2))
-            ),
-            "does not validate at 0 (date_from_datetime_parsing)",
-        ),
-        (
             lambda: SfShelf(id=1, brittle=SfBrittle(number={"first": NUMBER})).save(),  # ty: ignore[invalid-argument-type]
             "raised KeyError",
         ),
@@ -550,7 +546,7 @@ async def test_a_read_back_that_raises_is_refused_naming_the_column(db_url):
             "does not validate at number (string_type)",
         ),
     ],
-    ids=["save", "update", "exclude", "type", "raises", "rejects", "nan"],
+    ids=["save", "update", "exclude", "raises", "rejects", "nan"],
 )
 @pytest.mark.asyncio
 async def test_no_refusal_prints_a_value(db_url, write, names):
@@ -563,6 +559,21 @@ async def test_no_refusal_prints_a_value(db_url, write, names):
     assert names in message
     for value in (NUMBER, NUMBER[-4:], "nan"):
         assert value not in message
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_a_wrong_typed_item_as_the_constructor_does(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        with pytest.raises(pydantic.ValidationError) as refused:
+            await SfShelf.where(lambda sf_shelf: sf_shelf.id == 1).update(
+                pair=(NUMBER, date(2026, 1, 2))
+            )
+    with pytest.raises(pydantic.ValidationError) as built:
+        SfShelf(id=1, pair=(NUMBER, date(2026, 1, 2)))  # ty: ignore[invalid-argument-type]
+    located = [(error["loc"], error["type"]) for error in refused.value.errors()]
+    assert located == [(("pair", 0), "date_from_datetime_parsing")]
+    assert located == [(error["loc"], error["type"]) for error in built.value.errors()]
 
 
 def test_the_type_hint_takes_the_article_of_a_capitalised_name():
