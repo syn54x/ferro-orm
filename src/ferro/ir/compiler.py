@@ -262,6 +262,91 @@ def _table_check_entries(
     return entries
 
 
+def _group(columns: Sequence[str]) -> str:
+    """A column, or a column group as the tuple it is declared as."""
+    return columns[0] if len(columns) == 1 else repr(tuple(columns))
+
+
+def _refuse_shared_names(
+    model_name: str,
+    table_name: str,
+    families: Sequence[Sequence[tuple[str, tuple[str, ...], str]]],
+    *,
+    join_table: bool,
+) -> None:
+    """Refuse two artifacts of one table that derive one name.
+
+    Each family is a list of ``(name, what it covers, description)``; two
+    entries share a name only by covering the same thing, a column group
+    declared both as a single index and a composite one.
+
+    Raises:
+        TypeError: Two entries of one family share a name, naming both, the
+            name and the rename that fixes it.
+    """
+    for family in families:
+        seen: dict[str, tuple[tuple[str, ...], str]] = {}
+        for name, covers, description in family:
+            first = seen.setdefault(name, (covers, description))
+            if first[0] == covers:
+                continue
+            clash = (
+                f"{first[1]} and {description} both derive the name {name!r}, "
+                "and two indexes or constraints on one table cannot share a name"
+            )
+            if join_table:
+                raise TypeError(
+                    f"The join table {table_name!r} of the ManyToMany declared with "
+                    f"through={table_name!r}: {clash}. Pass that ManyToMany a "
+                    f"shorter through=, with renamed_from={table_name!r} if the "
+                    "table already exists."
+                )
+            model = model_name.rsplit(".", 1)[-1]
+            raise TypeError(
+                f"{model} on table {table_name!r}: {clash}. Rename one of the "
+                "fields (or table checks) involved, with Field(renamed_from=...) "
+                "naming a field's old name; or, where the name was cut to "
+                f"Postgres's 63-byte limit, give {model} a shorter __ferro_table__, "
+                f"with __ferro_renamed_from__ = {table_name!r} naming the old table."
+            )
+
+
+def _refuse_index_names_shared_across_tables(models: Sequence[dict[str, Any]]) -> None:
+    """Refuse two tables whose ``idx_`` or ``uq_`` names agree.
+
+    An index name, a ``uq_`` unique's included, is one name across the whole
+    schema on both databases, so the second table's index would never be built.
+
+    Raises:
+        TypeError: Two tables derive one index name, naming both, the name and
+            the rename that fixes it.
+    """
+    owners: dict[str, dict[str, Any]] = {}
+    join_tables = REGISTRY.join_tables()
+    for model in models:
+        for item in (*model["indexes"], *model["uniques"]):
+            first = owners.setdefault(item["name"], model)
+            if first["table_name"] == model["table_name"]:
+                continue
+            sides = []
+            for owner in (first, model):
+                if owner["model_name"] in join_tables:
+                    sides.append(f"the join table {owner['table_name']!r}")
+                else:
+                    sides.append(
+                        f"{owner['model_name'].rsplit('.', 1)[-1]} "
+                        f"(table {owner['table_name']!r})"
+                    )
+            raise TypeError(
+                f"{sides[0]} and {sides[1]} both derive the index name "
+                f"{item['name']!r} once it is cut to Postgres's 63-byte limit, and "
+                "an index name is shared by every table in the database. Give one "
+                "of them a shorter __ferro_table__, with __ferro_renamed_from__ "
+                "naming the old table (for a join table, a shorter through= on its "
+                "ManyToMany, with renamed_from= naming the old table)."
+            )
+
+
 def _fk_target_column(
     model_name: str,
     spec: ColumnSpec,
@@ -310,6 +395,7 @@ def compile_schema_ir_payload(
     rename_hints: RenameHints | None = None,
     default_factories: Mapping[str, str] | None = None,
     generated: Mapping[str, GeneratedColumnSpec] | None = None,
+    join_table: bool = False,
 ) -> dict[str, Any]:
     """Compile column specs into a SchemaIR payload object (locked shape).
 
@@ -332,9 +418,15 @@ def compile_schema_ir_payload(
         generated: Column name to its compiled generated expression,
             recorded as ``generated`` on the column
             (:func:`ferro.generated.compile_generated_columns`).
+        join_table: Whether this is a many-to-many's join table, whose name
+            is its ``through=``; a refusal names that as the fix.
 
     Returns:
         A SchemaIR payload object ready to be wrapped in an IR envelope.
+
+    Raises:
+        TypeError: Two indexes, uniques, foreign keys or checks of the table
+            derive one name.
     """
     resolved_table_name = table_name or model_name.lower()
     # Collapse same-named specs, last one wins — mirrors the historical
@@ -460,6 +552,41 @@ def compile_schema_ir_payload(
         table_checks,
         {item["name"] for item in checks},
     )
+    _refuse_shared_names(
+        model_name,
+        resolved_table_name,
+        [
+            [
+                (fk["name"], (fk["column"],), f"the foreign key of {fk['column']}")
+                for fk in foreign_keys
+            ],
+            [
+                (
+                    index["name"],
+                    tuple(index["columns"]),
+                    f"the index on {_group(index['columns'])}",
+                )
+                for index in indexes
+            ],
+            [
+                (
+                    unique["name"],
+                    tuple(unique["columns"]),
+                    f"the unique on {_group(unique['columns'])}",
+                )
+                for unique in uniques
+            ],
+            [
+                (check["name"], (check["column"],), f"the check on {check['column']}")
+                for check in checks
+            ]
+            + [
+                (entry["name"], ("", spec.suffix), f"the table check {spec.suffix!r}")
+                for entry, spec in zip(table_check_entries, table_checks)
+            ],
+        ],
+        join_table=join_table,
+    )
     if table_check_entries:
         model_payload["table_checks"] = table_check_entries
     # Same absent-not-empty rule for the row-security declaration: a model
@@ -499,6 +626,7 @@ def _compile_and_persist_model_envelope(
     rename_hints: RenameHints | None = None,
     default_factories: Mapping[str, str] | None = None,
     generated: Mapping[str, GeneratedColumnSpec] | None = None,
+    join_table: bool = False,
 ) -> dict[str, Any]:
     """Compile one model or join table to SchemaIR and persist its envelope.
 
@@ -518,6 +646,7 @@ def _compile_and_persist_model_envelope(
         rename_hints=rename_hints,
         default_factories=default_factories,
         generated=generated,
+        join_table=join_table,
     )
     envelope = wrap_schema_ir(payload)
     _persist_schema_ir_envelope(model_name, envelope)
@@ -547,6 +676,7 @@ def register_model_with_ir(
         composite_uniques=composite_uniques,
         composite_indexes=composite_indexes,
         rename_hints=rename_hints,
+        join_table=True,
     )
 
 
@@ -691,6 +821,7 @@ def _assemble_modelset_envelope() -> dict[str, Any]:
         },
     }
 
+    _refuse_index_names_shared_across_tables(models)
     REGISTRY.set_modelset(envelope)
     return envelope
 
