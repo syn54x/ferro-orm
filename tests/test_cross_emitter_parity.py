@@ -1099,6 +1099,7 @@ INDEX_STEP_CASES = (
     "A9-drop-a-unique",
     "A11-redefine-an-index-under-a-cut-name",
     "A11-redefine-an-index-under-a-joined-name",
+    "A11-add-an-index-under-a-multi-byte-name",
     "G1-add-an-indexed-generated-column",
     "G3-change-an-input-column-type",
     "G4-change-the-type-of-an-input-a-checked-column-reads",

@@ -104,6 +104,27 @@ class Line(Model):
     )
 
 
+MULTI_BYTE = "größenänderungsüberprüfungsübertragungsfähigkeit"
+"""A field whose index name, ``idx_messung_<field>``, is 60 characters and 67
+bytes: Postgres would cut it at 63 bytes, so Ferro cuts it there itself."""
+
+
+def measurements(*, indexed: bool) -> str:
+    """``Messung``, with ``MULTI_BYTE`` as an indexed column or without it."""
+    body = (
+        HEAD
+        + """
+
+class Messung(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    label: str
+"""
+    )
+    if indexed:
+        body += f"    {MULTI_BYTE}: Annotated[int | None, FerroField(index=True)] = None\n"
+    return body
+
+
 NARROW = invoice_lines("billing_period_start", "billing_period_end")
 WIDE = invoice_lines("billing_period_start", "billing_period_end", "customer_id")
 TRUNCATED = "idx_subscriptioninvoiceline_billing_period_start_billing_pe_idx"
