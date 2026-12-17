@@ -343,8 +343,10 @@ def test_a_wrapper_without_skip_on_load_validates_as_pydantics_own(form, functio
 
     load = LvParity._hydration_converters["account"][1]
     loaded = load({"pin": "1234"})
-    assert loaded.pin == built.pin, "the validator ran on the load"
-    assert loaded.pin == TypeAdapter(theirs).validate_python({"pin": "1234"}).pin
+    assert loaded.pin.endswith(HASHED), "the validator ran on the load"
+    assert loaded.pin == TypeAdapter(theirs).validate_json('{"pin": "1234"}').pin
+    if function is _with_info:
+        assert loaded.pin.startswith("json:"), "a load is read as JSON"
 
 
 @pytest.mark.parametrize(

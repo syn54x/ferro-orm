@@ -190,7 +190,7 @@ Two declarations have no stored form, and a write that would lose their value is
 
 #### Validators on a nested model
 
-A fetch builds a nested model by validating the stored document, so the model's validators run again on a value they have already processed. Most validators are safe to run twice: a strip, a lower-casing, a range check. One that is not, such as a validator that hashes a pin, is imported from `ferro` in place of `pydantic` and passed `skip_on_load=True`:
+A fetch builds a nested model by validating the stored document as JSON, as `model_validate_json` does, so the model's validators run again on a value they have already processed, and a strict field reads back from its JSON text. Most validators are safe to run twice: a strip, a lower-casing, a range check. One that is not, such as a validator that hashes a pin, is imported from `ferro` in place of `pydantic` and passed `skip_on_load=True`:
 
 === "Assignment"
 

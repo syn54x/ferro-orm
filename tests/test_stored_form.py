@@ -6,9 +6,11 @@ refused with a `DataError` naming the fix; a serializer leaves the stored form
 only through Ferro's wrapper with `skip_on_save=True`.
 """
 
+import enum
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
@@ -585,3 +587,69 @@ def test_one_module_owns_the_save_marker():
         if re.search(r"\bSAVING\b", path.read_text())
     }
     assert naming == {"_stored_json.py", "serializers.py"}
+
+
+# A nested strict field is stored as JSON text and read back as JSON (#1107).
+class _SsEnum(enum.Enum):
+    RED = "red"
+
+
+class _SsStrictModel(BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    issued: datetime
+
+
+def _strict(kind: Any) -> type[BaseModel]:
+    class Nested(BaseModel):
+        value: kind = pydantic.Field(strict=True)
+
+    return Nested
+
+
+_STRICT_SHAPES = {
+    "datetime": (_strict(datetime), {"value": datetime(2026, 12, 7, 10, 0)}),
+    "date": (_strict(date), {"value": date(2026, 12, 7)}),
+    "timedelta": (_strict(timedelta), {"value": timedelta(seconds=90)}),
+    "uuid": (_strict(UUID), {"value": UUID(int=7)}),
+    "bytes": (_strict(bytes), {"value": b"abc"}),
+    "enum": (_strict(_SsEnum), {"value": _SsEnum.RED}),
+    "decimal": (_strict(Decimal), {"value": Decimal("1.5")}),
+    "tuple": (_strict(tuple[int, int]), {"value": (1, 2)}),
+    "set": (_strict(set[int]), {"value": {1, 2}}),
+    "strict_model": (_SsStrictModel, {"issued": datetime(2026, 12, 7, 10, 0)}),
+}
+
+
+@pytest.mark.parametrize("shape", list(_STRICT_SHAPES))
+@pytest.mark.asyncio
+async def test_a_nested_strict_field_saves_and_fetches_as_saved(db_url, shape):
+    nested, values = _STRICT_SHAPES[shape]
+
+    class SsWallet(Model):
+        __tablename__ = f"ss_wallet_{shape}"
+        id: int | None = Field(default=None, primary_key=True)
+        card: nested  # ty: ignore[invalid-type-form]
+
+    held = nested(**values)
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await SsWallet(id=1, card=held).save()
+    async with ferro.engines.session():
+        assert (await SsWallet.get(1)).card == held
+
+
+class SsStrictRow(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    card: _STRICT_SHAPES["datetime"][0]  # ty: ignore[invalid-type-form]
+
+
+@pytest.mark.asyncio
+async def test_a_row_holding_a_strict_datetime_as_json_is_fetched(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await execute(
+            "INSERT INTO ssstrictrow (id, card) "
+            'VALUES (1, \'{"value": "2026-12-07T10:00:00"}\')'
+        )
+    async with ferro.engines.session():
+        assert (await SsStrictRow.get(1)).card.value == datetime(2026, 12, 7, 10, 0)
