@@ -69,9 +69,13 @@ field's **stored form** (`_stored_form` and `_stored_type` in
 the field put back, minus what says what the field accepts (a validator, the
 `Json` marker) and Ferro's own `FerroField`. Metadata that describes the
 stored value stays, so `UUID4` (`Annotated[UUID, UuidVersion(4)]`) keeps the
-`uuid4` format and the `varchar` column it has always had, at the top of a
-field and inside `UUID4 | None` alike. The model's schema still decides which
-fields are columns, and gives each its default and enum values.
+`uuid4` format, at the top of a field and inside `UUID4 | None` alike. A UUID
+version alias (`UUID1`, `UUID3` to `UUID8`) is still a `uuid` column, as a plain
+`UUID` is: the version is what the field accepts, like `min_length` on a `str`,
+and the stored value is a UUID either way. `_logical_type` reads every `uuidN`
+format as the logical type `uuid` (#1084; through `0.33` they were `varchar`
+and fetched as a `str`). The model's schema still decides which fields are
+columns, and gives each its default and enum values.
 
 The stored form is read for the column's type only. The adapter a JSON column
 hydrates through is built per field from the field's own annotation, with none
