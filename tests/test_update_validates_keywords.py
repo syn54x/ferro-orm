@@ -10,12 +10,16 @@ import logging
 from datetime import datetime
 from typing import Any
 
+import pydantic
 import pytest
+from pydantic_core import PydanticSerializationError
 from pydantic import (
     Base64Str,
     ValidationError,
     ValidationInfo,
+    field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -77,6 +81,52 @@ class UvShout(Model):
     @classmethod
     def upper(cls, value: str) -> str:
         return value.upper()
+
+
+class UvCrate(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    label: str = "box"
+    unit: str = "kg"
+
+    @field_serializer("label")
+    def show(self, label: str) -> str:
+        return f"{label} ({self.unit})"
+
+
+class UvSigned(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    a: str = "x"
+    b: str = "y"
+
+    @model_serializer(mode="wrap")
+    def sign(self, handler: Any) -> dict[str, Any]:
+        dumped = handler(self)
+        dumped["b"] = dumped["b"] + self.a
+        return dumped
+
+
+class UvLabel(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    label: str = "box"
+    unit: str = "kg"
+
+    @ferro.field_serializer("label", skip_on_save=True)
+    def show(self, label: str) -> str:
+        return f"{label} ({self.unit})"
+
+
+class UvTypo(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    label: str = "box"
+
+    @field_serializer("label")
+    def show(self, label: str) -> str:
+        return f"{label} {self.unitt}"  # ty: ignore[unresolved-attribute]
+
+
+class UvNote(Model):
+    id: int | None = Field(default=None, primary_key=True)
+    note: str | None = pydantic.Field(default=None, exclude=True)
 
 
 def _locs(refused: pytest.ExceptionInfo[ValidationError]) -> list[tuple[Any, ...]]:
@@ -200,3 +250,57 @@ async def test_a_recipe_validates_its_literals_and_leaves_the_database_values(db
         stored = await UvPost.get(1)
         assert (stored.views, stored.title) == (2, "copied")
         assert stored.updated_at is not None
+
+
+@pytest.mark.parametrize(
+    ("model", "keywords", "names"),
+    [
+        (UvCrate, {"label": "tin"}, "UvCrate.label, reads UvCrate.unit"),
+        (UvSigned, {"b": "q"}, "UvSigned.b, reads UvSigned.a"),
+    ],
+    ids=["field_serializer", "model_serializer"],
+)
+async def test_a_serializer_that_reads_an_unsent_field_is_refused(
+    db_url, caplog, model, keywords, names
+):
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await model(id=1).save()
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="ferro.sql"):
+            with pytest.raises(ferro.DataError) as refused:
+                await model.where(lambda row: row.id == 1).update(**keywords)
+        assert [r for r in caplog.records if r.name == "ferro.sql"] == []
+    message = str(refused.value)
+    assert names in message
+    assert "skip_on_save=True" in message and "patch()" in message
+
+
+async def test_a_serializer_skipped_on_save_lets_the_update_store_the_value(db_url):
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await UvLabel(id=1).save()
+        await UvLabel.where(lambda uv_label: uv_label.id == 1).update(label="tin")
+        rows = await fetch_all('SELECT label, unit FROM "uvlabel"')
+        assert [dict(row) for row in rows] == [{"label": "tin", "unit": "kg"}]
+
+
+async def test_a_serializers_own_error_is_raised_as_it_is(db_url):
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        with pytest.raises(PydanticSerializationError, match="unitt"):
+            await UvTypo.where(lambda uv_typo: uv_typo.id == 1).update(label="tin")
+
+
+async def test_an_excluded_field_is_refused_since_save_stores_nothing_for_it(db_url):
+    await connect(db_url, auto_migrate=True)
+    async with engines.session():
+        await UvNote(id=1, note="kept").save()
+        with pytest.raises(ferro.DataError) as refused:
+            await UvNote.where(lambda uv_note: uv_note.id == 1).update(note="z")
+        rows = await fetch_all('SELECT note FROM "uvnote"')
+        # save() binds nothing for an exclude=True column, so the row holds NULL.
+        assert [dict(row) for row in rows] == [{"note": None}]
+    message = str(refused.value)
+    assert "UvNote.note is declared exclude=True" in message
+    assert "take exclude=True off" in message
