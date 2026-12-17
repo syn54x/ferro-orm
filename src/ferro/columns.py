@@ -603,6 +603,9 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
     return kinds[0]
 
 
+_UUID_FORMATS = frozenset({"uuid", *(f"uuid{version}" for version in range(1, 9))})
+
+
 def _logical_type(col_info: dict[str, Any]) -> str:
     """Map schema type metadata to SchemaIR ``logical_type``."""
     field_type, field_format = _effective_type_and_format(col_info)
@@ -619,7 +622,9 @@ def _logical_type(col_info: dict[str, Any]) -> str:
             return "date"
         if field_format == "time":
             return "time"
-        if field_format == "uuid":
+        # A version alias (`UUID4` is `uuid4`) stores a UUID; the version is
+        # only what the field accepts.
+        if field_format in _UUID_FORMATS:
             return "uuid"
         if field_format == "binary":
             return "binary"

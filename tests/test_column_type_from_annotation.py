@@ -9,11 +9,17 @@ import json
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import (
+    UUID1,
+    UUID3,
     UUID4,
+    UUID5,
+    UUID6,
+    UUID7,
+    UUID8,
     BaseModel,
     BeforeValidator,
     GetPydanticSchema,
@@ -138,16 +144,55 @@ class CtWallet(Model):
     label: Annotated[Any, GetPydanticSchema(lambda _, __: core_schema.str_schema())]
 
 
-class CtTicket(Model):
-    """`UUID4` keeps its version in the field's metadata, which describes the
-    stored value: the column is the one a nullable `UUID4` has."""
-
-    id: UUID4 = Field(default_factory=uuid4, primary_key=True)
-    batch: UUID4 | None = None
+class CtSeen(Model):
+    id: int | None = Field(default=None, primary_key=True)
     seen: (
         Annotated[datetime, BeforeValidator(lambda v: v, json_schema_input_type=str)]
         | None
     ) = None
+
+
+class CtUuid(Model):
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    batch: UUID | None = None
+
+
+# Pydantic's UUID version aliases, each with the version its values carry.
+UUID_VERSIONS = {UUID1: 1, UUID3: 3, UUID4: 4, UUID5: 5, UUID6: 6, UUID7: 7, UUID8: 8}
+
+
+def _uuid(version):
+    """A random UUID of the given version."""
+    digits = uuid4().hex
+    return UUID(digits[:12] + str(version) + digits[13:])
+
+
+def _create_table(model, backend):
+    """The CREATE TABLE the planner renders for `model`, its name left out."""
+    from ferro._core import _plan_from_ir
+    from ferro.ir.compiler import compile_registry_schema_ir
+
+    declared = compile_registry_schema_ir()
+    table = model.__ferro_table__
+    models = [m for m in declared["payload"]["models"] if m["table_name"] == table]
+    target = {**declared, "payload": {**declared["payload"], "models": models}}
+    empty = {**declared, "payload": {**declared["payload"], "models": []}}
+    plan = json.loads(
+        _plan_from_ir(
+            json.dumps(empty),
+            json.dumps(target),
+            backend,
+            json.dumps({"destructive": False}),
+            True,
+        )
+    )
+    [create] = [
+        statement
+        for op in plan["operations"]
+        for statement in op["statements"]
+        if "CREATE TABLE" in statement
+    ]
+    return create.replace(f'"{table}"', '"t"')
 
 
 OTHERS = [CtBefore, CtPlain, CtWrap, CtDecorated, CtJson, CtPlainNoInput]
@@ -241,22 +286,69 @@ async def test_a_type_defined_by_its_metadata_keeps_the_schema_it_declares(db_ur
 
 
 @pytest.mark.asyncio
-async def test_metadata_that_describes_the_stored_value_stays_in_the_column_type(
-    db_url,
-):
-    columns = CtTicket.__ferro_columns__
-    assert (columns["id"].logical_type, columns["id"].format) == ("string", "uuid4")
-    assert columns["batch"].logical_type == "string"
-    assert columns["seen"].logical_type == "datetime"
+async def test_a_validator_inside_a_union_keeps_a_datetime_column(db_url):
+    assert CtSeen.__ferro_columns__["seen"].logical_type == "datetime"
     await ferro.connect(db_url, auto_migrate=True)
-    built = CtTicket(batch=uuid4(), seen=datetime(2026, 3, 1, 15, 0, tzinfo=UTC))
+    built = CtSeen(id=1, seen=datetime(2026, 3, 1, 15, 0, tzinfo=UTC))
     async with ferro.engines.session():
         await built.save()
     async with ferro.engines.session():
-        fetched = await CtTicket.get(built.id)
-    # A `UUID4` column is text, as before, and hydrates as the stored text.
-    assert (str(fetched.id), str(fetched.batch)) == (str(built.id), str(built.batch))
-    assert fetched.seen == built.seen
+        assert (await CtSeen.get(1)).seen == built.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "alias", UUID_VERSIONS, ids=lambda alias: f"UUID{UUID_VERSIONS[alias]}"
+)
+async def test_a_uuid_version_field_is_the_column_a_uuid_field_is(
+    db_url, db_backend, alias
+):
+    """The version is what the field accepts; the column stores a UUID."""
+    version = UUID_VERSIONS[alias]
+
+    class CtVersioned(Model):
+        id: alias = Field(default_factory=lambda: _uuid(version), primary_key=True)
+        batch: alias | None = None
+
+    columns = CtVersioned.__ferro_columns__
+    assert columns["id"].logical_type == columns["batch"].logical_type == "uuid"
+    assert _create_table(CtVersioned, db_backend) == _create_table(CtUuid, db_backend)
+    await ferro.connect(db_url, auto_migrate=True)
+    built = CtVersioned(batch=_uuid(version))
+    async with ferro.engines.session():
+        await built.save()
+    async with ferro.engines.session():
+        fetched = await CtVersioned.get(built.id)
+    assert (type(fetched.id), type(fetched.batch)) == (UUID, UUID)
+    assert fetched.model_dump() == built.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_a_uuid_foreign_key_to_a_uuid_version_key_loads_and_saves(db_url):
+    class CtV4Parent(Model):
+        id: UUID4 = Field(default_factory=uuid4, primary_key=True)
+
+    class CtV4Child(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        parent_id: UUID = Field(foreign_key=CtV4Parent)
+
+    class CtPlainParent(Model):
+        id: UUID = Field(default_factory=uuid4, primary_key=True)
+
+    class CtPlainChild(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        parent_id: UUID4 = Field(foreign_key=CtPlainParent)
+
+    await ferro.connect(db_url, auto_migrate=True)
+    pairs = [(CtV4Parent, CtV4Child), (CtPlainParent, CtPlainChild)]
+    for parent_model, child_model in pairs:
+        parent = parent_model()
+        async with ferro.engines.session():
+            await parent.save()
+            await child_model(id=1, parent_id=parent.id).save()
+        async with ferro.engines.session():
+            child = await child_model.get(1)
+        assert (type(child.parent_id), child.parent_id) == (UUID, parent.id)
 
 
 @pytest.mark.asyncio
