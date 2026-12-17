@@ -123,6 +123,44 @@ Through `0.33`, a nested model with a strict field in a JSON column could not be
 
 A nested validator that takes `info` now sees `info.mode == "json"` on a fetch, where it saw `"python"`. A validator that branches on `info.mode` to tell a fetch from a constructor call should use `skip_on_load=True` instead; [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) shows it.
 
+### A UUID version field is a uuid column
+
+A `UUID1`, `UUID3`, `UUID4`, `UUID5`, `UUID6`, `UUID7` or `UUID8` field now gets the column a plain `UUID` field gets: `uuid` on Postgres, `CHAR(32)` on SQLite. Through `0.33` it was a text column, and a fetch returned the stored text, so `fetched.id` was a `str` where the instance you built held a `UUID`. It now fetches as a `UUID`. The version only limits which UUIDs the field accepts; the stored value is a UUID either way.
+
+What an existing database needs depends on the backend and on whether the column is a primary key:
+
+- **SQLite:** nothing for the data, which is already the hyphenated text a `UUID` column stores. `connect(auto_migrate=True)` warns that SQLite cannot change a column's type in place, and `ferro migrate new` rebuilds the table.
+- **Postgres, a column that is not a primary key:** `ferro migrate new` or `connect(migrate_updates=True)` changes it from `varchar` to `uuid`.
+- **Postgres, a primary key:** no migration strategy changes a key's type in place, and until it changes, every lookup by key fails with `operator does not exist: character varying = uuid`.
+
+For each such key, change the key and every foreign-key column that points at it once, in one transaction, before you connect with the new release. For a `ticket` table whose key a `task.ticket_id` column references:
+
+```sql
+BEGIN;
+ALTER TABLE "task" DROP CONSTRAINT "fk_task_ticket_id_ticket";
+ALTER TABLE "ticket" ALTER COLUMN "id" TYPE uuid USING "id"::uuid;
+ALTER TABLE "task" ALTER COLUMN "ticket_id" TYPE uuid USING "ticket_id"::uuid;
+ALTER TABLE "task" ADD CONSTRAINT "fk_task_ticket_id_ticket"
+    FOREIGN KEY ("ticket_id") REFERENCES "ticket" ("id");
+COMMIT;
+```
+
+The foreign key comes off first because, between the two `ALTER COLUMN` statements, one column is `uuid` and the other `varchar`, and Postgres refuses a foreign key between those types. It goes back on once both columns are `uuid`. If the foreign key was declared with `on_delete`, add it back with the same `ON DELETE` clause. [Changing a primary key](guide/schema/migrations.md#changing-a-primary-key) gives the general recipe.
+
+The same change lets a plain `UUID` foreign key reference a `UUID4` key, and the reverse. Through `0.33` such a model was refused when Python defined the class, with a fix that repeated the line already written.
+
+A union of a UUID version alias and a type stored as text, such as `ref: str | UUID4`, was one text column through `0.33`. It now raises `TypeError: Doc.ref is declared str | UUID4, and str and UUID4 are stored as different column types` when Python defines the class, as `str | UUID` always has. Declare `ref: UUID4` if every value is a UUID, and the column becomes `uuid` as above. If some values are not UUIDs, declare `ref: str` and pass a UUID as `str(value)`, since a `str` field does not accept a `UUID`.
+
+### A long index or constraint name is cut to 63 bytes
+
+Ferro cuts an index, unique, foreign-key or check name longer than Postgres's 63-byte limit to 63 bytes, where it used to cut at 63 characters. An ASCII name is unchanged, because each of its characters is one byte. A name with non-ASCII characters, such as `idx_messung_größenänderungsüberprüfungsübertragungsfähigkeit` (60 characters, 67 bytes), now gets a shorter name. What the next pass does depends on the kind, per the [auto-migrate table](reference/migrations.md#auto-migrate-changes-per-backend):
+
+- An index or a `uq_` unique is created under its new name, and the old one is dropped as an orphaned Ferro-named index with `migrate_destructive=True`.
+- A check is added under its new name on Postgres, and the old one is dropped with `migrate_destructive=True`. On SQLite the pass warns and changes nothing, since only a table rebuild changes a check; `ferro migrate new` writes that rebuild.
+- A foreign key keeps the name it has: Ferro matches a foreign key by its column, never by its name, so neither the pass nor a migration touches it.
+
+A model whose names collided after the cut is now refused with `TypeError` before any table is created. Two foreign keys, indexes, uniques or checks on one table are refused when the model is defined, and two tables whose index names agree are refused when you connect. The message names both fields or tables and the rename that fixes it: a shorter `__ferro_table__` with `__ferro_renamed_from__`, a shorter `through=` with `renamed_from=` on a `ManyToMany`, or a renamed field with `Field(renamed_from=...)`.
+
 ## After 0.30 {#after-030}
 
 ### `pk` is the primary-key accessor
@@ -184,34 +222,6 @@ A column is now typed from the field's own annotation. Through `0.30` it was typ
 
 For the first two, `ferro migrate drift` reports the type change on an existing database, and `ferro migrate new` or `connect(migrate_updates=True)` changes the column. From a text column the change reads the stored JSON text. From a number, boolean, date or UUID column the change stores each value as JSON: `5` stays `5`, and a date becomes the string `"2026-01-02"`.
 
-### A UUID version field is a uuid column
-
-A `UUID1`, `UUID3`, `UUID4`, `UUID5`, `UUID6`, `UUID7` or `UUID8` field now gets the column a plain `UUID` field gets: `uuid` on Postgres, `CHAR(32)` on SQLite. Through `0.33` it was a text column, and a fetch returned the stored text, so `fetched.id` was a `str` where the instance you built held a `UUID`. It now fetches as a `UUID`. The version only limits which UUIDs the field accepts; the stored value is a UUID either way.
-
-What an existing database needs depends on the backend and on whether the column is a primary key:
-
-- **SQLite:** nothing for the data, which is already the hyphenated text a `UUID` column stores. `connect(auto_migrate=True)` warns that SQLite cannot change a column's type in place, and `ferro migrate new` rebuilds the table.
-- **Postgres, a column that is not a primary key:** `ferro migrate new` or `connect(migrate_updates=True)` changes it from `varchar` to `uuid`.
-- **Postgres, a primary key:** no migration strategy changes a key's type in place, and until it changes, every lookup by key fails with `operator does not exist: character varying = uuid`.
-
-For each such key, change the key and every foreign-key column that points at it once, in one transaction, before you connect with the new release. For a `ticket` table whose key a `task.ticket_id` column references:
-
-```sql
-BEGIN;
-ALTER TABLE "task" DROP CONSTRAINT "fk_task_ticket_id_ticket";
-ALTER TABLE "ticket" ALTER COLUMN "id" TYPE uuid USING "id"::uuid;
-ALTER TABLE "task" ALTER COLUMN "ticket_id" TYPE uuid USING "ticket_id"::uuid;
-ALTER TABLE "task" ADD CONSTRAINT "fk_task_ticket_id_ticket"
-    FOREIGN KEY ("ticket_id") REFERENCES "ticket" ("id");
-COMMIT;
-```
-
-The foreign key comes off first because, between the two `ALTER COLUMN` statements, one column is `uuid` and the other `varchar`, and Postgres refuses a foreign key between those types. It goes back on once both columns are `uuid`. If the foreign key was declared with `on_delete`, add it back with the same `ON DELETE` clause. [Changing a primary key](guide/schema/migrations.md#changing-a-primary-key) gives the general recipe.
-
-The same change lets a plain `UUID` foreign key reference a `UUID4` key, and the reverse. Through `0.33` such a model was refused when Python defined the class, with a fix that repeated the line already written.
-
-A union of a UUID version alias and a type stored as text, such as `ref: str | UUID4`, was one text column through `0.33`. It now raises `TypeError: Doc.ref is declared str | UUID4, and str and UUID4 are stored as different column types` when Python defines the class, as `str | UUID` always has. Declare `ref: UUID4` if every value is a UUID, and the column becomes `uuid` as above. If some values are not UUIDs, declare `ref: str` and pass a UUID as `str(value)`, since a `str` field does not accept a `UUID`.
-
 ### A nested value is stored as held, or the write is refused
 
 Through `0.30`, a write stored a nested model in a JSON column exactly as Pydantic dumped it, so a serializer that masked a value put the mask in the row, a nested `Field(exclude=True)` field was dropped and a nested `SecretStr` was stored as `**********`. Such a write now raises `DataError` before any statement is sent, and the message names the fix.
@@ -233,16 +243,6 @@ Validating from an object's attributes refuses a generated column too. Through `
 The constructor is unchanged: `Player(team=team)`, `create()`, `upsert()` and `get_or_create()` still raise the `TypeError` that names the fix.
 
 A field declared `strict=True` now validates from JSON. Before, `model_validate_json` refused the JSON string for a strict `datetime`, `date`, `timedelta`, `UUID`, `bytes`, enum, `Decimal`, `tuple` or `set` field, and every field of a model with `model_config = ConfigDict(strict=True)`; a plain Pydantic model accepted it, and now a Ferro model does too.
-
-### A long index or constraint name is cut to 63 bytes
-
-Ferro cuts an index, unique, foreign-key or check name longer than Postgres's 63-byte limit to 63 bytes, where it used to cut at 63 characters. An ASCII name is unchanged, because each of its characters is one byte. A name with non-ASCII characters, such as `idx_messung_größenänderungsüberprüfungsübertragungsfähigkeit` (60 characters, 67 bytes), now gets a shorter name. What the next pass does depends on the kind, per the [auto-migrate table](reference/migrations.md#auto-migrate-changes-per-backend):
-
-- An index or a `uq_` unique is created under its new name, and the old one is dropped as an orphaned Ferro-named index with `migrate_destructive=True`.
-- A check is added under its new name on Postgres, and the old one is dropped with `migrate_destructive=True`. On SQLite the pass warns and changes nothing, since only a table rebuild changes a check; `ferro migrate new` writes that rebuild.
-- A foreign key keeps the name it has: Ferro matches a foreign key by its column, never by its name, so neither the pass nor a migration touches it.
-
-A model whose names collided after the cut is now refused with `TypeError` before any table is created. Two foreign keys, indexes, uniques or checks on one table are refused when the model is defined, and two tables whose index names agree are refused when you connect. The message names both fields or tables and the rename that fixes it: a shorter `__ferro_table__` with `__ferro_renamed_from__`, a shorter `through=` with `renamed_from=` on a `ManyToMany`, or a renamed field with `Field(renamed_from=...)`.
 
 ## After 0.29 {#after-029}
 
