@@ -339,11 +339,12 @@ def _refuse_index_names_shared_across_tables(models: Sequence[dict[str, Any]]) -
                     )
             raise TypeError(
                 f"{sides[0]} and {sides[1]} both derive the index name "
-                f"{item['name']!r} once it is cut to Postgres's 63-byte limit, and "
-                "an index name is shared by every table in the database. Give one "
-                "of them a shorter __ferro_table__, with __ferro_renamed_from__ "
-                "naming the old table (for a join table, a shorter through= on its "
-                "ManyToMany, with renamed_from= naming the old table)."
+                f"{item['name']!r}, and an index name is shared by every table in "
+                "the database. Give one of them another __ferro_table__ (a shorter "
+                "one where the name was cut to Postgres's 63-byte limit), with "
+                "__ferro_renamed_from__ naming the old table (for a join table, "
+                "another through= on its ManyToMany, with renamed_from= naming the "
+                "old table)."
             )
 
 

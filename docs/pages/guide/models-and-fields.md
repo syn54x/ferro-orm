@@ -358,7 +358,7 @@ On PostgreSQL the column is a native `uuid`.
 
 `index=True` adds a plain index the same way, named `idx_<table>_<column>`.
 
-Postgres limits a name to 63 bytes, so Ferro cuts a longer index, unique, foreign-key or check name to 63 bytes, keeping its `_idx`, `_uq`, `_fk` or `_ck` ending. Two names that are equal after the cut would leave one artifact unbuilt, so they raise `TypeError` before any table is created: two on one table when the model is defined, and two index names on different tables when you connect. The message names both fields or tables and the rename that fixes it, such as a shorter `__ferro_table__` with `__ferro_renamed_from__` naming the old one.
+Postgres limits a name to 63 bytes, so Ferro cuts a longer index, unique, foreign-key or check name to 63 bytes, keeping its `_idx`, `_uq`, `_fk` or `_ck` ending. Two derived names that come out equal, after the cut or not, would leave one artifact unbuilt, so they raise `TypeError` before any table is created: two on one table when the model is defined, and two index names on different tables when you connect. The message names both fields or tables and the rename that fixes it, such as a shorter `__ferro_table__` with `__ferro_renamed_from__` naming the old one.
 
 ### Composite uniques
 

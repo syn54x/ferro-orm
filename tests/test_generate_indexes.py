@@ -121,7 +121,9 @@ class Messung(Model):
 """
     )
     if indexed:
-        body += f"    {MULTI_BYTE}: Annotated[int | None, FerroField(index=True)] = None\n"
+        body += (
+            f"    {MULTI_BYTE}: Annotated[int | None, FerroField(index=True)] = None\n"
+        )
     return body
 
 
