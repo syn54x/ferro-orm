@@ -553,7 +553,7 @@ def _validators(
         cached = (
             schema,
             fields,
-            _build(model_cls, fields, order, path),
+            _build(model_cls, fields, order, path, config),
             _copies(model_cls, path),
             order,
         )
@@ -566,8 +566,8 @@ def _build(
     fields: SchemaValidator,
     order: list[str],
     path: list[Any],
+    config: Any,
 ) -> SchemaValidator:
-    config = next(n.get("config") for n in path if n["type"] == "model")
     title = model_cls.__name__
 
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:

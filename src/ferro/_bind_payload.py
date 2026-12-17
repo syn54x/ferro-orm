@@ -17,7 +17,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from pydantic import BaseModel, SecretBytes, SecretStr, TypeAdapter, ValidationError
-from pydantic_core import to_json
+from pydantic_core import PydanticSerializationError, to_json
 
 from ._stored_json import stored_fields, stored_json
 from .columns import retired_clause
@@ -711,9 +711,15 @@ def update_stored_payload(
     Raises:
         ValueError: A `datetime` or `time` in a value has a UTC offset that
             is not a whole number of minutes.
+        DataError: The update cannot store what `save()` would: a serializer
+            reads a field the update does not set, which an update has no
+            row to read, or the dump leaves a sent field out, as it does a
+            field declared `exclude=True`. The message names the fields and
+            the fix.
     """
+    model = model_cls.__name__
     for name, value in validated.items():
-        refuse_offset_seconds(value, where=f"{model_cls.__name__}.{name}: ")
+        refuse_offset_seconds(value, where=f"{model}.{name}: ")
     # No model_construct: it runs model_post_init, and an update has no row.
     instance = model_cls.__new__(model_cls)
     object.__setattr__(instance, "__dict__", dict(validated))
@@ -725,8 +731,61 @@ def update_stored_payload(
         for name, value in _raw_bound_fields(instance).items()
         if name in validated
     }
-    unsent = (set(model_cls.model_fields) - set(validated)) | set(
-        model_cls.model_computed_fields
-    )
-    dumped = stored_fields(instance, exclude=unsent | set(raw))
+    unsent = set(model_cls.model_fields) - set(validated)
+    computed = set(model_cls.model_computed_fields)
+    try:
+        dumped = stored_fields(instance, exclude=unsent | computed | set(raw))
+    except PydanticSerializationError as error:
+        read = _unsent_field_read(error, instance, unsent)
+        if read is None:
+            raise
+        sent = ", ".join(f"{model}.{name}" for name in validated)
+        raise DataError(
+            f"update() cannot store {sent}: the model's serializer, dumping "
+            f"{sent}, reads {model}.{read}, which the update does not set, and "
+            "an update has no row to read it from. Declare the serializer "
+            "through ferro (ferro.field_serializer or ferro.model_serializer) "
+            "with skip_on_save=True, so the stored value is the field's own, "
+            "or fetch the row and change it with patch(), which has the whole "
+            "row."
+        ) from None
+    for name in validated:
+        if name in raw or name in dumped:
+            continue
+        if model_cls.model_fields[name].exclude:
+            raise DataError(
+                f"update() cannot store {model}.{name}: {model}.{name} is "
+                "declared exclude=True, so save() stores nothing for it and "
+                "update() cannot either. To store it, take exclude=True off "
+                "the field and leave the field out of the response model."
+            )
+        raise DataError(
+            f"update() cannot store {model}.{name}: the model's serializer "
+            "leaves it out of its dump, so save() stores nothing for it and "
+            "update() cannot either. To store it, make the serializer keep "
+            f"{name} in its dump."
+        )
     return {name: raw[name] if name in raw else dumped[name] for name in validated}
+
+
+def _unsent_field_read(
+    error: BaseException, instance: Any, unsent: set[str]
+) -> str | None:
+    """Return the unsent field a serializer read on `instance`, when that is what `error` comes from.
+
+    A dump over an update's stand-in instance, which holds only the sent
+    fields, fails this way when a serializer reads another field. Any other
+    failure gives `None`, so it is raised as it is.
+    """
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if (
+            isinstance(cause, AttributeError)
+            and getattr(cause, "obj", None) is instance
+            and cause.name in unsent
+        ):
+            return cause.name
+        cause = cause.__cause__ or cause.__context__
+    return None

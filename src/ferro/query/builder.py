@@ -1528,6 +1528,11 @@ class Query(Generic[T]):
         The two forms cannot be mixed. See
         [Expression updates](../guide/mutations.md#expression-updates).
 
+        Each keyword, and each literal a recipe returns, is validated by its
+        field before the statement is sent; the model's model validators do
+        not run, since an update has no row, so for an update that needs
+        them fetch the row and use [`patch()`][ferro.Model.patch].
+
         Args:
             recipe: An optional recipe: a lambda that takes the row stand-in
                 and returns a dict of column names to new values. It is
