@@ -780,13 +780,14 @@ def _literal_set(
 ) -> tuple[tuple[SetAssignment, ...], tuple[Any, ...]]:
     """Compile kwargs literals into ordered, typed SET value-expression nodes.
 
-    Returns them with the validated value of each, the values the statement
-    binds, so its secrets are read from what is bound.
-
     Each keyword names a queryable column of ``model_cls``, as a recipe's keys
     do: a misspelled or retired one (ADR-0053) fails here, naming it, before
     any statement reaches the database. Each value is then validated by its
     field, a retired enum label among the values it refuses.
+
+    Returns:
+        The SET nodes, and the validated value of each, which the statement
+        binds, so its secrets are read from what is bound.
     """
     literals = dict(assignments or {})
     for column, value in literals.items():
