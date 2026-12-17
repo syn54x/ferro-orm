@@ -89,7 +89,7 @@ def _locs(refused: pytest.ExceptionInfo[ValidationError]) -> list[tuple[Any, ...
 async def test_update_refuses_a_value_its_field_refuses(db_url, keywords, kind):
     await connect(db_url, auto_migrate=True)
     async with engines.session():
-        await UvPost(id=1).save()
+        await UvPost(id=1, body="aGk=").save()
         with pytest.raises(ValidationError) as refused:
             await UvPost.where(lambda uv_post: uv_post.id == 1).update(**keywords)
         assert _locs(refused) == [(next(iter(keywords)),)]

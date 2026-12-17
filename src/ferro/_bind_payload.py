@@ -684,3 +684,46 @@ def update_bind_payload(fields: Mapping[str, Any]) -> dict[str, Any]:
             bytes(value) if isinstance(value, (bytes, bytearray)) else canonical[key]
         )
     return payload
+
+
+def update_stored_payload(
+    model_cls: type, validated: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Column->value map for a query's `update()`, as `save()` writes each value.
+
+    The values are dumped as `save_bind_payload` dumps an instance's, over
+    an instance that holds only them: bytes and secret columns raw, every
+    other column through `stored_fields`, so a field serializer, an encoded
+    field's encoder and a serializer declared `skip_on_save=True` act as
+    they do on a save.
+
+    Args:
+        model_cls: The model whose rows the query updates.
+        validated: Each value the update sets, as `validate_update`
+            returned it, by field name.
+
+    Returns:
+        The value to bind for each column in `validated`, in its order.
+
+    Raises:
+        ValueError: A `datetime` or `time` in a value has a UTC offset that
+            is not a whole number of minutes.
+    """
+    for name, value in validated.items():
+        refuse_offset_seconds(value, where=f"{model_cls.__name__}.{name}: ")
+    # No model_construct: it runs model_post_init, and an update has no row.
+    instance = model_cls.__new__(model_cls)
+    object.__setattr__(instance, "__dict__", dict(validated))
+    object.__setattr__(instance, "__pydantic_fields_set__", set(validated))
+    object.__setattr__(instance, "__pydantic_extra__", None)
+    object.__setattr__(instance, "__pydantic_private__", None)
+    raw = {
+        name: value
+        for name, value in _raw_bound_fields(instance).items()
+        if name in validated
+    }
+    unsent = (set(model_cls.model_fields) - set(validated)) | set(
+        model_cls.model_computed_fields
+    )
+    dumped = stored_fields(instance, exclude=unsent | set(raw))
+    return {name: raw[name] if name in raw else dumped[name] for name in validated}

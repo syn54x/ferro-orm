@@ -724,37 +724,49 @@ def _reject_kwargs_value_expr(model_cls: type, value: Any) -> None:
         )
 
 
-def _guarded_literal_assignment(
-    model_cls: type, column: str, value: Any
-) -> SetAssignment:
-    """A literal SET of a root column, refused first if it writes a retired label.
+def _bound_literal(canon: Any) -> LiteralValueExpr:
+    """The SET node that binds one value already in the form it is stored in."""
+    if isinstance(canon, bytes):
+        return LiteralValueExpr(value=QueryValue(kind="bytes", value=list(canon)))
+    return LiteralValueExpr(value=QueryValue(kind=_query_value_kind(canon), value=canon))
+
+
+def _operand_literal(column: str, value: Any) -> LiteralValueExpr:
+    """A literal operand of `+` / `-` or a `.merge()` patch, canonicalized.
+
+    It is not the column's whole new value, so its field does not validate it.
+    """
+    return _bound_literal(update_bind_payload({column: value})[column])
+
+
+def _validated_literals(
+    model_cls: type, literals: Mapping[str, Any]
+) -> dict[str, SetAssignment]:
+    """Compile the literals an `update()` sets, each validated by its field.
+
+    The literals are validated together, as assignments in field order, and
+    each binds what `save()` writes for its validated value. A JSON column is
+    refused when its stored form would not read back as the validated value.
 
     Raises:
-        ValidationError: ``retired_enum_label`` (ADR-0053), before compiling.
+        ValidationError: A field refuses its value; every refused field is
+            named.
+        DataError: A JSON column's stored form would not read back as the
+            validated value.
     """
-    from ..metaclass import refuse_retired_label_write
+    from .._patch import validate_update
 
-    refuse_retired_label_write(model_cls, column, value)
-    return _literal_assignment(column, value, model_cls)
-
-
-def _literal_assignment(
-    column: str, value: Any, model_cls: type | None = None
-) -> SetAssignment:
-    """Canonicalize one literal (including bytes) into a SET assignment.
-
-    With `model_cls`, the literal is a column's whole new value, refused
-    when its stored JSON would not read back as the value given.
-    """
-    payload = update_bind_payload({column: value})
-    canon = payload[column]
-    if model_cls is not None:
-        refuse_changed_stored_form(model_cls, column, value, canon)
-    if isinstance(canon, bytes):
-        query_value = QueryValue(kind="bytes", value=list(canon))
-    else:
-        query_value = QueryValue(kind=_query_value_kind(canon), value=canon)
-    return SetAssignment(column=column, value=LiteralValueExpr(value=query_value))
+    if not literals:
+        return {}
+    validated = validate_update(model_cls, literals)
+    stored = _bind_payload.update_stored_payload(model_cls, validated)
+    compiled: dict[str, SetAssignment] = {}
+    for column, value in validated.items():
+        refuse_changed_stored_form(model_cls, column, value, stored[column])
+        compiled[column] = SetAssignment(
+            column=column, value=_bound_literal(stored[column])
+        )
+    return compiled
 
 
 def _literal_set(
@@ -764,16 +776,17 @@ def _literal_set(
 
     Each keyword names a queryable column of ``model_cls``, as a recipe's keys
     do: a misspelled or retired one (ADR-0053) fails here, naming it, before
-    any statement reaches the database, and so does a retired enum label.
+    any statement reaches the database. Each value is then validated by its
+    field, a retired enum label among the values it refuses.
     """
-    compiled: list[SetAssignment] = []
-    for column, value in (assignments or {}).items():
+    literals = dict(assignments or {})
+    for column, value in literals.items():
         _reject_relation(model_cls, column, role="target")
         validate_query_column(model_cls, column)
         _refuse_generated_target(model_cls, column)
         _reject_kwargs_value_expr(model_cls, value)
-        compiled.append(_guarded_literal_assignment(model_cls, column, value))
-    return tuple(compiled)
+    compiled = _validated_literals(model_cls, literals)
+    return tuple(compiled[column] for column in literals)
 
 
 def _relation_names(model_cls: type) -> set[str]:
@@ -877,7 +890,7 @@ def _compile_operand(model_cls: type, target: str, value: Any) -> SetValueExpr:
                 "and + / - take a numeric column (int, float, or Decimal)."
             )
         return ColumnRefValueExpr(column=value.column)
-    return _literal_assignment(target, value).value
+    return _operand_literal(target, value)
 
 
 def _compile_binary(
@@ -961,7 +974,7 @@ def _compile_merge(
         )
     return MergeSetExpr(
         left=ColumnRefValueExpr(column=left.column),
-        right=_literal_assignment(target, value.patch).value,
+        right=_operand_literal(target, value.patch),
     )
 
 
@@ -970,8 +983,15 @@ def _recipe_set(
     recipe: Mapping[str, Any],
     using: str | None = None,
 ) -> tuple[SetAssignment, ...]:
-    """Compile a recipe dict into the same SET list kwargs use."""
-    compiled: list[SetAssignment] = []
+    """Compile a recipe dict into the same SET list kwargs use.
+
+    A value that is a literal, the column's whole new value, is validated by
+    its field together with the recipe's other literals, as keywords are; a
+    column copy, arithmetic, `now` and `.merge()` are the database's to
+    compute.
+    """
+    compiled: list[SetAssignment | str] = []
+    literals: dict[str, Any] = {}
     for column, value in recipe.items():
         if not isinstance(column, str):
             raise TypeError(
@@ -1028,8 +1048,10 @@ def _recipe_set(
                 )
             )
             continue
-        compiled.append(_guarded_literal_assignment(model_cls, column, value))
-    return tuple(compiled)
+        literals[column] = value
+        compiled.append(column)
+    bound = _validated_literals(model_cls, literals)
+    return tuple(bound[item] if isinstance(item, str) else item for item in compiled)
 
 
 def _after_query_values(position: tuple[Any, ...]) -> tuple[QueryValue, ...]:

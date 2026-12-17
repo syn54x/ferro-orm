@@ -1,14 +1,17 @@
 """How `Model.patch` validates: each sent field once, the model's rules once, no unsent column.
 
-`validate_patch` is the one entry point, and this module is the only one in
-Ferro that reads a model's `__pydantic_core_schema__`: `fields_schema` walks
-it to the `model-fields` node, for `validate_patch` and for a model input's
-JSON schema. From it, it builds two `pydantic_core.SchemaValidator`s per
-model, cached until the model's schema is rebuilt:
+`validate_patch` is the entry point for `patch()`, `validate_update` for a
+query's `update()`, and this module is the only one in Ferro that reads a
+model's `__pydantic_core_schema__`: `fields_schema` walks it to the
+`model-fields` node, for both and for a model input's JSON schema. From it,
+it builds two `pydantic_core.SchemaValidator`s per model, cached until the
+model's schema is rebuilt:
 
 - the model's `model-fields` node alone, whose `validate_assignment` runs one
   field's type, constraints, type-level validators and `@field_validator`s,
-  with `info.data` holding the rest of the row, and no model validator;
+  with `info.data` holding the rest of the row, and no model validator.
+  `validate_update` uses it alone, over a row of the update's own values,
+  since an update has no stored row;
 - the model's whole schema with that node swapped for a function that assigns
   each sent field through the first, in field order. One `validate_python` on
   it runs the model's `@model_validator`s once, in Pydantic's order (wrap,
@@ -70,7 +73,7 @@ _WRAPPERS = ("function-before", "function-after", "function-wrap", "model")
 """The core schema nodes a model's validators and its `model` node wrap its fields in."""
 
 _OWN = "__ferro_patch_validator__"
-"""The class attribute a model keeps its patch validator in, with the schema it was built from and whether it copies the stored row.
+"""The class attribute a model keeps its validators in, with the schema they were built from, whether the patch validator copies the stored row, and the field order.
 
 The validator holds the class (its schema names it), so the class owns it:
 a cache keyed by the class would keep every patched class alive.
@@ -118,7 +121,7 @@ def validate_patch(
             not read, the message naming the node it found; or a validator
             changed a column patch never writes, the message naming it.
     """
-    validator, copies = _validator(model_cls)
+    _, validator, copies, _ = _validators(model_cls)
     validated = model_cls.__new__(model_cls)
     # A copy, so a validator that changes a stored value in place changes the
     # copy, which the comparisons with `stored` then see, never the instance.
@@ -148,6 +151,45 @@ def validate_patch(
                 _refuse_carried(model_cls, name, "after", sent)
                 changed[name] = value
     return changed
+
+
+def validate_update(model_cls: type[Model], sent: Mapping[str, Any]) -> dict[str, Any]:
+    """Return each value a query's `update()` sets, validated as an assignment by its field.
+
+    Each sent field is validated once, in the model's field order, as the
+    constructor validates it: its type, its constraints, its type-level
+    validators and the model's `@field_validator`s for it. A field
+    validator's `info.data` holds only the sent fields validated before
+    it. An update has no row, so the model's `@model_validator`s and
+    `model_post_init` do not run; `patch()` is the update that runs them.
+
+    Args:
+        model_cls: The model whose rows the query updates.
+        sent: The new value of each column the update sets, by field name.
+
+    Returns:
+        Each sent field's validated value, by field name in field order.
+
+    Raises:
+        ValidationError: A field refuses its value, a frozen field among
+            them (`frozen_field`); every refused field is named, with its
+            own error and the value given as its input.
+        TypeError: The model's core schema has a layout this module does
+            not read, the message naming the node it found.
+    """
+    fields, _, _, order = _validators(model_cls)
+    row: dict[str, Any] = {}
+    refusals: list[ValidationError] = []
+    for name in order:
+        if name not in sent:
+            continue
+        try:
+            row, _, _ = fields.validate_assignment(row, name, sent[name])
+        except ValidationError as refused:
+            refusals.append(refused)
+    if refusals:
+        raise _rebuilt(model_cls.__name__, refusals, sent)
+    return {name: row[name] for name in order if name in sent}
 
 
 def never_written(model_cls: type[Model], name: str) -> str | None:
@@ -490,34 +532,42 @@ def _same(value: Any, stored: Any) -> bool:
         return False
 
 
-def _validator(model_cls: type[Model]) -> tuple[SchemaValidator, bool]:
-    """The model's patch validator and whether it copies the stored row, built again when the model's schema is."""
+def _validators(
+    model_cls: type[Model],
+) -> tuple[SchemaValidator, SchemaValidator, bool, list[str]]:
+    """The model's fields validator, its patch validator, whether that copies the stored row, and the field order.
+
+    Built again when the model's schema is.
+    """
     schema = model_cls.__pydantic_core_schema__
     # The class's own attribute: a subclass builds its own.
     cached = model_cls.__dict__.get(_OWN)
     if cached is None or cached[0] is not schema:
         node, definitions, path = fields_schema(model_cls, reader=_READER, fix=_FIX)
+        config = next(n.get("config") for n in path if n["type"] == "model")
+        fields = SchemaValidator(
+            core_schema.definitions_schema(node, definitions) if definitions else node,
+            config,
+        )
+        order = list(node["fields"])
         cached = (
             schema,
-            _build(model_cls, node, definitions, path),
+            fields,
+            _build(model_cls, fields, order, path),
             _copies(model_cls, path),
+            order,
         )
         setattr(model_cls, _OWN, cached)
-    return cached[1], cached[2]
+    return cached[1], cached[2], cached[3], cached[4]
 
 
 def _build(
     model_cls: type[Model],
-    node: Any,
-    definitions: list[Any],
+    fields: SchemaValidator,
+    order: list[str],
     path: list[Any],
 ) -> SchemaValidator:
     config = next(n.get("config") for n in path if n["type"] == "model")
-    fields = SchemaValidator(
-        core_schema.definitions_schema(node, definitions) if definitions else node,
-        config,
-    )
-    order = list(node["fields"])
     title = model_cls.__name__
 
     def assign_sent(data: Any, info: core_schema.ValidationInfo) -> Any:
