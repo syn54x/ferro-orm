@@ -12,6 +12,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 import pytest
+from annotated_types import Ge
 from pydantic import (
     UUID1,
     UUID3,
@@ -349,6 +350,32 @@ async def test_a_uuid_foreign_key_to_a_uuid_version_key_loads_and_saves(db_url):
         async with ferro.engines.session():
             child = await child_model.get(1)
         assert (type(child.parent_id), child.parent_id) == (UUID, parent.id)
+
+
+def test_text_or_a_uuid_version_is_refused_naming_the_alias_as_written():
+    with pytest.raises(TypeError) as refusal:
+
+        class CtRef(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            ref: str | UUID4
+
+    assert str(refusal.value) == (
+        "CtRef.ref is declared str | UUID4, and str and UUID4 are stored as "
+        "different column types. Declare the column as one of them, or as a "
+        "type stored as JSON (a Pydantic model, a list or a dict)."
+    )
+
+
+def test_an_unnamed_annotated_member_is_named_by_the_type_it_stores():
+    with pytest.raises(TypeError) as refusal:
+
+        class CtCount(Model):
+            id: int | None = Field(default=None, primary_key=True)
+            count: str | Annotated[int, Ge(0)]
+
+    assert str(refusal.value).startswith(
+        "CtCount.count is declared str | int, and str and int are stored as "
+    )
 
 
 @pytest.mark.asyncio

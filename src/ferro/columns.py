@@ -8,6 +8,7 @@ class-body time (provisional) and replaced during relationship resolution
 
 from __future__ import annotations
 
+import sys
 import types
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -48,6 +49,7 @@ from ._annotation_utils import (
     _strip_optional_union,
 )
 from .base import FerroField, ForwardRelation
+from .fields import annotation_text
 
 __all__ = [
     "ColumnSpec",
@@ -570,18 +572,32 @@ def _stored_members(annotation: Any) -> list[Any]:
     ]
 
 
-def _member_name(member: Any) -> str:
+def _member_name(member: Any, scope: dict[str, Any]) -> str:
+    """``member`` as the model's module writes it.
+
+    An alias such as `UUID4` is an `Annotated` with no name of its own, so it
+    is named by the global of ``scope`` bound to it, or else by the type it
+    stores.
+    """
     if member is type(None):
         return "None"
+    if get_origin(member) is Annotated:
+        bound = (
+            name
+            for name, value in scope.items()
+            if get_origin(value) is Annotated and value == member
+        )
+        return next(bound, None) or annotation_text(member)
     return getattr(member, "__name__", None) or repr(member)
 
 
-def _stored_logical_type(owner: str, annotation: Any) -> str:
+def _stored_logical_type(owner: str, annotation: Any, scope: dict[str, Any]) -> str:
     """Return the logical type of the column that stores ``annotation``.
 
     A union's members are each typed as a column of their own. One stored as
     JSON makes the whole column JSON, whichever member comes first; members
-    stored alike share that type.
+    stored alike share that type. ``scope`` is the globals of the model's
+    module, which a refusal reads to name each member as written.
 
     Raises:
         TypeError: Two members are stored as different column types.
@@ -593,10 +609,12 @@ def _stored_logical_type(owner: str, annotation: Any) -> str:
         return "json"
     other = next((i for i, kind in enumerate(kinds) if kind != kinds[0]), None)
     if other is not None:
-        written = " | ".join(map(_member_name, _union_args(annotation)))
+        written = " | ".join(
+            _member_name(member, scope) for member in _union_args(annotation)
+        )
         raise TypeError(
-            f"{owner} is declared {written}, and {_member_name(members[0])} "
-            f"and {_member_name(members[other])} are stored as different "
+            f"{owner} is declared {written}, and {_member_name(members[0], scope)} "
+            f"and {_member_name(members[other], scope)} are stored as different "
             "column types. Declare the column as one of them, or as a type "
             "stored as JSON (a Pydantic model, a list or a dict)."
         )
@@ -836,7 +854,9 @@ def build_column_specs(model_cls: type[Any]) -> dict[str, ColumnSpec]:
             try:
                 type_prop = _stored_type(stored_annotation)
                 logical_type = _stored_logical_type(
-                    f"{model_cls.__name__}.{field_name}", stored_annotation
+                    f"{model_cls.__name__}.{field_name}",
+                    stored_annotation,
+                    getattr(sys.modules.get(model_cls.__module__), "__dict__", {}),
                 )
             except PydanticUserError:
                 pass  # a class Pydantic has no schema for
