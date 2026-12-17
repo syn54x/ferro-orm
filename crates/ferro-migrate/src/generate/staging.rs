@@ -222,7 +222,7 @@ pub(super) fn index_step(
     }
     Ok(GeneratedStep {
         ordinal: 0,
-        name: name.to_string(),
+        name: super::ascii_step_name(name),
         kind: StepKind::Ddl,
         renderings,
         data: None,

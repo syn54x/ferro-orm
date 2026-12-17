@@ -6,7 +6,7 @@ import json
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import UnionType
 from typing import Annotated, Any, ForwardRef, Union, get_args, get_origin
@@ -35,6 +35,7 @@ from ..ir.compiler import (
     _column_ir_from_spec,
     compile_model_schema_ir,
     register_model_with_ir,
+    shared_foreign_key_name,
 )
 from ..query import Relation
 from ..query.nodes import _snake
@@ -759,17 +760,53 @@ def _tables_taken(owner: Any, field_name: str) -> set[str]:
     return taken
 
 
-def _free_table_name(name: str, taken: set[str]) -> str:
-    """``name`` as a table name ``taken`` does not hold, the way `_free_name`
-    picks a field name: cut to 63 characters, then ``_2``, ``_3`` and on
-    until it is free. ``name`` joins identifiers, so only its length can be
-    wrong."""
-    free, number = name[:63], 1
-    while free in taken:
-        number += 1
-        suffix = f"_{number}"
-        free = name[: 63 - len(suffix)] + suffix
-    return free
+def _free_table_name(
+    name: str, taken: set[str], keys: Sequence[tuple[str, str]]
+) -> str:
+    """``name`` as a join table name ``taken`` does not hold and whose ``keys``
+    derive distinct names.
+
+    Cut to 63 characters, then ``_2``, ``_3`` and on until it is free, the way
+    `_free_name` picks a field name; then one character shorter at a time
+    until `shared_foreign_key_name`, the check the schema compile runs, finds
+    no name the keys share. ``name`` joins identifiers, so only its length can
+    be wrong. Two key tables whose names agree past the cut leave no join
+    table name that works; the longest free one is returned, and the schema
+    compile refuses it naming the table rename that fixes it.
+
+    Args:
+        name: The join table name wanted.
+        taken: The table names other declarations hold.
+        keys: Each join key's column and the table it points at.
+    """
+    longest = None
+    for limit in range(63, 0, -1):
+        free, number = name[:limit], 1
+        while free in taken:
+            number += 1
+            suffix = f"_{number}"
+            free = name[: limit - len(suffix)] + suffix
+        longest = longest or free
+        if shared_foreign_key_name(free, keys) is None:
+            return free
+    return longest or name[:63]
+
+
+def _join_keys(source_table: str, target_table: str) -> list[tuple[str, str]]:
+    """A join table's two key columns, each with the table it points at."""
+    return [(_join_column(table), table) for table in (source_table, target_table)]
+
+
+def _table_named(target: Any) -> str:
+    """The table of the model ``target`` names: a class's own, a registered
+    model's of that name, or the default table of that name."""
+    if isinstance(target, type):
+        return target.__ferro_table__
+    name = _foreign_key_name(target)
+    for model in REGISTRY.models().values():
+        if model.__name__ == name:
+            return model.__ferro_table__
+    return name.lower()
 
 
 def _many_to_many_line(
@@ -872,9 +909,12 @@ def many_to_many_refusal(
     """
     model = owner.__name__
     taken = _tables_taken(owner, field_name)
-    through = _free_table_name(relation.through, taken)
+    table = owner.__ferro_table__
     if model in targets:
-        column = _join_column(owner.__ferro_table__)
+        column = _join_column(table)
+        through = _free_table_name(
+            relation.through, taken, [(column, table), (f"other_{column}", table)]
+        )
         join_model = model + "".join(
             part.capitalize() for part in field_name.split("_")
         )
@@ -908,6 +948,9 @@ def many_to_many_refusal(
         )
     ways = []
     for target in targets:
+        through = _free_table_name(
+            relation.through, taken, _join_keys(table, _table_named(target))
+        )
         line = _many_to_many_line(field_name, target, relation, through=through)
         way = [Edit(model, field_name, "replace", (line,))]
         claimed = taken | {through}
@@ -915,7 +958,9 @@ def many_to_many_refusal(
             if other.__name__ == target or other.__name__ not in targets:
                 continue
             own = _free_table_name(
-                default_join_table(other.__ferro_table__, reader), claimed
+                default_join_table(other.__ferro_table__, reader),
+                claimed,
+                _join_keys(other.__ferro_table__, table),
             )
             claimed.add(own)
             line = _many_to_many_line(
@@ -1941,7 +1986,11 @@ def inherited_relation_refusal(
         elif isinstance(relation, ManyToManyRelation):
             through = relation.through
             if from_model or through in taken:
-                through = _free_table_name(default_join_table(table, field), taken)
+                through = _free_table_name(
+                    default_join_table(table, field),
+                    taken,
+                    _join_keys(table, _table_named(relation.to)),
+                )
             taken.add(through)
             own = ManyToManyRelation(through, relation.reverse_index, _bound=bound)
             line = _many_to_many_line(field, target, own)
@@ -2205,6 +2254,7 @@ def _refuse_taken_join_table(
     through = _free_table_name(
         default_join_table(source_model.__ferro_table__, field_name),
         _tables_taken(source_model, field_name) | {join_table},
+        _join_keys(source_model.__ferro_table__, target_model.__ferro_table__),
     )
     line = _many_to_many_line(
         field_name, target_model.__name__, relation, through=through

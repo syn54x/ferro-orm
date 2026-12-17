@@ -196,6 +196,11 @@ CASES: tuple[Case, ...] = (
         indexes.JOINED,
         indexes.REJOINED,
     ),
+    Case(
+        "A11-add-an-index-under-a-multi-byte-name",
+        indexes.measurements(indexed=False),
+        indexes.measurements(indexed=True),
+    ),
     # -- B: whole models ----------------------------------------------------------
     Case(
         "B1-new-model-with-a-new-type",

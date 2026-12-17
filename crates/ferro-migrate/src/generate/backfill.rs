@@ -509,7 +509,7 @@ pub fn hand_data_step(
     }
     Ok(GeneratedStep {
         ordinal: 0,
-        name: format!("backfill_{}", model_name.to_lowercase()),
+        name: super::ascii_step_name(&format!("backfill_{}", model_name.to_lowercase())),
         kind: StepKind::Data,
         renderings: BTreeMap::new(),
         data: None,
@@ -681,7 +681,7 @@ pub fn data_steps(
             let kind = if guard { "guard" } else { "backfill" };
             GeneratedStep {
                 ordinal: 0,
-                name: format!("{kind}_{}", model.to_lowercase()),
+                name: super::ascii_step_name(&format!("{kind}_{}", model.to_lowercase())),
                 kind: StepKind::Data,
                 renderings: BTreeMap::new(),
                 data: Some(DataStep {

@@ -619,6 +619,24 @@ fn render_warnings(
     Ok(())
 }
 
+/// The name a step's file carries for a step named after an artifact or a
+/// model: each ASCII letter, digit and `_` kept, every other character
+/// written as `u` and its code point in lowercase hex, at least four digits
+/// (`größe` is `gru00f6u00dfe`). The migrations reader takes ASCII step names
+/// only, so a filesystem that stores names decomposed never hands one back
+/// changed. An ASCII name is unchanged.
+pub(super) fn ascii_step_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_string()
+            } else {
+                format!("u{:04x}", u32::from(c))
+            }
+        })
+        .collect()
+}
+
 /// The short name of a model (`Author` for `myapp.models.Author`).
 fn short_model_name(model_name: &str) -> &str {
     model_name.rsplit('.').next().unwrap_or(model_name)
@@ -2418,6 +2436,59 @@ mod tests {
                 &up,
                 "-- ferro: foreign-keys-off\n-- ferro: data-dependent\n"
             )
+        );
+    }
+
+    #[test]
+    fn a_step_name_keeps_ascii_and_spells_every_other_character_as_its_code_point() {
+        assert_eq!(ascii_step_name("idx_author_email"), "idx_author_email");
+        assert_eq!(
+            ascii_step_name("idx_messung_größen_idx"),
+            "idx_messung_gru00f6u00dfen_idx"
+        );
+        for name in [
+            "idx_author_email",
+            "idx_messung_größen_idx",
+            "backfill_größe",
+        ] {
+            let file = format!("01_{}.up.sqlite.sql", ascii_step_name(name));
+            assert!(crate::step_file_role(&file).is_some(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_index_and_model_name_their_steps_in_ascii() {
+        let field = "größenänderungsüberprüfungsübertragungsfähigkeit";
+        let mut after = with_columns(vec![optional(field, "integer")]);
+        let index = ferro_schema_ir::SchemaIndex {
+            name: "idx_author_größenänderungsüberprüfungsübertragungsfäh_idx".into(),
+            columns: vec![field.into()],
+            unique: false,
+        };
+        after.indexes.push(index);
+        let migration = edit(
+            vec![with_columns(vec![optional(field, "integer")])],
+            vec![after],
+            &BOTH,
+        );
+        let expected = "01_idx_author_gru00f6u00dfenu00e4nderungsu00fcberpru00fcfungsu00fcbertragungsfu00e4h_idx";
+        assert_eq!(step_names(&migration), [expected]);
+        for step in &migration.steps {
+            for dialect in ["postgres", "sqlite"] {
+                let file = format!("{:02}_{}.up.{dialect}.sql", step.ordinal, step.name);
+                assert!(crate::step_file_role(&file).is_some(), "{file}");
+            }
+        }
+        // A required column added to a model named `Größe` is filled by a
+        // backfill step named in ASCII too.
+        let größe = || model("Größe", vec![pk()]);
+        let mut grown = größe();
+        grown.columns.push(column("slug", "string"));
+        let migration = edit(vec![größe()], vec![grown], &BOTH);
+        assert!(
+            step_names(&migration).contains(&"02_backfill_gru00f6u00dfe".to_string()),
+            "{:?}",
+            step_names(&migration)
         );
     }
 
