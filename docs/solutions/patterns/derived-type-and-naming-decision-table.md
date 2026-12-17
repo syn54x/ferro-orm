@@ -188,16 +188,32 @@ removal belongs in a reviewed migration, not auto-migrate.
 ## The artifact-naming table
 
 All builders live in `crates/ferro-ddl-lowering/src/lib.rs` and are exposed to
-Python as `_core._ddl_*`. Guards truncate by **char count** (not bytes) to 63.
+Python as `_core._ddl_*`. Guards cut by **bytes**, as Postgres does, to 63:
+`truncate_identifier_bytes` keeps the first bytes that fit with the suffix and
+never splits a character. For an ASCII name a byte is a character, so the cut
+is the one the old character-counted guard made.
 
-| Artifact             | Format                          | Guard (>63 chars)      |
+| Artifact             | Format                          | Guard (>63 bytes)      |
 | -------------------- | ------------------------------- | ---------------------- |
-| Single-column index  | `idx_<table>_<col>`             | `[:59] + "_idx"` *(FF-B: guard added)* |
-| Composite index      | `idx_<table>_<col1>_<col2>...`  | `[:59] + "_idx"`       |
-| Single-column unique | `uq_<table>_<col>`              | `[:60] + "_uq"`        |
-| Composite unique     | `uq_<table>_<col1>_<col2>...`   | `[:60] + "_uq"`        |
-| Check (`db_check`)   | `ck_<table>_<col>`              | `[:60] + "_ck"`        |
-| Foreign key          | `fk_<table>_<col>_<to_table>`   | `[:60] + "_fk"` *(FF-B: new)* |
+| Single-column index  | `idx_<table>_<col>`             | first 59 bytes + `_idx` |
+| Composite index      | `idx_<table>_<col1>_<col2>...`  | first 59 bytes + `_idx` |
+| Single-column unique | `uq_<table>_<col>`              | first 60 bytes + `_uq`  |
+| Composite unique     | `uq_<table>_<col1>_<col2>...`   | first 60 bytes + `_uq`  |
+| Check (`db_check`, table check) | `ck_<table>_<col>` / `ck_<table>_<suffix>` | first 60 bytes + `_ck` |
+| Foreign key          | `fk_<table>_<col>_<to_table>`   | first 60 bytes + `_fk`  |
+| Row policy           | `rls_<table>_<name>`            | first 59 bytes + `_rls` |
+
+"First n bytes" backs off to the last whole character, so a cut name can be a
+byte or more shorter than 63.
+
+**Two artifacts that derive one name are refused, never made unique**
+(ADR-0078). The IR compiler raises `TypeError` naming both fields, column
+groups or tables, the shared name and the rename that fixes it: two names of
+one family on one table when the schema compiles (class definition, or
+relationship resolution for a join table), and an `idx_` or `uq_` name shared
+by two tables when the model set is assembled, before any DDL, since index
+names are one namespace across the schema on both databases. `fk_` and `ck_`
+names belong to their table and are compared only within it.
 
 **Single-column uniques are standalone named unique indexes** (`CREATE UNIQUE
 INDEX "uq_..."`), not inline column `UNIQUE` and not table-level constraints.

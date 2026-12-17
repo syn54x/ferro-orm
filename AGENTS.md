@@ -83,6 +83,15 @@ For a single model, every emitter must agree on:
    `table_check_constraint_name` (Rust).
    A generated column's SQLite range guard is `_ferro_range_<col>`
    (`sqlite_guard_name`), part of the column and never a `ck_*` check.
+
+   Each name in items 4 to 8 is cut to 63 bytes, as Postgres cuts it, keeping
+   its `_idx`, `_uq`, `_fk` or `_ck` suffix and never splitting a character
+   (`truncate_identifier_bytes`); an ASCII name is cut where the old
+   character-counted guard cut it. Two artifacts that derive one name are
+   refused with `TypeError`, never made unique (ADR-0078): within one table
+   for every family, when the schema compiles (`_refuse_shared_names`), and
+   across tables for `idx_` and `uq_`, which share one namespace, when the
+   model set is assembled (`_refuse_index_names_shared_across_tables`).
 9. **Default values** — server-side defaults must serialize identically.
    One exception (ADR-0034): on SQLite the reconciliation pass adds a
    required column with a literal default as `NOT NULL DEFAULT <literal>`
