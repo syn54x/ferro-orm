@@ -75,26 +75,18 @@ If you are moving from `0.12` or earlier straight past `0.14`, the deprecated AP
 
 ## After 0.33 {#after-033}
 
-### A nested strict field reads back from its stored JSON
-
-Through `0.33`, a nested model with a strict field in a JSON column could not be saved: the write raised `DataError` naming the field (`datetime_type` for a strict `datetime`), and a row holding one could not be fetched. Both now work, because a fetch reads the stored document as JSON, as `model_validate_json` does.
-
-A nested validator that takes `info` now sees `info.mode == "json"` on a fetch, where it saw `"python"`. A validator that branches on `info.mode` to tell a fetch from a constructor call should use `skip_on_load=True` instead; [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) shows it.
-
-## After 0.30 {#after-030}
-
 ### `update()` validates each value by its field
 
-Through this release, a query's `update(**values)` bound each keyword as given, so a value its field refuses was stored: `update(title="x")` past a `min_length=3`, text in an `int` column on SQLite (Postgres refused it at the server), or an encoded field's plain text, whose row then raised on its next fetch. Each keyword, and each literal a recipe returns, is now validated by its field as the constructor validates it. A value the field refuses raises `pydantic.ValidationError` naming the field before any statement is sent, and a value the field converts is stored converted: `update(views="5")` stores `5`. A frozen field is refused, and the model's `@model_validator`s do not run on an update. Where your code passed `update()` a loosely typed value, pass the value the field declares; the error names each field to change.
+Through `0.33`, a query's `update(**values)` bound each keyword as given, so a value its field refuses was stored: `update(title="x")` past a `min_length=3`, text in an `int` column on SQLite (Postgres refused it at the server), or an encoded field's plain text, whose row then raised on its next fetch. Each keyword, and each literal a recipe returns, is now validated by its field as the constructor validates it. A value the field refuses raises `pydantic.ValidationError` naming the field before any statement is sent, and a value the field converts is stored converted: `update(views="5")` stores `5`. A frozen field is refused, and the model's `@model_validator`s do not run on an update. Where your code passed `update()` a loosely typed value, pass the value the field declares; the error names each field to change.
 
-The value is stored as `save()` stores it, so two updates `save()` cannot match are refused with a `DataError` before any statement is sent. A field declared `exclude=True` is one: `save()` stores nothing for it. A serializer that reads a field the update does not set is the other, since an update has no row to read it from. The error names the field and the fix: declare the serializer through ferro with `skip_on_save=True`, or change the row with `patch()`.
+Two kinds of update are refused with a `DataError` before any statement is sent, because `save()` could not store their value either. One sets a field declared `exclude=True`, for which `save()` stores nothing. The other sets a field whose serializer reads a field the update does not set, which an update has no row to read. The error names the field and the fix: declare the serializer through ferro with `skip_on_save=True`, or change the row with `patch()`.
 
 ??? example "Automate this: copy this prompt to your coding agent"
 
     <!-- shows: a prompt to paste into a coding agent -->
     ```text
-    You are helping upgrade a Python codebase to the Ferro ORM release after 0.30.
-    Reference: https://ferro-orm.x54.sh/upgrading/#after-030
+    You are helping upgrade a Python codebase to the Ferro ORM release after 0.33.
+    Reference: https://ferro-orm.x54.sh/upgrading/#after-033
 
     A query's update(**values) used to bind each keyword as given, so a value
     its field refuses was stored. Each keyword, and each literal a recipe
@@ -118,11 +110,20 @@ The value is stored as `save()` stores it, so two updates `save()` cannot match 
     5. Where an update sets a field declared exclude=True, or a field whose
        serializer reads another field the update does not set, list it as
        file:line: update() now refuses it with a DataError. Ask me whether to
-       take exclude=True off, declare the serializer with
-       ferro.field_serializer(..., skip_on_save=True), or use patch().
+       take exclude=True off, declare the serializer through ferro's
+       field_serializer or model_serializer with skip_on_save=True, or use
+       patch().
     6. Run the test suite; a ValidationError or DataError from update() names
        each field still to change.
     ```
+
+### A nested strict field reads back from its stored JSON
+
+Through `0.33`, a nested model with a strict field in a JSON column could not be saved: the write raised `DataError` naming the field (`datetime_type` for a strict `datetime`), and a row holding one could not be fetched. Both now work, because a fetch reads the stored document as JSON, as `model_validate_json` does.
+
+A nested validator that takes `info` now sees `info.mode == "json"` on a fetch, where it saw `"python"`. A validator that branches on `info.mode` to tell a fetch from a constructor call should use `skip_on_load=True` instead; [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) shows it.
+
+## After 0.30 {#after-030}
 
 ### `pk` is the primary-key accessor
 
