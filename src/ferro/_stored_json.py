@@ -1,7 +1,8 @@
 """The stored form of a JSON column: how a document is written and read back.
 
 A nested value is stored under its field names, whatever aliases it declares,
-and read back under field names or aliases. Every writer of a JSON document
+and read back as JSON, the way `model_validate_json` reads it, under field
+names or aliases. Every writer of a JSON document
 calls `stored_json` or `stored_fields`, and every reader `read_stored_json`,
 so the two cannot drift. Imports nothing from `ferro`.
 
@@ -45,14 +46,17 @@ def stored_fields(instance: BaseModel, *, exclude: set[str]) -> dict[str, Any]:
 def read_stored_json(adapter: TypeAdapter[Any]) -> Callable[[Any], Any]:
     """Return the function that validates one stored document with `adapter`.
 
-    A document is read under field names, the form every writer stores, and
+    The document is read as JSON, as `model_validate_json` reads it, so a
+    strict field accepts the text it was stored as. It is read under field names, the form every writer stores, and
     under aliases, the form rows written before held. It is the one place
     that passes the load marker.
     """
-    validate = adapter.validate_python
+    validate = adapter.validate_json
 
     def read(document: Any) -> Any:
-        return validate(document, by_alias=True, by_name=True, context=LOADING)
+        return validate(
+            to_json(document), by_alias=True, by_name=True, context=LOADING
+        )
 
     return read
 

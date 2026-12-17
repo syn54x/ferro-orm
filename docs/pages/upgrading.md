@@ -47,6 +47,7 @@ Sections run newest first. From version X, read every section for a release newe
 
 | You are on | Moving to | Read |
 | --- | --- | --- |
+| `0.33.x` | The release after `0.33` | [After 0.33](#after-033) |
 | `0.30.x` | The release after `0.30` | [After 0.30](#after-030) |
 | `0.29.x` | The release after `0.29` | [After 0.29](#after-029) |
 | `0.28.x` | `0.29` | [Upgrading to 0.29](#after-028) |
@@ -71,6 +72,14 @@ uv run pytest -W error::DeprecationWarning
 The run catches every change a release announced with a `DeprecationWarning`. It does not catch the silent behaviour changes in `0.14` (`create()` and `save()` stop upserting, and `limit()` or `offset()` on a mutation raise), the `NULL` ordering change in `0.21`, or the Postgres timeouts of `0.22`: those emit no warning, so read their sections.
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
+
+## After 0.33 {#after-033}
+
+### A nested strict field reads back from its stored JSON
+
+Through `0.33`, a nested model with a strict field in a JSON column could not be saved: the write raised `DataError` naming the field (`datetime_type` for a strict `datetime`), and a row holding one could not be fetched. Both now work, because a fetch reads the stored document as JSON, as `model_validate_json` does.
+
+A nested validator that takes `info` now sees `info.mode == "json"` on a fetch, where it saw `"python"`. A validator that branches on `info.mode` to tell a fetch from a constructor call should use `skip_on_load=True` instead; [Validators on a nested model](guide/models-and-fields.md#validators-on-a-nested-model) shows it.
 
 ## After 0.30 {#after-030}
 
