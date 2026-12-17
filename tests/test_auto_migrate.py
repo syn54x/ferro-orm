@@ -4902,3 +4902,52 @@ async def test_destructive_reads_a_bare_keyword_named_column_in_a_hand_written_c
         assert schema_steps(report) == [
             ("gadget", f'ALTER TABLE "gadget" DROP COLUMN "{column}"')
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_only
+@pytest.mark.parametrize(
+    ("source", "literal", "stored"),
+    [
+        ("integer", "5", "5"),
+        ("bigint", "5", "5"),
+        ("double precision", "2.5", "2.5"),
+        ("numeric", "2.5", "2.5"),
+        ("boolean", "true", "true"),
+        ("date", "'2026-01-02'", '"2026-01-02"'),
+        (
+            "uuid",
+            "'00000000-0000-0000-0000-000000000001'",
+            '"00000000-0000-0000-0000-000000000001"',
+        ),
+    ],
+)
+async def test_pg_scalar_column_declared_as_json_converts_in_place(
+    source, literal, stored, db_url, postgres_base_url, db_schema_name, clean_registry
+):
+    """Postgres has no cast from a scalar to `jsonb`; the pass converts with
+    `to_jsonb` and every row keeps its value. (#1083)"""
+    import psycopg
+
+    class Pz1083(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        pet: dict | int | None = None
+
+    with psycopg.connect(postgres_base_url, autocommit=True) as conn:
+        conn.execute(f'SET search_path TO "{db_schema_name}"')
+        conn.execute(f'CREATE TABLE "pz1083" ("id" serial PRIMARY KEY, "pet" {source})')
+        conn.execute(f'INSERT INTO "pz1083" ("pet") VALUES ({literal})')
+
+    report = await auto_migrate(db_url, updates=True)
+
+    assert schema_steps(report) == [
+        (
+            "pz1083",
+            'ALTER TABLE "pz1083" ALTER COLUMN "pet" TYPE jsonb USING to_jsonb("pet")',
+        )
+    ]
+    with psycopg.connect(postgres_base_url, autocommit=True) as conn:
+        row = conn.execute(
+            f'SELECT "pet"::text FROM "{db_schema_name}"."pz1083"'
+        ).fetchone()
+    assert row == (stored,)

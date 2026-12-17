@@ -3834,6 +3834,23 @@ pub fn pg_alter_type_target(canonical: CanonicalType) -> String {
     }
 }
 
+/// The expression after `USING` in a Postgres `ALTER COLUMN ... TYPE`.
+///
+/// Postgres has no cast to `json` or `jsonb` from a number, boolean, date or
+/// UUID, so those sources convert with `to_jsonb` / `to_json`, which store
+/// each value as JSON. A text source (or a live type Ferro cannot read, `old`
+/// is `None`) keeps the cast, which reads the stored text as JSON.
+pub fn pg_alter_type_using(column: &str, old: Option<CanonicalType>, new: CanonicalType) -> String {
+    use CanonicalType::*;
+    let col = quote_ident(column);
+    let reads_text = matches!(old, None | Some(Text | Varchar(_) | Char(_) | Json | Jsonb));
+    match new {
+        Jsonb if !reads_text => format!("to_jsonb({col})"),
+        Json if !reads_text => format!("to_json({col})"),
+        _ => format!("{col}::{}", pg_alter_type_target(new)),
+    }
+}
+
 /// A `timestamp` ⇄ `timestamptz` change. Casting between them silently
 /// reinterprets stored values under the session `TimeZone`, so auto-migrate
 /// refuses it on Postgres (warn + skip) instead of executing it. `DateTime`
@@ -4821,6 +4838,29 @@ impl std::error::Error for HintError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alter_type_using_converts_a_scalar_to_json_and_casts_the_rest() {
+        use CanonicalType::*;
+        let cases = [
+            (Some(Integer), Jsonb, "to_jsonb(\"pet\")"),
+            (Some(Integer), Json, "to_json(\"pet\")"),
+            (Some(Boolean), Jsonb, "to_jsonb(\"pet\")"),
+            (Some(Varchar(None)), Jsonb, "\"pet\"::jsonb"),
+            (Some(Text), Jsonb, "\"pet\"::jsonb"),
+            (Some(Char(5)), Jsonb, "\"pet\"::jsonb"),
+            (Some(Json), Jsonb, "\"pet\"::jsonb"),
+            (None, Jsonb, "\"pet\"::jsonb"),
+            (Some(Integer), BigInt, "\"pet\"::bigint"),
+        ];
+        for (old, new, want) in cases {
+            assert_eq!(
+                pg_alter_type_using("pet", old, new),
+                want,
+                "{old:?} -> {new:?}"
+            );
+        }
+    }
 
     // A plain check (no `compare`) renders the same on both dialects and
     // over any columns, so the plain-check tests below call these shims; the
