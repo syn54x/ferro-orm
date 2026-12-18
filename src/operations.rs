@@ -4143,7 +4143,7 @@ pub fn fetch_filtered<'py>(
             // [DEBUG-1221] idea e: hand the decoded rows to the event loop thread.
             static ON_LOOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if record_cls_py.is_none()
-                && *ON_LOOP.get_or_init(|| std::env::var_os("FERRO_1221_LOOP").is_some())
+                && *ON_LOOP.get_or_init(|| std::env::var("FERRO_1221_LOOP").map_or(true, |v| v != "0"))
             {
                 let pending = PendingRows {
                     inner: std::sync::Mutex::new(Some(PendingInner {
