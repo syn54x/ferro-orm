@@ -51,6 +51,10 @@ pub struct FieldConverter<'py> {
 pub struct FieldConverters<'py> {
     by_field: HashMap<String, FieldConverter<'py>>,
     order: HashMap<String, usize>,
+    /// Whether the class sets `__pydantic_post_init__` (a private attribute
+    /// or an overridden `model_post_init`), read once per fetch so a model
+    /// without one pays nothing per row.
+    post_init: bool,
 }
 
 impl FieldConverters<'_> {
@@ -62,6 +66,17 @@ impl FieldConverters<'_> {
     /// `model_fields` keeps its place after the declared ones.
     fn sort_in_declaration_order(&self, fields: &mut [(String, RustValue)]) {
         fields.sort_by_key(|(col, _)| self.order.get(col).copied().unwrap_or(usize::MAX));
+    }
+
+    /// Run `model_post_init(None)` on a complete instance, as Pydantic's
+    /// `__init__` and `model_construct` do: it fills each private attribute's
+    /// default (while `__pydantic_private__` is `None`) and runs the model's
+    /// own hook. An exception the hook raises fails the fetch.
+    fn run_post_init(&self, py: Python<'_>, instance: &Bound<'_, PyAny>) -> PyResult<()> {
+        if self.post_init {
+            instance.call_method1(pyo3::intern!(py, "model_post_init"), (py.None(),))?;
+        }
+        Ok(())
     }
 }
 
@@ -82,7 +97,8 @@ impl std::ops::DerefMut for FieldConverters<'_> {
 ///
 /// Built once per fetch (not per row) from `cls._hydration_converters`
 /// (field → `(kind, convert)`), which the metaclass populates from the
-/// column specs, and from `cls.model_fields` for the field order. The model class itself is the registry holding the
+/// column specs, from `cls.model_fields` for the field order and from
+/// `cls.__pydantic_post_init__` for the post-init hook. The model class itself is the registry holding the
 /// converters (FF-C C4), so no Python object ever enters static Rust state.
 ///
 /// # Errors
@@ -111,6 +127,9 @@ pub fn field_converters_for<'py>(
     {
         out.order.insert(name?.extract::<String>()?, position);
     }
+    out.post_init = cls
+        .getattr(pyo3::intern!(py, "__pydantic_post_init__"))?
+        .is_truthy()?;
     Ok(out)
 }
 
@@ -162,8 +181,9 @@ fn init_handled_slots<'py>(
 /// Hydrate a model instance from pre-decoded column values.
 ///
 /// Allocates via `cls.__new__(cls)`, writes fields into `__dict__`, sets
-/// `__ferro_connection_name` and the `__ferro_persisted` marker, and
-/// initializes Pydantic tracking slots.
+/// `__ferro_connection_name` and the `__ferro_persisted` marker,
+/// initializes Pydantic tracking slots, then runs `model_post_init(None)`
+/// when the class sets `__pydantic_post_init__`, as `model_construct` does.
 ///
 /// # Arguments
 /// * `py` — Active Python interpreter token.
@@ -200,6 +220,7 @@ pub fn hydrate_model_instance<'py>(
     apply_decoded_fields(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
 
     finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
+    converters.run_post_init(py, &instance)?;
     Ok(instance)
 }
 
@@ -247,7 +268,10 @@ pub struct UnloadedOrigin<'a> {
 ///
 /// Built as every hydrated instance is (`cls.__new__`, the key written into
 /// `__dict__`, the Pydantic slots set, the connection and persisted markers,
-/// since the key vouches for the row) plus [`UNLOADED_MARKER`].
+/// since the key vouches for the row) plus [`UNLOADED_MARKER`]. It holds
+/// each private attribute's default but never runs the model's own
+/// `model_post_init`, which would read a column it does not hold; filling
+/// it runs the hook ([`refresh_model_instance`]).
 ///
 /// # Errors
 /// `PyRuntimeError` when `cls` declares no primary key; any `PyErr` from
@@ -277,8 +301,28 @@ pub fn hydrate_unloaded_instance<'py>(
     dict.set_item(&pk_name, pk)?;
     fields_set.add(&pk_name)?;
     finish_persisted_instance(py, cls, &instance, dict, &fields_set, connection_name)?;
+    init_private_defaults(py, cls, &instance)?;
     mark_unloaded(py, &instance, origin)?;
     Ok(instance)
+}
+
+/// Give `instance` each private attribute's default through Pydantic's own
+/// `init_private_attributes`, and nothing else. A class with no private
+/// attribute keeps `__pydantic_private__ = None`, as a constructed one does.
+fn init_private_defaults<'py>(
+    py: Python<'py>,
+    cls: &Bound<'py, PyAny>,
+    instance: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    if cls
+        .getattr(pyo3::intern!(py, "__private_attributes__"))?
+        .is_truthy()?
+    {
+        py.import(pyo3::intern!(py, "pydantic._internal._model_construction"))?
+            .getattr(pyo3::intern!(py, "init_private_attributes"))?
+            .call1((instance, py.None()))?;
+    }
+    Ok(())
 }
 
 /// Whether `instance` is unloaded (carries [`UNLOADED_MARKER`]).
@@ -624,9 +668,12 @@ fn apply_decoded_fields<'py>(
 ///
 /// Overwrites every decoded field and resets `__pydantic_fields_set__` to
 /// match a fresh hydration; an unloaded instance is filled through
-/// [`fill_unloaded`]. Ferro markers (`__ferro_connection_name`,
-/// `__ferro_persisted`) and pydantic extra/private slots are already present
-/// on the instance and are left untouched.
+/// [`fill_unloaded`] and then runs `model_post_init(None)` once, when its
+/// class sets `__pydantic_post_init__`. Ferro markers
+/// (`__ferro_connection_name`, `__ferro_persisted`) and pydantic
+/// extra/private slots are already present on the instance and are left
+/// untouched, so a complete instance keeps its private state and runs
+/// nothing.
 ///
 /// # Precondition
 /// `fields` must be a FULL row decode — every persisted column, not a
@@ -649,13 +696,17 @@ pub fn refresh_model_instance<'py>(
     let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
     let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
     let fields_set = pyo3::types::PySet::empty(py)?;
-    if dict.contains(UNLOADED_MARKER)? {
+    let was_unloaded = dict.contains(UNLOADED_MARKER)?;
+    if was_unloaded {
         fill_unloaded(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
     } else {
         apply_decoded_fields(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
     }
     instance.setattr(pyo3::intern!(py, "__pydantic_fields_set__"), fields_set)?;
     prune_stale_loaded_relations(py, cls, dict)?;
+    if was_unloaded {
+        converters.run_post_init(py, instance)?;
+    }
     Ok(())
 }
 

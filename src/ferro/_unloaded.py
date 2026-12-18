@@ -75,10 +75,13 @@ def fill(instance: Any, fetched: Any) -> None:
     `instance.__dict__` comes out as a fresh hydration lays it out: the
     declared fields in declaration order, then the connection and persisted
     markers, then what else it cached (its loaded relations). An unloaded
-    instance is complete afterwards. The hydrator fills an instance the
+    instance is complete afterwards and runs `model_post_init(None)` once,
+    when its class sets one, keeping the private defaults it already holds;
+    a complete instance runs nothing. The hydrator fills an instance the
     session holds the same way.
     """
     state = instance.__dict__
+    was_unloaded = MARKER in state
     kept = {
         name: value
         for name, value in state.items()
@@ -90,3 +93,5 @@ def fill(instance: Any, fetched: Any) -> None:
     object.__setattr__(
         instance, "__pydantic_fields_set__", set(fetched.__pydantic_fields_set__)
     )
+    if was_unloaded and type(instance).__pydantic_post_init__:
+        instance.model_post_init(None)

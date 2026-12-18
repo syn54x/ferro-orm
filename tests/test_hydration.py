@@ -413,13 +413,16 @@ async def test_a_fetch_runs_model_post_init_once_per_new_instance(db_url):
     ran.clear()
 
     async with ferro.engines.session():
-        await HookedPin.select().include(lambda pin: pin.note).all()
+        # Held in names: the identity map holds an instance only while
+        # something else does.
+        pins = await HookedPin.select().include(lambda pin: pin.note).all()
         assert ran == ["x"]
-        await HookedNote.select().order_by(lambda note: note.id).all()
-        await HookedNote.select().order_by(lambda note: note.id).all()
-        await HookedNote.get(1)
+        notes = await HookedNote.select().order_by(lambda note: note.id).all()
+        again = await HookedNote.select().order_by(lambda note: note.id).all()
+        by_get = await HookedNote.get(1)
 
     assert ran == ["x", "y"]
+    assert pins[0].note is notes[0] is again[0] is by_get
 
 
 @pytest.mark.asyncio
