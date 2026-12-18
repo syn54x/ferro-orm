@@ -219,6 +219,8 @@ pub struct RowPlan<'py> {
     order: Vec<usize>,
     names: Vec<Bound<'py, pyo3::types::PyString>>,
     convert: Vec<Option<(String, Bound<'py, PyAny>)>>,
+    /// [DEBUG-1221] idea d: an enum column's value-to-member map.
+    members: Vec<Option<Bound<'py, pyo3::types::PyDict>>>,
 }
 
 impl<'py> RowPlan<'py> {
@@ -226,11 +228,21 @@ impl<'py> RowPlan<'py> {
         let mut order: Vec<usize> = (0..first.len()).collect();
         order.sort_by_key(|&i| converters.order.get(&first[i].0).copied().unwrap_or(usize::MAX));
         let names = first.iter().map(|(c, _)| pyo3::types::PyString::new(py, c)).collect();
-        let convert = first
+        let convert: Vec<Option<(String, Bound<'py, PyAny>)>> = first
             .iter()
             .map(|(c, _)| converters.get(c).map(|f| (f.kind.clone(), f.convert.clone())))
             .collect();
-        Self { order, names, convert }
+        let members = convert
+            .iter()
+            .map(|c: &Option<(String, Bound<'py, PyAny>)>| match c {
+                Some((kind, cls)) if kind == "enum" => cls
+                    .getattr("_value2member_map_")
+                    .ok()
+                    .and_then(|m| m.cast_into::<pyo3::types::PyDict>().ok()),
+                _ => None,
+            })
+            .collect();
+        Self { order, names, convert, members }
     }
 }
 
@@ -249,7 +261,14 @@ pub fn hydrate_model_instance_planned<'py>(
     for &i in &plan.order {
         let val = std::mem::replace(&mut fields[i].1, RustValue::None);
         let mut py_val = val.into_py_any(py)?;
-        if let Some((kind, convert)) = &plan.convert[i]
+        // [DEBUG-1221] idea d: a known member is a dict hit; anything else calls the class.
+        let member = match &plan.members[i] {
+            Some(map) if !py_val.is_none() => map.get_item(&py_val).ok().flatten(),
+            _ => None,
+        };
+        if let Some(member) = member {
+            py_val = member;
+        } else if let Some((kind, convert)) = &plan.convert[i]
             && !py_val.is_none()
         {
             py_val = convert.call1((py_val,)).map_err(|err| {
