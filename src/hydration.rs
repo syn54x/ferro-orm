@@ -243,8 +243,8 @@ pub fn hydrate_model_instance_planned<'py>(
     plan: &RowPlan<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let instance = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
-    let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
-    let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+    // [DEBUG-1221] idea c: a fresh dict, assigned once below, as pydantic-core does.
+    let dict = &pyo3::types::PyDict::new(py);
     let fields_set = pyo3::types::PySet::empty(py)?;
     for &i in &plan.order {
         let val = std::mem::replace(&mut fields[i].1, RustValue::None);
@@ -267,6 +267,7 @@ pub fn hydrate_model_instance_planned<'py>(
         fields_set.add(&plan.names[i])?;
     }
     finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
+    generic_setattr(&instance, pyo3::intern!(py, "__dict__"), dict.as_any())?; // [DEBUG-1221] idea c
     Ok(instance)
 }
 
