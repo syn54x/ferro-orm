@@ -1058,5 +1058,25 @@ async def test_filling_an_unloaded_instance_runs_model_post_init_once(
 
         await fill(m, note)
 
-        assert [ran for ran in m.ran if ran is note] == [note]
+        # Every run counts: a fill builds no other instance that runs the hook.
+        assert len(m.ran) == 1 and m.ran[0] is note
         assert note.__pydantic_private__ == {"_cache": {"body": "x"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_map", [True, False], ids=["identity-map", "no-map"])
+async def test_refreshing_a_complete_instance_runs_no_hook_and_keeps_private_state(
+    db_url, identity_map
+):
+    m = await _seed_hooked(db_url, identity_map=identity_map)
+    async with engines.session():
+        note = await m.Note.get(1)
+        note._cache["seen"] = True
+        m.ran.clear()
+        await m.Note.where(lambda note: note.id == 1).update(body="y")
+
+        await note.refresh()
+
+        assert note.body == "y"
+        assert m.ran == []
+        assert note.__pydantic_private__ == {"_cache": {"body": "x", "seen": True}}
