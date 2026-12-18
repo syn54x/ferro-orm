@@ -1024,6 +1024,25 @@ fn cached_callable<'py>(
         .bind(py))
 }
 
+static SAFE_UUID_UNKNOWN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// [DEBUG-1221] P3: `uuid.UUID` from its 128-bit value, as pydantic-core
+/// builds one, without the Python `__init__` text parse.
+fn uuid_to_py<'py>(py: Python<'py>, s: &str) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::IntoPyObjectExt;
+    let Ok(u) = uuid::Uuid::parse_str(s) else {
+        return cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?.call1((s,));
+    };
+    let cls = cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?;
+    let obj = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
+    let int = u.as_u128().into_bound_py_any(py)?;
+    let unknown = cached_callable(py, &SAFE_UUID_UNKNOWN, "uuid", &["SafeUUID", "unknown"])?;
+    for (name, val) in [(pyo3::intern!(py, "int"), &int), (pyo3::intern!(py, "is_safe"), unknown)] {
+        let rc = unsafe { pyo3::ffi::PyObject_GenericSetAttr(obj.as_ptr(), name.as_ptr(), val.as_ptr()) };
+        if rc != 0 { return Err(PyErr::fetch(py)); }
+    }
+    Ok(obj)
+}
+
 /// [DEBUG-1221] P2: build the Python value from the parsed JSON directly.
 /// shortcut: numbers past i64/u64 and float rounding not matched to json.loads yet.
 fn json_to_py<'py>(py: Python<'py>, v: serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
@@ -1087,7 +1106,7 @@ impl RustValue {
                 let bytes = pyo3::types::PyBytes::new(py, &b);
                 Ok(bytes.into_any())
             }
-            RustValue::Uuid(s) => cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?.call1((s,)),
+            RustValue::Uuid(s) => uuid_to_py(py, &s), // [DEBUG-1221] P3
             RustValue::Decimal(s) => {
                 cached_callable(py, &DECIMAL_CLASS, "decimal", &["Decimal"])?.call1((s,))
             }
