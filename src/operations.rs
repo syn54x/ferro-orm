@@ -4213,7 +4213,7 @@ pub fn fetch_filtered<'py>(
                 let converters = crate::hydration::field_converters_for(py, cls)?;
                 let row_plan = parsed_data
                     .first()
-                    .map(|(_, first)| crate::hydration::RowPlan::new(py, first, &converters));
+                    .map(|(_, first)| crate::hydration::RowPlan::new(py, cls, first, &converters));
 
                 for (row_pk_val, fields) in parsed_data {
                     let instance = materialize_model_row(
@@ -4278,7 +4278,7 @@ impl PendingRows {
         let row_plan = inner
             .rows
             .first()
-            .map(|(_, first)| crate::hydration::RowPlan::new(py, first, &converters));
+            .map(|(_, first)| crate::hydration::RowPlan::new(py, cls, first, &converters));
         for (row_pk_val, fields) in inner.rows {
             let instance = materialize_model_row(
                 py,

@@ -210,7 +210,24 @@ pub fn hydrate_model_instance<'py>(
     apply_decoded_fields(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
 
     finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
+    if needs_post_init(cls) {
+        run_post_init(py, &instance)?; // [DEBUG-1221] idea f
+    }
     Ok(instance)
+}
+
+/// [DEBUG-1221] idea f (#1222): Pydantic sets `__pydantic_post_init__` when a
+/// model has private attributes or overrides `model_post_init`.
+fn needs_post_init(cls: &Bound<'_, PyAny>) -> bool {
+    cls.getattr(pyo3::intern!(cls.py(), "__pydantic_post_init__"))
+        .map(|v| v.is_truthy().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// [DEBUG-1221] idea f: what `model_construct` does after writing the slots.
+fn run_post_init<'py>(py: Python<'py>, instance: &Bound<'py, PyAny>) -> PyResult<()> {
+    instance.call_method1(pyo3::intern!(py, "model_post_init"), (py.None(),))?;
+    Ok(())
 }
 
 /// [DEBUG-1221] idea b: each column's Python name, converter and declaration
@@ -221,10 +238,13 @@ pub struct RowPlan<'py> {
     convert: Vec<Option<(String, Bound<'py, PyAny>)>>,
     /// [DEBUG-1221] idea d: an enum column's value-to-member map.
     members: Vec<Option<Bound<'py, pyo3::types::PyDict>>>,
+    /// [DEBUG-1221] idea f (#1222): the class has private attributes or a `model_post_init`.
+    post_init: bool,
 }
 
 impl<'py> RowPlan<'py> {
-    pub fn new(py: Python<'py>, first: &[(String, RustValue)], converters: &FieldConverters<'py>) -> Self {
+    pub fn new(py: Python<'py>, cls: &Bound<'py, PyAny>, first: &[(String, RustValue)], converters: &FieldConverters<'py>) -> Self {
+        let post_init = needs_post_init(cls);
         let mut order: Vec<usize> = (0..first.len()).collect();
         order.sort_by_key(|&i| converters.order.get(&first[i].0).copied().unwrap_or(usize::MAX));
         let names = first.iter().map(|(c, _)| pyo3::types::PyString::new(py, c)).collect();
@@ -242,7 +262,7 @@ impl<'py> RowPlan<'py> {
                 _ => None,
             })
             .collect();
-        Self { order, names, convert, members }
+        Self { order, names, convert, members, post_init }
     }
 }
 
@@ -287,6 +307,9 @@ pub fn hydrate_model_instance_planned<'py>(
     }
     finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
     generic_setattr(&instance, pyo3::intern!(py, "__dict__"), dict.as_any())?; // [DEBUG-1221] idea c
+    if plan.post_init {
+        run_post_init(py, &instance)?; // [DEBUG-1221] idea f
+    }
     Ok(instance)
 }
 
