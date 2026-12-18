@@ -334,18 +334,22 @@ pub fn json_value_to_sea_value(value: &Value) -> SeaValue {
 /// # Returns
 /// Rust-native value ready for [`RustValue::into_py_any`].
 pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: &str) -> RustValue {
-    let codec = plan.codec(col_name);
+    decode_with_codec(value, plan.codec(col_name))
+}
+
+/// [`decode_engine_value`] against a codec already looked up: `None` for a
+/// column outside the plan.
+fn decode_with_codec(value: EngineValue, codec: Option<&ColumnCodec>) -> RustValue {
     let plan_says_str = matches!(codec, Some(ColumnCodec::Str));
 
     // Typed wire values: natural mapping unless the plan's logical codec is
     // `Str` (explicit `db_type` widened storage away from a str field).
     match value {
         EngineValue::Uuid(v) => {
-            let s = v.hyphenated().to_string();
             return if plan_says_str {
-                RustValue::String(s)
+                RustValue::String(v.hyphenated().to_string())
             } else {
-                RustValue::Uuid(s)
+                RustValue::Uuid(v.as_u128())
             };
         }
         EngineValue::TimestampTz(v) => {
@@ -423,7 +427,10 @@ pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: 
             Some(ColumnCodec::DateTime) => RustValue::DateTime(v),
             Some(ColumnCodec::Date) => RustValue::Date(v),
             Some(ColumnCodec::Time) => RustValue::Time(v),
-            Some(ColumnCodec::Uuid) => RustValue::Uuid(v),
+            Some(ColumnCodec::Uuid) => match uuid::Uuid::try_parse(&v) {
+                Ok(parsed) => RustValue::Uuid(parsed.as_u128()),
+                Err(_) => RustValue::UuidText(v),
+            },
             // IntEnum members are stored as their stringified values on
             // text-family storage; hydration needs the integer back so the
             // Python enum class can resolve the member (FF-C C4, F14).
@@ -463,40 +470,68 @@ pub fn typed_rows_to_parsed_data(
     plan: &ModelCodecPlan,
     pk_col: Option<&str>,
 ) -> Vec<ParsedRow> {
+    let mut decoder = RowDecoder::new(plan, pk_col);
     rows.into_iter()
-        .map(|row| typed_row_values_to_parsed(row.values, plan, pk_col))
+        .map(|row| decoder.decode(row.values))
         .collect()
 }
 
-/// Decode one row's `(column, value)` pairs into a [`ParsedRow`].
+/// Decodes the rows of one statement against one model's codec plan.
 ///
-/// The single-row seam behind [`typed_rows_to_parsed_data`], exposed so the
-/// instances fetch walker (#286) can decode each hop's column slice against
-/// that hop model's OWN codec plan — never the root's (the stage-1
-/// root-vs-hop codec lesson, #270).
-pub fn typed_row_values_to_parsed(
-    values: Vec<(String, EngineValue)>,
-    plan: &ModelCodecPlan,
-    pk_col: Option<&str>,
-) -> ParsedRow {
-    let mut row_pk_val = None;
-    let mut fields = Vec::with_capacity(values.len());
+/// Every row of a statement carries the same columns in the same order, so
+/// each column's codec is looked up once, from the first row, and reused by
+/// position. Each row's column names are still compared with the first
+/// row's: a column that differs looks its codec up by name, so no value is
+/// decoded against another column's codec. The instances fetch walker (#286)
+/// keeps one decoder per hop, each against that hop model's OWN codec plan,
+/// never the root's (#270).
+pub struct RowDecoder<'a> {
+    plan: &'a ModelCodecPlan,
+    pk_col: Option<&'a str>,
+    /// The first row's columns and their codecs, by position.
+    columns: Vec<(String, Option<&'a ColumnCodec>)>,
+}
 
-    for (col_name, value) in values {
-        if pk_col == Some(col_name.as_str()) {
-            row_pk_val = match &value {
-                EngineValue::I64(v) => Some(v.to_string()),
-                EngineValue::String(v) => Some(v.clone()),
-                // Native uuid PKs stringify to the same canonical
-                // lowercase-hyphenated form SQLite stores as text, so
-                // identity-map keys agree across backends.
-                EngineValue::Uuid(v) => Some(v.hyphenated().to_string()),
-                _ => None,
-            };
+impl<'a> RowDecoder<'a> {
+    /// A decoder for `plan`; `pk_col` names the column whose value keys the
+    /// identity map.
+    pub fn new(plan: &'a ModelCodecPlan, pk_col: Option<&'a str>) -> Self {
+        Self {
+            plan,
+            pk_col,
+            columns: Vec::new(),
         }
-        let value = decode_engine_value(value, plan, &col_name);
-        fields.push((col_name, value));
     }
 
-    (row_pk_val, fields)
+    /// Decode one row's `(column, value)` pairs into a [`ParsedRow`].
+    pub fn decode(&mut self, values: Vec<(String, EngineValue)>) -> ParsedRow {
+        let plan = self.plan;
+        if self.columns.is_empty() {
+            self.columns = values
+                .iter()
+                .map(|(name, _)| (name.clone(), plan.codec(name)))
+                .collect();
+        }
+        let mut row_pk_val = None;
+        let mut fields = Vec::with_capacity(values.len());
+        for (position, (col_name, value)) in values.into_iter().enumerate() {
+            if self.pk_col == Some(col_name.as_str()) {
+                row_pk_val = match &value {
+                    EngineValue::I64(v) => Some(v.to_string()),
+                    EngineValue::String(v) => Some(v.clone()),
+                    // Native uuid PKs stringify to the same canonical
+                    // lowercase-hyphenated form SQLite stores as text, so
+                    // identity-map keys agree across backends.
+                    EngineValue::Uuid(v) => Some(v.hyphenated().to_string()),
+                    _ => None,
+                };
+            }
+            let codec = match self.columns.get(position) {
+                Some((name, codec)) if *name == col_name => *codec,
+                _ => plan.codec(&col_name),
+            };
+            fields.push((col_name, decode_with_codec(value, codec)));
+        }
+        (row_pk_val, fields)
+    }
 }

@@ -6,8 +6,9 @@
 //! (`verify_pydantic_slot_abi`) refuses to load if the installed pydantic's `BaseModel.__slots__`
 //! contains anything not in that list.
 
-use crate::state::RustValue;
+use crate::state::{RustValue, object_setattr};
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PySet, PyString};
 use std::collections::HashMap;
 
 /// Every `BaseModel.__slots__` entry the zero-copy hydrator accounts for.
@@ -39,9 +40,35 @@ pub struct FieldConverter<'py> {
     pub kind: String,
     /// The Python callable applied to each non-null decoded value.
     pub convert: Bound<'py, PyAny>,
+    /// An enum field's `_value2member_map_`, read once per fetch: a stored
+    /// value that names a member is that member, with no call to the class.
+    members: Option<Bound<'py, PyDict>>,
 }
 
-/// Field name → its [`FieldConverter`], plus the model's declaration order.
+impl<'py> FieldConverter<'py> {
+    /// Convert one non-null decoded value. An enum value is looked up in its
+    /// members first; a miss, or a value the map cannot hash, calls the class,
+    /// so `_missing_` still runs and a value with no member still raises.
+    fn apply(&self, value: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(members) = &self.members
+            && let Ok(Some(member)) = members.get_item(&value)
+        {
+            return Ok(member);
+        }
+        self.convert.call1((value,))
+    }
+}
+
+/// The rejection of a decoded value its converter does not accept: real data
+/// corruption, which must surface rather than pass through (FF-C C4, I-6).
+fn conversion_error(kind: &str, model: &str, column: &str, err: &PyErr) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "Failed to hydrate {kind} field {model}.{column}: {err}"
+    ))
+}
+
+/// Field name → its [`FieldConverter`], plus the facts about the class a
+/// fetch reads once rather than once per row.
 ///
 /// Dereferences to the converter map. `order` maps a field name to its
 /// position in `cls.model_fields`, so a hydrated `__dict__` lists fields the
@@ -55,28 +82,177 @@ pub struct FieldConverters<'py> {
     /// or an overridden `model_post_init`), read once per fetch so a model
     /// without one pays nothing per row.
     post_init: bool,
+    /// Whether the class's `model_config["extra"]` is `"allow"`, which gives
+    /// each instance an empty `__pydantic_extra__` dict rather than `None`.
+    extra_allow: bool,
 }
 
-impl FieldConverters<'_> {
+impl<'py> FieldConverters<'py> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Order `fields` as the model declares them. Stable, so a column outside
-    /// `model_fields` keeps its place after the declared ones.
-    fn sort_in_declaration_order(&self, fields: &mut [(String, RustValue)]) {
-        fields.sort_by_key(|(col, _)| self.order.get(col).copied().unwrap_or(usize::MAX));
+    /// Read `cls`'s extra policy into these converters: a record class's,
+    /// whose converters come from the models its columns belong to.
+    ///
+    /// # Errors
+    /// Any `PyErr` reading `cls.model_config`.
+    pub fn with_extra_policy_of(mut self, cls: &Bound<'py, PyAny>) -> PyResult<Self> {
+        self.extra_allow = extra_allowed(cls)?;
+        Ok(self)
+    }
+}
+
+/// Whether `cls.model_config["extra"]` is `"allow"`.
+fn extra_allowed(cls: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let py = cls.py();
+    cls.getattr(pyo3::intern!(py, "model_config"))?
+        .call_method1(
+            pyo3::intern!(py, "get"),
+            (pyo3::intern!(py, "extra"), pyo3::intern!(py, "ignore")),
+        )?
+        .eq(pyo3::intern!(py, "allow"))
+}
+
+/// Run `model_post_init(None)` on a complete instance when `post_init` is
+/// set, as Pydantic's `__init__` and `model_construct` do: it fills each
+/// private attribute's default (while `__pydantic_private__` is `None`) and
+/// runs the model's own hook. An exception the hook raises fails the fetch.
+fn run_post_init(post_init: bool, instance: &Bound<'_, PyAny>) -> PyResult<()> {
+    if post_init {
+        let py = instance.py();
+        instance.call_method1(pyo3::intern!(py, "model_post_init"), (py.None(),))?;
+    }
+    Ok(())
+}
+
+/// One model's columns in one fetch, worked out from the statement's first
+/// row: each column's interned Python name, converter and place in
+/// declaration order. The root and each `include()` hop get their own.
+///
+/// Every row of one statement carries the same columns in the same order, so
+/// each row is written by position, with no lookup by name and no sort. Each
+/// row's column names are still compared with the plan's before anything is
+/// written: a row that does not fit raises a `RuntimeError` naming the model
+/// and the column, rather than writing one column's value under another's
+/// name.
+pub struct ColumnPlan<'py> {
+    /// The model's name, for a rejection.
+    model: String,
+    /// Each column, by its position in the row.
+    columns: Vec<PlannedColumn<'py>>,
+    /// Positions in `model_fields` order; a column outside `model_fields`
+    /// keeps its place after the declared ones.
+    order: Vec<usize>,
+    post_init: bool,
+    extra_allow: bool,
+}
+
+/// One column of a [`ColumnPlan`].
+struct PlannedColumn<'py> {
+    name: String,
+    py_name: Bound<'py, PyString>,
+    converter: Option<FieldConverter<'py>>,
+}
+
+impl<'py> ColumnPlan<'py> {
+    /// The plan for `cls` over the columns `first_row` carries.
+    ///
+    /// # Errors
+    /// Any `PyErr` reading the class's name.
+    pub fn new(
+        cls: &Bound<'py, PyAny>,
+        first_row: &[(String, RustValue)],
+        converters: &FieldConverters<'py>,
+    ) -> PyResult<Self> {
+        let py = cls.py();
+        let columns: Vec<PlannedColumn<'py>> = first_row
+            .iter()
+            .map(|(name, _)| PlannedColumn {
+                name: name.clone(),
+                py_name: PyString::intern(py, name),
+                converter: converters.get(name).cloned(),
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..columns.len()).collect();
+        order.sort_by_key(|&position| {
+            converters
+                .order
+                .get(&columns[position].name)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        Ok(Self {
+            model: cls.getattr(pyo3::intern!(py, "__name__"))?.extract()?,
+            columns,
+            order,
+            post_init: converters.post_init,
+            extra_allow: converters.extra_allow,
+        })
     }
 
-    /// Run `model_post_init(None)` on a complete instance, as Pydantic's
-    /// `__init__` and `model_construct` do: it fills each private attribute's
-    /// default (while `__pydantic_private__` is `None`) and runs the model's
-    /// own hook. An exception the hook raises fails the fetch.
-    fn run_post_init(&self, py: Python<'_>, instance: &Bound<'_, PyAny>) -> PyResult<()> {
-        if self.post_init {
-            instance.call_method1(pyo3::intern!(py, "model_post_init"), (py.None(),))?;
+    /// Write a row's decoded values into `dict` in declaration order and
+    /// record each in `fields_set`.
+    ///
+    /// # Errors
+    /// `PyRuntimeError` when the row's columns are not the plan's; the
+    /// `PyValueError` of a value its converter rejects; any conversion or
+    /// dict write error.
+    fn write_fields(
+        &self,
+        dict: &Bound<'py, PyDict>,
+        fields_set: &Bound<'py, PySet>,
+        fields: Vec<(String, RustValue)>,
+    ) -> PyResult<()> {
+        let py = dict.py();
+        if let Some(column) = misfit_column(
+            self.columns.iter().map(|column| column.name.as_str()),
+            fields.iter().map(|(name, _)| name.as_str()),
+        ) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "A fetched {} row departs from the first row of its statement at \
+                 column {column:?}, so no instance was built from it. Every row of \
+                 one statement must carry the same columns in the same order; report \
+                 the query that produced it.",
+                self.model
+            )));
+        }
+        // The check above makes `values` as long as `columns`, and `order` is
+        // a permutation of its positions, so every index below is in range.
+        let mut values: Vec<RustValue> = fields.into_iter().map(|(_, value)| value).collect();
+        for &position in &self.order {
+            let column = &self.columns[position];
+            let value = std::mem::replace(&mut values[position], RustValue::None);
+            let mut py_val = value.into_py_any(py)?;
+            if let Some(converter) = &column.converter
+                && !py_val.is_none()
+            {
+                py_val = converter.apply(py_val).map_err(|err| {
+                    conversion_error(&converter.kind, &self.model, &column.name, &err)
+                })?;
+            }
+            dict.set_item(&column.py_name, py_val)?;
+            fields_set.add(&column.py_name)?;
         }
         Ok(())
+    }
+}
+
+/// The first column where `row` departs from `planned`, position by
+/// position: the row's column, or the plan's when the row runs short.
+/// `None` when the two list the same names in the same order.
+fn misfit_column<'a>(
+    planned: impl IntoIterator<Item = &'a str>,
+    row: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let (mut planned, mut row) = (planned.into_iter(), row.into_iter());
+    loop {
+        match (planned.next(), row.next()) {
+            (None, None) => return None,
+            (Some(expected), Some(found)) if expected == found => {}
+            (_, Some(found)) => return Some(found),
+            (Some(expected), None) => return Some(expected),
+        }
     }
 }
 
@@ -114,11 +290,27 @@ pub fn field_converters_for<'py>(
         // A class that is not a Ferro model (a projected `Row`) converts nothing.
         return Ok(out);
     };
-    let dict = registry.cast::<pyo3::types::PyDict>()?;
+    let dict = registry.cast::<PyDict>()?;
     for (field_name, entry) in dict.iter() {
         let field_name = field_name.extract::<String>()?;
         let (kind, convert) = entry.extract::<(String, Bound<'py, PyAny>)>()?;
-        out.insert(field_name, FieldConverter { kind, convert });
+        let members = if kind == "enum" {
+            Some(
+                convert
+                    .getattr(pyo3::intern!(py, "_value2member_map_"))?
+                    .cast_into::<PyDict>()?,
+            )
+        } else {
+            None
+        };
+        out.insert(
+            field_name,
+            FieldConverter {
+                kind,
+                convert,
+                members,
+            },
+        );
     }
     for (position, name) in cls
         .getattr(pyo3::intern!(py, "model_fields"))?
@@ -130,42 +322,55 @@ pub fn field_converters_for<'py>(
     out.post_init = cls
         .getattr(pyo3::intern!(py, "__pydantic_post_init__"))?
         .is_truthy()?;
+    out.extra_allow = extra_allowed(cls)?;
     Ok(out)
 }
 
 /// Initialize every slot in [`HANDLED_BASEMODEL_SLOTS`] on a freshly
-/// allocated instance, mirroring `BaseModel.__init__` slot assignment.
+/// allocated instance, mirroring `BaseModel.__init__` slot assignment:
+/// `__dict__` becomes `dict`, built beforehand, and every slot is written
+/// with `object.__setattr__`, as `model_construct` writes them, so no
+/// `__setattr__` of the model runs for them.
 ///
 /// Driven by the const so the list and the initializers cannot drift: a
 /// listed slot with no match arm is a loud error, never a silent skip.
 fn init_handled_slots<'py>(
-    py: Python<'py>,
-    cls: &Bound<'py, PyAny>,
     instance: &Bound<'py, PyAny>,
-    fields_set: &Bound<'py, pyo3::types::PySet>,
+    dict: &Bound<'py, PyDict>,
+    fields_set: &Bound<'py, PySet>,
+    extra_allow: bool,
 ) -> PyResult<()> {
+    let py = instance.py();
     for slot in HANDLED_BASEMODEL_SLOTS {
         match *slot {
-            // Materialized by the field writes in `apply_decoded_fields`.
-            "__dict__" => {}
+            "__dict__" => {
+                object_setattr(instance, pyo3::intern!(py, "__dict__"), dict)?;
+            }
             "__pydantic_fields_set__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_fields_set__"), fields_set)?;
+                object_setattr(
+                    instance,
+                    pyo3::intern!(py, "__pydantic_fields_set__"),
+                    fields_set,
+                )?;
             }
             "__pydantic_extra__" => {
-                let model_config = cls.getattr(pyo3::intern!(py, "model_config"))?;
-                let extra_policy = model_config.call_method1(
-                    pyo3::intern!(py, "get"),
-                    (pyo3::intern!(py, "extra"), pyo3::intern!(py, "ignore")),
-                )?;
-                let extra_slot = if extra_policy.eq(pyo3::intern!(py, "allow"))? {
-                    pyo3::types::PyDict::new(py).into_any().unbind()
+                let extra_slot = if extra_allow {
+                    PyDict::new(py).into_any()
                 } else {
-                    py.None()
+                    py.None().into_bound(py)
                 };
-                instance.setattr(pyo3::intern!(py, "__pydantic_extra__"), extra_slot)?;
+                object_setattr(
+                    instance,
+                    pyo3::intern!(py, "__pydantic_extra__"),
+                    &extra_slot,
+                )?;
             }
             "__pydantic_private__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_private__"), py.None())?;
+                object_setattr(
+                    instance,
+                    pyo3::intern!(py, "__pydantic_private__"),
+                    &py.None().into_bound(py),
+                )?;
             }
             other => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -180,59 +385,61 @@ fn init_handled_slots<'py>(
 
 /// Hydrate a model instance from pre-decoded column values.
 ///
-/// Allocates via `cls.__new__(cls)`, writes fields into `__dict__`, sets
-/// `__ferro_connection_name` and the `__ferro_persisted` marker,
-/// initializes Pydantic tracking slots, then runs `model_post_init(None)`
-/// when the class sets `__pydantic_post_init__`, as `model_construct` does.
+/// Allocates via `cls.__new__(cls)`, builds a fresh `__dict__` (the fields
+/// in `model_fields` order, then `__ferro_connection_name` and the
+/// `__ferro_persisted` marker) and assigns it once, initializes the Pydantic
+/// slots, then runs `model_post_init(None)` when the class sets
+/// `__pydantic_post_init__`, as `model_construct` does.
 ///
 /// # Arguments
 /// * `py` — Active Python interpreter token.
 /// * `cls` — Model class object (e.g. `User`).
 /// * `connection_name` — Registered connection name stored on the instance for routing.
-/// * `fields` — `(column_name, decoded_value)` pairs; written in `model_fields` order.
-/// * `py_col_names` — Interned `PyString` handles for column names (avoids per-row allocation).
-/// * `converters` — The per-field conversion, from [`field_converters_for`];
-///   non-null values of enum fields hydrate as enum members (FF-C C4) and of
-///   secret fields as `SecretStr` / `SecretBytes`.
+/// * `fields` — `(column_name, decoded_value)` pairs, in the plan's column order.
+/// * `plan` — The fetch's [`ColumnPlan`] for `cls`: each column's interned
+///   name and conversion (non-null values of enum fields hydrate as enum
+///   members, FF-C C4, and of secret fields as `SecretStr` / `SecretBytes`).
 ///
 /// # Returns
 /// A bound model instance with `__pydantic_fields_set__` populated for assigned columns.
 ///
 /// # Errors
 /// Returns `PyErr` if `__new__`, dict/slot assignment, or `RustValue` → Python conversion
-/// fails, or if a converted column holds a value its converter does not accept.
+/// fails, if the row's columns are not the plan's, or if a converted column
+/// holds a value its converter does not accept.
 pub fn hydrate_model_instance<'py>(
     py: Python<'py>,
     cls: &Bound<'py, PyAny>,
     connection_name: &str,
-    mut fields: Vec<(String, RustValue)>,
-    py_col_names: &HashMap<String, pyo3::Py<pyo3::types::PyString>>,
-    converters: &FieldConverters<'py>,
+    fields: Vec<(String, RustValue)>,
+    plan: &ColumnPlan<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let instance = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
-    let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
-    let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
-    let fields_set = pyo3::types::PySet::empty(py)?;
-
-    // Declaration order, as a constructed instance has it; the columns arrive
-    // sorted by name.
-    converters.sort_in_declaration_order(&mut fields);
-    apply_decoded_fields(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
-
-    finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
-    converters.run_post_init(py, &instance)?;
+    let dict = PyDict::new(py);
+    let fields_set = PySet::empty(py)?;
+    plan.write_fields(&dict, &fields_set, fields)?;
+    finish_persisted_instance(
+        py,
+        &instance,
+        &dict,
+        &fields_set,
+        Some(connection_name),
+        plan.extra_allow,
+    )?;
+    run_post_init(plan.post_init, &instance)?;
     Ok(instance)
 }
 
-/// Mark a freshly allocated instance as a row's and set its Pydantic slots:
-/// the tail every instance the hydrator builds shares, complete or unloaded.
+/// Mark a freshly allocated instance as a row's and set its Pydantic slots,
+/// `dict` becoming its `__dict__`: the tail every instance the hydrator
+/// builds shares, complete or unloaded.
 fn finish_persisted_instance<'py>(
     py: Python<'py>,
-    cls: &Bound<'py, PyAny>,
     instance: &Bound<'py, PyAny>,
-    dict: &Bound<'py, pyo3::types::PyDict>,
-    fields_set: &Bound<'py, pyo3::types::PySet>,
+    dict: &Bound<'py, PyDict>,
+    fields_set: &Bound<'py, PySet>,
     connection_name: Option<&str>,
+    extra_allow: bool,
 ) -> PyResult<()> {
     if let Some(connection_name) = connection_name {
         dict.set_item(
@@ -243,7 +450,7 @@ fn finish_persisted_instance<'py>(
     // Hydrated instances are persistent by definition: `Model.save()` reads
     // this marker to choose UPDATE ... WHERE pk = ? over INSERT (FF-A A4).
     dict.set_item(pyo3::intern!(py, "__ferro_persisted"), true)?;
-    init_handled_slots(py, cls, instance, fields_set)
+    init_handled_slots(instance, dict, fields_set, extra_allow)
 }
 
 /// The `__dict__` key marking an unloaded instance (ADR-0063). Its value is
@@ -294,13 +501,19 @@ pub fn hydrate_unloaded_instance<'py>(
             ))
         })?;
     let instance = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
-    let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
-    let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
-    let fields_set = pyo3::types::PySet::empty(py)?;
-    let pk_name = pyo3::types::PyString::new(py, &pk_col);
+    let dict = PyDict::new(py);
+    let fields_set = PySet::empty(py)?;
+    let pk_name = PyString::new(py, &pk_col);
     dict.set_item(&pk_name, pk)?;
     fields_set.add(&pk_name)?;
-    finish_persisted_instance(py, cls, &instance, dict, &fields_set, connection_name)?;
+    finish_persisted_instance(
+        py,
+        &instance,
+        &dict,
+        &fields_set,
+        connection_name,
+        extra_allowed(cls)?,
+    )?;
     init_private_defaults(py, cls, &instance)?;
     mark_unloaded(py, &instance, origin)?;
     Ok(instance)
@@ -386,7 +599,7 @@ pub fn hydrate_record_instance<'py>(
     converters: &FieldConverters<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let instance = record_cls.call_method1(pyo3::intern!(py, "__new__"), (record_cls,))?;
-    let fields_set = pyo3::types::PySet::empty(py)?;
+    let fields_set = PySet::empty(py)?;
 
     // A model reader declares its fields: its values go into `__dict__` and
     // its slots are set as a model instance's are, still with no persistence
@@ -395,8 +608,7 @@ pub fn hydrate_record_instance<'py>(
         .getattr(pyo3::intern!(py, "__pydantic_fields__"))?
         .is_empty()?
     {
-        let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
-        let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+        let dict = &PyDict::new(py);
         let nested = nested_readers(py, record_cls)?;
         if nested.is_empty() {
             apply_decoded_fields(
@@ -408,7 +620,7 @@ pub fn hydrate_record_instance<'py>(
                 py_col_names,
                 converters,
             )?;
-            init_handled_slots(py, record_cls, &instance, &fields_set)?;
+            init_handled_slots(&instance, dict, &fields_set, converters.extra_allow)?;
             return Ok(instance);
         }
         // A nested reader's row arrives in the same row, under names that
@@ -419,7 +631,10 @@ pub fn hydrate_record_instance<'py>(
         // key is set as `<i>.key`.
         // No field name is a number, so the reader's own columns never match.
         let mut own = Vec::with_capacity(fields.len());
-        let mut rows: Vec<NestedRow<'py>> = nested.iter().map(|_| NestedRow::new()).collect();
+        let mut rows: Vec<NestedRow<'py>> = nested
+            .iter()
+            .map(|reader| NestedRow::new(reader.extra_allow))
+            .collect();
         for (name, value) in fields {
             let Some((index, position)) = nested_position(&name) else {
                 own.push((name, value));
@@ -485,11 +700,11 @@ pub fn hydrate_record_instance<'py>(
             dict.set_item(relation, value)?;
             fields_set.add(relation)?;
         }
-        init_handled_slots(py, record_cls, &instance, &fields_set)?;
+        init_handled_slots(&instance, dict, &fields_set, converters.extra_allow)?;
         return Ok(instance);
     }
 
-    let extra = pyo3::types::PyDict::new(py);
+    let extra = PyDict::new(py);
     apply_decoded_fields(
         py,
         record_cls,
@@ -506,13 +721,21 @@ pub fn hydrate_record_instance<'py>(
             // extras, not declared fields.
             "__dict__" => {}
             "__pydantic_fields_set__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_fields_set__"), &fields_set)?;
+                object_setattr(
+                    &instance,
+                    pyo3::intern!(py, "__pydantic_fields_set__"),
+                    &fields_set,
+                )?;
             }
             "__pydantic_extra__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_extra__"), &extra)?;
+                object_setattr(&instance, pyo3::intern!(py, "__pydantic_extra__"), &extra)?;
             }
             "__pydantic_private__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_private__"), py.None())?;
+                object_setattr(
+                    &instance,
+                    pyo3::intern!(py, "__pydantic_private__"),
+                    &py.None().into_bound(py),
+                )?;
             }
             other => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -539,12 +762,17 @@ struct NestedRow<'py> {
 }
 
 impl NestedRow<'_> {
-    fn new() -> Self {
+    /// An empty share, under a nested reader whose `extra` policy is
+    /// `extra_allow`.
+    fn new(extra_allow: bool) -> Self {
         Self {
             present: false,
             key_set: true,
             fields: Vec::new(),
-            converters: FieldConverters::default(),
+            converters: FieldConverters {
+                extra_allow,
+                ..FieldConverters::default()
+            },
         }
     }
 }
@@ -568,6 +796,8 @@ struct NestedReader<'py> {
     reader: Bound<'py, PyAny>,
     /// That reader's columns, in the order the query projects them.
     columns: Vec<String>,
+    /// Whether that reader's `model_config["extra"]` is `"allow"`.
+    extra_allow: bool,
 }
 
 /// A model reader's nested readers, from its `__ferro_nested__`, in order.
@@ -596,6 +826,7 @@ fn nested_readers<'py>(
                 .extract::<Vec<String>>()?;
             Ok(NestedReader {
                 relation,
+                extra_allow: extra_allowed(&reader)?,
                 reader,
                 columns,
             })
@@ -618,18 +849,19 @@ fn nested_position(name: &str) -> Option<(usize, NestedColumn)> {
     }
 }
 
-/// Write decoded column values into `dict` and record them in `fields_set`.
+/// Write a projected record's decoded column values into `dict`, in the
+/// order they arrive, and record them in `fields_set`.
 ///
-/// The single materialization path for both fresh hydration and fetch-hit
-/// refresh (FF-D D1b) — refresh cannot drift from hydration, and a partial
-/// write is structurally impossible.
+/// A model instance, fresh or refreshed, is written by its fetch's
+/// [`ColumnPlan`] instead; both convert a value through the same
+/// [`FieldConverter::apply`] and reject it with the same message.
 fn apply_decoded_fields<'py>(
     py: Python<'py>,
     cls: &Bound<'py, PyAny>,
-    dict: &Bound<'py, pyo3::types::PyDict>,
-    fields_set: &Bound<'py, pyo3::types::PySet>,
+    dict: &Bound<'py, PyDict>,
+    fields_set: &Bound<'py, PySet>,
     fields: Vec<(String, RustValue)>,
-    py_col_names: &HashMap<String, pyo3::Py<pyo3::types::PyString>>,
+    py_col_names: &HashMap<String, pyo3::Py<PyString>>,
     converters: &FieldConverters<'py>,
 ) -> PyResult<()> {
     for (col_name, val) in fields {
@@ -637,18 +869,12 @@ fn apply_decoded_fields<'py>(
         if let Some(converter) = converters.get(&col_name)
             && !py_val.is_none()
         {
-            // One plan-consistent conversion at the hydration boundary; a
-            // value the converter rejects is real data corruption and must
-            // surface, not be silently passed through (FF-C C4, I-6).
-            py_val = converter.convert.call1((py_val,)).map_err(|err| {
+            py_val = converter.apply(py_val).map_err(|err| {
                 let model = cls
                     .getattr(pyo3::intern!(py, "__name__"))
                     .and_then(|n| n.extract::<String>())
                     .unwrap_or_else(|_| "<model>".to_string());
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "Failed to hydrate {} field {model}.{col_name}: {err}",
-                    converter.kind
-                ))
+                conversion_error(&converter.kind, &model, &col_name, &err)
             })?;
         }
         if let Some(py_name) = py_col_names.get(&col_name) {
@@ -690,22 +916,25 @@ pub fn refresh_model_instance<'py>(
     cls: &Bound<'py, PyAny>,
     instance: &Bound<'py, PyAny>,
     fields: Vec<(String, RustValue)>,
-    py_col_names: &HashMap<String, pyo3::Py<pyo3::types::PyString>>,
-    converters: &FieldConverters<'py>,
+    plan: &ColumnPlan<'py>,
 ) -> PyResult<()> {
     let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
-    let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
-    let fields_set = pyo3::types::PySet::empty(py)?;
+    let dict = dict_attr.cast::<PyDict>()?;
+    let fields_set = PySet::empty(py)?;
     let was_unloaded = dict.contains(UNLOADED_MARKER)?;
     if was_unloaded {
-        fill_unloaded(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
+        fill_unloaded(py, dict, &fields_set, fields, plan)?;
     } else {
-        apply_decoded_fields(py, cls, dict, &fields_set, fields, py_col_names, converters)?;
+        plan.write_fields(dict, &fields_set, fields)?;
     }
-    instance.setattr(pyo3::intern!(py, "__pydantic_fields_set__"), fields_set)?;
+    object_setattr(
+        instance,
+        pyo3::intern!(py, "__pydantic_fields_set__"),
+        &fields_set,
+    )?;
     prune_stale_loaded_relations(py, cls, dict)?;
     if was_unloaded {
-        converters.run_post_init(py, instance)?;
+        run_post_init(plan.post_init, instance)?;
     }
     Ok(())
 }
@@ -720,26 +949,15 @@ pub fn refresh_model_instance<'py>(
 /// A row that fails to decode changes nothing.
 fn fill_unloaded<'py>(
     py: Python<'py>,
-    cls: &Bound<'py, PyAny>,
-    dict: &Bound<'py, pyo3::types::PyDict>,
-    fields_set: &Bound<'py, pyo3::types::PySet>,
-    mut fields: Vec<(String, RustValue)>,
-    py_col_names: &HashMap<String, pyo3::Py<pyo3::types::PyString>>,
-    converters: &FieldConverters<'py>,
+    dict: &Bound<'py, PyDict>,
+    fields_set: &Bound<'py, PySet>,
+    fields: Vec<(String, RustValue)>,
+    plan: &ColumnPlan<'py>,
 ) -> PyResult<()> {
     // Decoded into a new dict first: a value its converter rejects raises
     // here and leaves the instance unloaded, exactly as it was.
-    let filled = pyo3::types::PyDict::new(py);
-    converters.sort_in_declaration_order(&mut fields);
-    apply_decoded_fields(
-        py,
-        cls,
-        &filled,
-        fields_set,
-        fields,
-        py_col_names,
-        converters,
-    )?;
+    let filled = PyDict::new(py);
+    plan.write_fields(&filled, fields_set, fields)?;
     for (name, value) in dict.iter() {
         if !filled.contains(&name)? && !name.eq(UNLOADED_MARKER)? {
             filled.set_item(name, value)?;
@@ -901,7 +1119,17 @@ pub fn _verify_hydration_abi_for_test(cls: Bound<'_, PyAny>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NestedColumn, nested_position};
+    use super::{NestedColumn, misfit_column, nested_position};
+
+    #[test]
+    fn a_row_fits_its_plan_only_with_the_same_columns_in_the_same_order() {
+        let plan = ["id", "ref", "name"];
+        assert_eq!(misfit_column(plan, ["id", "ref", "name"]), None);
+        assert_eq!(misfit_column(plan, ["id", "name", "ref"]), Some("name"));
+        assert_eq!(misfit_column(plan, ["id", "ref"]), Some("name"));
+        assert_eq!(misfit_column(plan, ["id", "ref", "name", "x"]), Some("x"));
+        assert_eq!(misfit_column([], []), None);
+    }
 
     #[test]
     fn a_nested_name_reads_as_its_positions_and_any_other_as_the_readers_own() {
