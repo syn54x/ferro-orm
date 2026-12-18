@@ -50,7 +50,14 @@ three rules hold (#1222):
    later fetch of its row) runs `model_post_init(None)` once. Pydantic fills
    defaults only while the slot is `None`, so the defaults stay and only the
    hook runs. Both fill paths do this: `refresh_model_instance` in
-   `src/hydration.rs` and `fill` in `src/ferro/_unloaded.py`.
+   `src/hydration.rs` (a fetch whose row the session holds) and `fill` in
+   `src/ferro/_unloaded.py` (`refresh()` and `.load()`).
+
+`refresh()` reads its row as a projected record (`select()` of every
+column), never as a second model instance, so the hook runs only on the
+instance the user holds: once on an unloaded one it fills, never on a
+complete one, with the identity map on or off. A refresh that fetched a model
+instance would run the hook on a copy nobody sees.
 
 ## Explanation
 

@@ -78,7 +78,7 @@ If you are moving from `0.12` or earlier straight past `0.14`, the deprecated AP
 
 ### A fetch runs `model_post_init`
 
-Through `0.34`, a fetched instance held `__pydantic_private__ = None`, so reading a private attribute raised, and a model's own `model_post_init` never ran on a fetch. A fetched instance now holds each private attribute's default and runs `model_post_init` as the constructor does. An unloaded instance (a forward relation nothing loaded) holds the defaults but does not run the hook, because the hook could read a column it does not hold; the hook runs once when `include()`, `.load()` or a later fetch of its row fills it. A hook with side effects therefore runs once for every row a fetch builds, so move a side effect that should run only when your code constructs an instance out of `model_post_init`.
+Through `0.34`, a fetched instance held `__pydantic_private__ = None`, so reading a private attribute raised, and a model's own `model_post_init` never ran on a fetch. A fetched instance now holds each private attribute's default and runs `model_post_init` as the constructor does. An unloaded instance (a forward relation nothing loaded) holds the defaults but does not run the hook, because the hook could read a column it does not hold; the hook runs once when `include()`, `.load()` or a later fetch of its row fills it. `refresh()` of a complete instance does not run it again. A hook with side effects therefore runs once for every row a fetch builds, so move a side effect that should run only when your code constructs an instance out of `model_post_init`.
 
 ## After 0.33 {#after-033}
 
