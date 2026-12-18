@@ -392,6 +392,36 @@ async def test_marshal_dict_to_jsonb(db_url):
 
 
 @pytest.mark.asyncio
+async def test_a_json_column_reads_as_the_text_the_database_returns(db_url):
+    """A json or jsonb column is the database's own text, not a reprint of it."""
+    from ferro import execute, fetch_all, fetch_one
+
+    postgres = "postgres" in db_url
+    document = '{"big": 12345678901234567890123, "s": "naïve",   "a": [1,2]}'
+    await connect(db_url)
+    async with engines.session():
+        json_types = ("JSONB", "JSON") if postgres else ("TEXT", "TEXT")
+        await execute(
+            "CREATE TABLE t7j (id INTEGER PRIMARY KEY, data {}, doc {})".format(
+                *json_types
+            )
+        )
+        await execute(f"INSERT INTO t7j VALUES (1, '{document}', '{document}')")
+        row = await fetch_one("SELECT data, doc FROM t7j")
+        rows = await fetch_all("SELECT data, doc FROM t7j")
+        as_text = await fetch_one(
+            "SELECT data::text AS data, doc::text AS doc FROM t7j"
+            if postgres
+            else "SELECT data, doc FROM t7j"
+        )
+    assert row is not None and as_text is not None
+    assert rows == [row]
+    assert row == as_text
+    if not postgres:
+        assert row == {"data": document, "doc": document}
+
+
+@pytest.mark.asyncio
 async def test_marshal_bool_before_int_order(db_url):
     """T7.8: True/False bind as bool, not 1/0 — guards the marshal-order trap."""
     from ferro import execute, fetch_all

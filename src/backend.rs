@@ -400,8 +400,10 @@ pub enum EngineValue {
     /// is arbitrary-precision, so the string (via `BigDecimal`) is the only
     /// lossless transport; scale/trailing zeros are preserved.
     Decimal(String),
-    /// Native `json` / `jsonb`.
-    Json(serde_json::Value),
+    /// Native `json` / `jsonb`: the document's text as Postgres sent it, the
+    /// text `<column>::text` returns. Kept as text so no number is rounded
+    /// before the one parse that reads it.
+    Json(String),
     /// SQL `NULL`.
     Null,
 }
@@ -1026,7 +1028,7 @@ impl EngineConnection {
                 query
                     .fetch_all(&mut **conn)
                     .await
-                    .map(|rows| rows.iter().map(materialize_pg_row).collect())
+                    .and_then(|rows| rows.iter().map(materialize_pg_row).collect())
             }
         };
         observe_fetch(sql, values, dialect, started, &result);
@@ -1107,7 +1109,7 @@ async fn fetch_all_pg_unprepared(
     query
         .fetch_all(conn)
         .await
-        .map(|rows| rows.iter().map(materialize_pg_row).collect())
+        .and_then(|rows| rows.iter().map(materialize_pg_row).collect())
 }
 
 /// The statement log's record of an unbound execute that returned `result`'s
@@ -1172,7 +1174,11 @@ where
 /// the binary protocol, so no session rendering setting (notably `TimeZone`)
 /// can influence them. Schema-aware shaping against the compiled codec plan
 /// happens later in `codec::decode_engine_value`.
-fn materialize_pg_row(row: &sqlx::postgres::PgRow) -> EngineRow {
+///
+/// # Errors
+/// A `json` / `jsonb` value that is not a document Ferro can read (see
+/// [`pg_json_text`]), as `sqlx::Error::ColumnDecode` naming the column.
+fn materialize_pg_row(row: &sqlx::postgres::PgRow) -> Result<EngineRow, sqlx::Error> {
     let values = row
         .columns()
         .iter()
@@ -1181,20 +1187,62 @@ fn materialize_pg_row(row: &sqlx::postgres::PgRow) -> EngineRow {
             let ordinal = column.ordinal();
             let value = match row.try_get_raw(ordinal) {
                 Ok(raw) if raw.is_null() => EngineValue::Null,
-                Ok(_) | Err(_) => decode_non_null_pg_value(row, ordinal),
+                Ok(_) | Err(_) => decode_non_null_pg_value(row, ordinal).map_err(|source| {
+                    sqlx::Error::ColumnDecode {
+                        index: format!("{name:?}"),
+                        source: source.into(),
+                    }
+                })?,
             };
-            (name, value)
+            Ok((name, value))
         })
-        .collect();
+        .collect::<Result<_, sqlx::Error>>()?;
 
-    EngineRow { values }
+    Ok(EngineRow { values })
 }
 
-fn decode_non_null_pg_value(row: &sqlx::postgres::PgRow, ordinal: usize) -> EngineValue {
+/// The text of a Postgres `json` / `jsonb` value as the server sent it.
+///
+/// Binary `jsonb` is a format version byte, 1, then the document's text;
+/// `json`, and either type in text format, is the text alone. The text is
+/// what `<column>::text` returns, so a reader parses the document once and
+/// keeps every number exact.
+///
+/// # Errors
+/// A binary `jsonb` payload that is empty or names another format version,
+/// or a document that is not UTF-8.
+fn pg_json_text(bytes: &[u8], binary_jsonb: bool) -> Result<String, String> {
+    let text = if binary_jsonb {
+        match bytes.split_first() {
+            Some((1, text)) => text,
+            Some((version, _)) => {
+                return Err(format!(
+                    "jsonb format version {version} is not one Ferro reads; it reads version 1"
+                ));
+            }
+            None => return Err("an empty jsonb payload has no format version".to_string()),
+        }
+    } else {
+        bytes
+    };
+    String::from_utf8(text.to_vec()).map_err(|e| format!("a json document is not UTF-8: {e}"))
+}
+
+fn decode_non_null_pg_value(
+    row: &sqlx::postgres::PgRow,
+    ordinal: usize,
+) -> Result<EngineValue, String> {
     use sqlx::TypeInfo;
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
     let type_name = row.columns()[ordinal].type_info().name();
+    if matches!(type_name, "JSON" | "JSONB") {
+        let raw = row.try_get_raw(ordinal).map_err(|e| e.to_string())?;
+        let binary_jsonb =
+            type_name == "JSONB" && raw.format() == sqlx::postgres::PgValueFormat::Binary;
+        let bytes = raw.as_bytes().map_err(|e| e.to_string())?;
+        return pg_json_text(bytes, binary_jsonb).map(EngineValue::Json);
+    }
     let decoded = match type_name {
         "BOOL" => row.try_get::<bool, _>(ordinal).map(EngineValue::Bool),
         "INT2" => row
@@ -1222,9 +1270,6 @@ fn decode_non_null_pg_value(row: &sqlx::postgres::PgRow, ordinal: usize) -> Engi
             .map(EngineValue::Timestamp),
         "DATE" => row.try_get::<NaiveDate, _>(ordinal).map(EngineValue::Date),
         "TIME" => row.try_get::<NaiveTime, _>(ordinal).map(EngineValue::Time),
-        "JSON" | "JSONB" => row
-            .try_get::<serde_json::Value, _>(ordinal)
-            .map(EngineValue::Json),
         "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" => {
             row.try_get::<String, _>(ordinal).map(EngineValue::String)
         }
@@ -1237,7 +1282,7 @@ fn decode_non_null_pg_value(row: &sqlx::postgres::PgRow, ordinal: usize) -> Engi
     };
     // Never error across the FFI boundary for an exotic wire value (AGENTS.md
     // I-3): anything undecodable takes the generic ladder, as before C3.
-    decoded.unwrap_or_else(|_| decode_non_null_engine_value(row, ordinal))
+    Ok(decoded.unwrap_or_else(|_| decode_non_null_engine_value(row, ordinal)))
 }
 
 fn decode_non_null_engine_value<R>(row: &R, ordinal: usize) -> EngineValue
@@ -1342,6 +1387,25 @@ mod tests {
     use sqlx::sqlite::SqlitePoolOptions;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pg_json_text_strips_the_jsonb_version_byte() {
+        let document = r#"{"big": 12345678901234567890123}"#;
+        let mut binary = vec![1];
+        binary.extend_from_slice(document.as_bytes());
+        assert_eq!(super::pg_json_text(&binary, true).unwrap(), document);
+        assert_eq!(
+            super::pg_json_text(document.as_bytes(), false).unwrap(),
+            document
+        );
+    }
+
+    #[test]
+    fn pg_json_text_refuses_another_jsonb_version_without_panicking() {
+        let error = super::pg_json_text(b"\x02{}", true).unwrap_err();
+        assert!(error.contains("version 2"), "{error}");
+        assert!(super::pg_json_text(b"", true).is_err());
+    }
 
     #[test]
     fn classifies_sqlite_urls() {

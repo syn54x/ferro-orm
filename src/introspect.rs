@@ -791,8 +791,9 @@ pub async fn printed_pairs(
         .first()
         .and_then(|row| row.values.first())
         .and_then(|(_, value)| match value {
-            EngineValue::Json(json) => Some(json.clone()),
-            EngineValue::String(text) => serde_json::from_str(text).ok(),
+            EngineValue::Json(text) | EngineValue::String(text) => {
+                serde_json::from_str::<serde_json::Value>(text).ok()
+            }
             _ => None,
         })
         .and_then(|plan| {

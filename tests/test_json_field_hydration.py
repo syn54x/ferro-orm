@@ -29,7 +29,7 @@ from pydantic import Field as PydanticField
 import ferro
 from ferro import DataError, FerroField, Field, Model
 from ferro.models import _hydrated_returning
-from ferro.raw import execute
+from ferro.raw import execute, fetch_all, fetch_one
 
 pytestmark = pytest.mark.backend_matrix
 
@@ -679,3 +679,70 @@ async def test_a_document_with_neither_name_nor_alias_fails_to_hydrate(db_url):
             ValueError, match=r"Failed to hydrate json field AliasLit\.shade"
         ):
             await AliasLit.get(1)
+
+
+BIG = 12345678901234567890123  # past 64 bits, not a power of two
+
+
+class JBigBox(BaseModel):
+    big: int
+
+
+class JDoc(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    data: dict[str, Any] = {}
+
+
+class JBoxed(Model):
+    id: Annotated[int | None, FerroField(primary_key=True)] = None
+    box: JBigBox
+
+
+# Documents another client wrote; a read gives what `json.loads` gives for the
+# text the database stored.
+STORED_DOCUMENTS = {
+    "big": '{"big": %d}' % BIG,
+    "neg": '{"neg": %d}' % -BIG,
+    "edge": '{"edge": %d}' % (2**64),
+    "huge": '{"huge": %d}' % (10**308),
+    "floats": '{"f": [1.7976931348623157e308, 5e-324, 2.2250738585072014e-308, 0.1]}',
+    "nest": '{"nest": [[1, [2, [3]]], {"a": []}]}',
+    "text": '{"s": "naïve – 日本"}',
+}
+
+
+async def _stored_text(db_url: str, written: str) -> str:
+    """Return the text the database stored for `written`; Postgres reprints jsonb."""
+    if "postgres" not in db_url:
+        return written
+    row = await fetch_one('SELECT "data"::text AS "data" FROM "jdoc"')
+    assert row is not None
+    return row["data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written", STORED_DOCUMENTS.values(), ids=STORED_DOCUMENTS)
+async def test_a_json_document_reads_back_as_json_loads_reads_its_stored_text(
+    db_url, written
+):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await execute(f'INSERT INTO "jdoc" ("id", "data") VALUES (1, \'{written}\')')
+        expected = json.loads(await _stored_text(db_url, written))
+        native = (await JDoc.get(1)).data
+        raw = (await fetch_all('SELECT "data" FROM "jdoc"'))[0]["data"]
+    # repr tells an int from the float that compares equal to it
+    assert repr(native) == repr(expected)
+    assert isinstance(raw, str)
+    assert repr(json.loads(raw)) == repr(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_nested_model_reads_an_integer_past_64_bits_exactly(db_url):
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        document = STORED_DOCUMENTS["big"]
+        await execute(f'INSERT INTO "jboxed" ("id", "box") VALUES (1, \'{document}\')')
+        fetched = await JBoxed.get(1)
+    assert type(fetched.box.big) is int
+    assert fetched.box.big == BIG

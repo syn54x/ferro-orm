@@ -981,8 +981,9 @@ pub enum RustValue {
     Date(String),
     /// ISO time string (`format: time`).
     Time(String),
-    /// Parsed JSON object or array column.
-    Json(serde_json::Value),
+    /// A JSON column's document, as the text the database stored; Python's
+    /// `json.loads` parses it once, so an integer past 64 bits stays exact.
+    Json(String),
     /// Binary column bytes.
     Blob(Vec<u8>),
     /// UUID string (`format: uuid`).
@@ -1056,9 +1057,7 @@ impl RustValue {
                 &["time", "fromisoformat"],
             )?
             .call1((s,)),
-            RustValue::Json(v) => {
-                cached_callable(py, &JSON_LOADS, "json", &["loads"])?.call1((v.to_string(),))
-            }
+            RustValue::Json(v) => cached_callable(py, &JSON_LOADS, "json", &["loads"])?.call1((v,)),
             RustValue::Blob(b) => {
                 let bytes = pyo3::types::PyBytes::new(py, &b);
                 Ok(bytes.into_any())
