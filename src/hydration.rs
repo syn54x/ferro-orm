@@ -213,6 +213,63 @@ pub fn hydrate_model_instance<'py>(
     Ok(instance)
 }
 
+/// [DEBUG-1221] idea b: each column's Python name, converter and declaration
+/// position, worked out once per fetch from the first row.
+pub struct RowPlan<'py> {
+    order: Vec<usize>,
+    names: Vec<Bound<'py, pyo3::types::PyString>>,
+    convert: Vec<Option<(String, Bound<'py, PyAny>)>>,
+}
+
+impl<'py> RowPlan<'py> {
+    pub fn new(py: Python<'py>, first: &[(String, RustValue)], converters: &FieldConverters<'py>) -> Self {
+        let mut order: Vec<usize> = (0..first.len()).collect();
+        order.sort_by_key(|&i| converters.order.get(&first[i].0).copied().unwrap_or(usize::MAX));
+        let names = first.iter().map(|(c, _)| pyo3::types::PyString::new(py, c)).collect();
+        let convert = first
+            .iter()
+            .map(|(c, _)| converters.get(c).map(|f| (f.kind.clone(), f.convert.clone())))
+            .collect();
+        Self { order, names, convert }
+    }
+}
+
+/// [DEBUG-1221] idea b: hydrate through a [`RowPlan`]: no sort, no lookup by name.
+pub fn hydrate_model_instance_planned<'py>(
+    py: Python<'py>,
+    cls: &Bound<'py, PyAny>,
+    connection_name: &str,
+    mut fields: Vec<(String, RustValue)>,
+    plan: &RowPlan<'py>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let instance = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
+    let dict_attr = instance.getattr(pyo3::intern!(py, "__dict__"))?;
+    let dict = dict_attr.cast::<pyo3::types::PyDict>()?;
+    let fields_set = pyo3::types::PySet::empty(py)?;
+    for &i in &plan.order {
+        let val = std::mem::replace(&mut fields[i].1, RustValue::None);
+        let mut py_val = val.into_py_any(py)?;
+        if let Some((kind, convert)) = &plan.convert[i]
+            && !py_val.is_none()
+        {
+            py_val = convert.call1((py_val,)).map_err(|err| {
+                let model = cls
+                    .getattr(pyo3::intern!(py, "__name__"))
+                    .and_then(|n| n.extract::<String>())
+                    .unwrap_or_else(|_| "<model>".to_string());
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "Failed to hydrate {kind} field {model}.{}: {err}",
+                    fields[i].0
+                ))
+            })?;
+        }
+        dict.set_item(&plan.names[i], py_val)?;
+        fields_set.add(&plan.names[i])?;
+    }
+    finish_persisted_instance(py, cls, &instance, dict, &fields_set, Some(connection_name))?;
+    Ok(instance)
+}
+
 /// Mark a freshly allocated instance as a row's and set its Pydantic slots:
 /// the tail every instance the hydrator builds shares, complete or unloaded.
 fn finish_persisted_instance<'py>(

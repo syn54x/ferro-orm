@@ -334,7 +334,11 @@ pub fn json_value_to_sea_value(value: &Value) -> SeaValue {
 /// # Returns
 /// Rust-native value ready for [`RustValue::into_py_any`].
 pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: &str) -> RustValue {
-    let codec = plan.codec(col_name);
+    decode_engine_value_codec(value, plan.codec(col_name))
+}
+
+/// [DEBUG-1221] idea b: decode against a codec resolved once per fetch.
+pub fn decode_engine_value_codec(value: EngineValue, codec: Option<&ColumnCodec>) -> RustValue {
     let plan_says_str = matches!(codec, Some(ColumnCodec::Str));
 
     // Typed wire values: natural mapping unless the plan's logical codec is
@@ -471,8 +475,29 @@ pub fn typed_rows_to_parsed_data(
     plan: &ModelCodecPlan,
     pk_col: Option<&str>,
 ) -> Vec<ParsedRow> {
+    // [DEBUG-1221] idea b: every row of one statement has the same columns,
+    // so resolve each position's codec and the key's position once.
+    let Some(first) = rows.first() else { return Vec::new() };
+    let codecs: Vec<Option<&ColumnCodec>> =
+        first.values.iter().map(|(name, _)| plan.codec(name)).collect();
+    let pk_idx = pk_col.and_then(|pk| first.values.iter().position(|(name, _)| name == pk));
     rows.into_iter()
-        .map(|row| typed_row_values_to_parsed(row.values, plan, pk_col))
+        .map(|row| {
+            let mut row_pk_val = None;
+            let mut fields = Vec::with_capacity(row.values.len());
+            for (i, (col_name, value)) in row.values.into_iter().enumerate() {
+                if Some(i) == pk_idx {
+                    row_pk_val = match &value {
+                        EngineValue::I64(v) => Some(v.to_string()),
+                        EngineValue::String(v) => Some(v.clone()),
+                        EngineValue::Uuid(v) => Some(v.hyphenated().to_string()),
+                        _ => None,
+                    };
+                }
+                fields.push((col_name, decode_engine_value_codec(value, codecs[i])));
+            }
+            (row_pk_val, fields)
+        })
         .collect()
 }
 

@@ -1240,6 +1240,7 @@ fn materialize_model_row<'py>(
     fields: Vec<(String, crate::state::RustValue)>,
     py_col_names: &HashMap<String, Py<pyo3::types::PyString>>,
     converters: &crate::hydration::FieldConverters<'py>,
+    row_plan: Option<&crate::hydration::RowPlan<'py>>, // [DEBUG-1221] idea b
 ) -> PyResult<Bound<'py, PyAny>> {
     if use_identity_map
         && let Some(ref pk_val) = row_pk_val
@@ -1265,14 +1266,17 @@ fn materialize_model_row<'py>(
         return Ok(existing);
     }
 
-    let instance = crate::hydration::hydrate_model_instance(
-        py,
-        cls,
-        connection_name,
-        fields,
-        py_col_names,
-        converters,
-    )?;
+    let instance = match row_plan {
+        Some(plan) => crate::hydration::hydrate_model_instance_planned(py, cls, connection_name, fields, plan)?,
+        None => crate::hydration::hydrate_model_instance(
+            py,
+            cls,
+            connection_name,
+            fields,
+            py_col_names,
+            converters,
+        )?,
+    };
 
     if use_identity_map && let Some(pk_val) = row_pk_val {
         identity_map_insert(
@@ -4046,6 +4050,7 @@ pub fn fetch_filtered<'py>(
                             root_fields,
                             &py_col_names,
                             &converters,
+                            None,
                         )?;
 
                         // Walk the hops parent-before-child, tracking this row's
@@ -4112,6 +4117,7 @@ pub fn fetch_filtered<'py>(
                                 hop_fields,
                                 &ctx.py_col_names,
                                 &ctx.converters,
+                                None,
                             )?;
                             crate::hydration::set_loaded_relation(
                                 py,
@@ -4187,6 +4193,9 @@ pub fn fetch_filtered<'py>(
 
                 // The MODEL's hydration converters for full hydration (FF-C C4).
                 let converters = crate::hydration::field_converters_for(py, cls)?;
+                let row_plan = parsed_data
+                    .first()
+                    .map(|(_, first)| crate::hydration::RowPlan::new(py, first, &converters));
 
                 for (row_pk_val, fields) in parsed_data {
                     let instance = materialize_model_row(
@@ -4200,6 +4209,7 @@ pub fn fetch_filtered<'py>(
                         fields,
                         &py_col_names,
                         &converters,
+                        row_plan.as_ref(),
                     )?;
                     results.append(instance)?;
                 }
