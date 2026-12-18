@@ -310,7 +310,7 @@ The fetch, the partial save and the refresh send the statements in the SQLite an
     SET "name" = ?, "updated_at" = ?
     WHERE "id" = ?;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = ?
     LIMIT ?;
@@ -329,7 +329,7 @@ The fetch, the partial save and the refresh send the statements in the SQLite an
     SET "name" = $1, "updated_at" = CAST($2 AS timestamptz)
     WHERE "id" = $3;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = $1
     LIMIT $2;
@@ -357,7 +357,7 @@ The save and the refresh send the statements in the SQLite and PostgreSQL tabs. 
     SET "email" = ?, "name" = ?, "views" = ?, "updated_at" = ?
     WHERE "id" = ?;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = ?
     LIMIT ?;
@@ -371,7 +371,7 @@ The save and the refresh send the statements in the SQLite and PostgreSQL tabs. 
     SET "email" = $1, "name" = $2, "views" = $3, "updated_at" = CAST($4 AS timestamptz)
     WHERE "id" = $5;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = $1
     LIMIT $2;
@@ -408,7 +408,7 @@ The fetch, the save and the refresh send the statements in the SQLite and Postgr
     SET "name" = ?, "views" = ?
     WHERE "id" = ?;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = ?
     LIMIT ?;
@@ -427,7 +427,7 @@ The fetch, the save and the refresh send the statements in the SQLite and Postgr
     SET "name" = $1, "views" = $2
     WHERE "id" = $3;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = $1
     LIMIT $2;
@@ -495,7 +495,7 @@ The update and the refresh send the statements in the SQL tab; on PostgreSQL onl
     SET "views" = "views" + ?, "updated_at" = CURRENT_TIMESTAMP
     WHERE "customer"."id" = ?;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = ?
     LIMIT ?;
@@ -541,7 +541,7 @@ This block needs a PostgreSQL database. It creates a conversation and merges one
     SET "turns" = (COALESCE("turns"::jsonb, '{}'::jsonb)) || CAST($1 AS jsonb)
     WHERE "conversation"."id" = $2;
 
-    SELECT "conversation"."id", "conversation"."turns"
+    SELECT "conversation"."id" AS "id", "conversation"."turns" AS "turns"
     FROM "conversation"
     WHERE "conversation"."id" = $1
     LIMIT $2;
@@ -815,7 +815,7 @@ The update and the refresh send the statements in the SQL tab; on PostgreSQL onl
     SET "name" = ?
     WHERE "customer"."id" = ?;
 
-    SELECT "customer"."email", "customer"."id", "customer"."name", "customer"."plan", "customer"."updated_at", "customer"."views"
+    SELECT "customer"."id" AS "id", "customer"."email" AS "email", "customer"."name" AS "name", "customer"."plan" AS "plan", "customer"."views" AS "views", "customer"."updated_at" AS "updated_at"
     FROM "customer"
     WHERE "customer"."id" = ?
     LIMIT ?;

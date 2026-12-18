@@ -1554,7 +1554,7 @@ The fetch and the load send the statements in the SQL tab; on PostgreSQL only th
     WHERE "transaction"."id" = ?
     LIMIT ?;
 
-    SELECT "account"."id", "account"."label", "account"."owner_id"
+    SELECT "account"."id" AS "id", "account"."label" AS "label", "account"."owner_id" AS "owner_id"
     FROM "account"
     WHERE "account"."id" = ?
     LIMIT ?;

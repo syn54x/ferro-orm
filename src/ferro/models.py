@@ -1205,27 +1205,30 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         name = self.__class__.__ferro_identity__
         route, identity_using = await _instance_transaction_route(self, using, session)
 
-        # The session's object for this key is this instance, so the fetch
-        # refreshes it in place, applying the refresh rule a fetch applies.
+        # The session's object for this key is this instance.
         register_instance(name, str(pk_val), self, route)
-        query = Query(self.__class__, using=route.connection_name).where(
-            _field_eq(pk_field_name, pk_val)
+        # The row is read as a record, not as a second instance: a model
+        # instance would run model_post_init on a copy nobody holds.
+        row = await (
+            Query(self.__class__, using=route.connection_name)
+            .where(_field_eq(pk_field_name, pk_val))
+            .select(*self.__class__.__ferro_columns__)
+            .first()
         )
-        fresh_instance = await query.first()
 
-        if fresh_instance is None:
+        if row is None:
             # A gone row leaves no complete instance behind for a relation to
             # read; an unloaded one stays the session's object for its key.
             if not _unloaded.is_unloaded(self):
                 _core_evict_instance(name, str(pk_val), route)
             raise ModelDoesNotExist(self.__class__, pk_val)
 
-        if fresh_instance is not self:
-            # No identity map: copy the row in, then apply the same rule.
-            _unloaded.fill(self, fresh_instance)
-            prune_stale_relations(self)
-        _set_instance_origin(self, identity_using)
-        _set_persisted(self, True)
+        _unloaded.fill(
+            self,
+            dict(row),
+            {_FERRO_CONNECTION_ATTR: identity_using, _FERRO_PERSISTED_ATTR: True},
+        )
+        prune_stale_relations(self)
 
     async def load(self) -> Self:
         """Fill an unloaded instance from its row, in place, and return it.

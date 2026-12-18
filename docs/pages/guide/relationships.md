@@ -269,7 +269,7 @@ The fetch and the load send the statements in the SQL tab; on PostgreSQL only th
     WHERE "player"."id" = ?
     LIMIT ?;
 
-    SELECT "team"."id", "team"."name"
+    SELECT "team"."id" AS "id", "team"."name" AS "name"
     FROM "team"
     WHERE "team"."id" = ?
     LIMIT ?;

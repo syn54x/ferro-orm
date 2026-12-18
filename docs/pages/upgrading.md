@@ -47,6 +47,7 @@ Sections run newest first. From version X, read every section for a release newe
 
 | You are on | Moving to | Read |
 | --- | --- | --- |
+| `0.34.x` | The release after `0.34` | [After 0.34](#after-034) |
 | `0.33.x` | The release after `0.33` | [After 0.33](#after-033) |
 | `0.30.x` | The release after `0.30` | [After 0.30](#after-030) |
 | `0.29.x` | The release after `0.29` | [After 0.29](#after-029) |
@@ -72,6 +73,12 @@ uv run pytest -W error::DeprecationWarning
 The run catches every change a release announced with a `DeprecationWarning`. It does not catch the silent behaviour changes in `0.14` (`create()` and `save()` stop upserting, and `limit()` or `offset()` on a mutation raise), the `NULL` ordering change in `0.21`, or the Postgres timeouts of `0.22`: those emit no warning, so read their sections.
 
 If you are moving from `0.12` or earlier straight past `0.14`, the deprecated APIs are already removed there and fail with `AttributeError` or `RuntimeError`, not a warning, so the run above catches nothing. Run your suite on `0.13` first, or apply the prompts before you upgrade.
+
+## After 0.34 {#after-034}
+
+### A fetch runs `model_post_init`
+
+Through `0.34`, a fetched instance held `__pydantic_private__ = None`, so reading a private attribute raised, and a model's own `model_post_init` never ran on a fetch. A fetched instance now holds each private attribute's default and runs `model_post_init` as the constructor does. An unloaded instance (a forward relation nothing loaded) holds the defaults but does not run the hook, because the hook could read a column it does not hold; the hook runs once when `include()`, `.load()` or a later fetch of its row fills it. `refresh()` of a complete instance does not run it again. A hook with side effects therefore runs once for every row a fetch builds, so move a side effect that should run only when your code constructs an instance out of `model_post_init`.
 
 ## After 0.33 {#after-033}
 

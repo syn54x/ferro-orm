@@ -7,6 +7,7 @@ this module, so the marker's name and the layout the hydrator writes are
 known here alone.
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 from .exceptions import InstanceNotLoaded
@@ -69,24 +70,31 @@ def repr_args(instance: Any) -> list[tuple[str | None, Any]]:
     return [(pk, instance.__dict__[pk]), (None, _Tag())]
 
 
-def fill(instance: Any, fetched: Any) -> None:
-    """Copy the row `fetched` holds into `instance`, in place.
+def fill(instance: Any, columns: Mapping[str, Any], markers: Mapping[str, Any]) -> None:
+    """Write a row's decoded `columns` into `instance`, in place.
 
     `instance.__dict__` comes out as a fresh hydration lays it out: the
     declared fields in declaration order, then the connection and persisted
-    markers, then what else it cached (its loaded relations). An unloaded
-    instance is complete afterwards. The hydrator fills an instance the
+    `markers`, then what else it cached (its loaded relations). An unloaded
+    instance is complete afterwards and runs `model_post_init(None)` once,
+    when its class sets one, keeping the private defaults it already holds;
+    a complete instance runs nothing. The hydrator fills an instance the
     session holds the same way.
     """
     state = instance.__dict__
+    was_unloaded = MARKER in state
+    fields = {
+        name: columns[name] for name in type(instance).model_fields if name in columns
+    }
     kept = {
         name: value
         for name, value in state.items()
-        if name != MARKER and name not in fetched.__dict__
+        if name != MARKER and name not in fields and name not in markers
     }
     state.clear()
-    state.update(fetched.__dict__)
+    state.update(fields)
+    state.update(markers)
     state.update(kept)
-    object.__setattr__(
-        instance, "__pydantic_fields_set__", set(fetched.__pydantic_fields_set__)
-    )
+    object.__setattr__(instance, "__pydantic_fields_set__", set(fields))
+    if was_unloaded and type(instance).__pydantic_post_init__:
+        instance.model_post_init(None)

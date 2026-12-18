@@ -26,6 +26,7 @@ import pytest
 from pydantic import (
     BaseModel,
     ConfigDict,
+    PrivateAttr,
     TypeAdapter,
     ValidationError,
     computed_field,
@@ -979,3 +980,103 @@ async def test_a_refresh_that_finds_the_row_gone_leaves_the_relation_unloaded(db
         assert player.team is not team
         with pytest.raises(InstanceNotLoaded, match=re.escape(_NOT_LOADED)):
             player.team.name
+
+
+def _declare_hooked() -> SimpleNamespace:
+    """A `Note` with a private cache its `model_post_init` writes, and a `Pin`
+    pointing at it. `ran` lists each instance the hook ran on."""
+    ran: list[object] = []
+
+    class Note(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        body: str
+
+        _cache: dict = PrivateAttr(default_factory=dict)
+
+        def model_post_init(self, context):
+            self._cache["body"] = self.body
+            ran.append(self)
+
+    class Pin(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        note_id: int = Field(foreign_key=Note)
+
+        note: Relation[Note] = Forward("note_id")
+
+    return SimpleNamespace(Note=Note, Pin=Pin, ran=ran)
+
+
+async def _seed_hooked(db_url: str, **connect_options) -> SimpleNamespace:
+    m = _declare_hooked()
+    await ferro.connect(db_url, auto_migrate=True, **connect_options)
+    async with engines.session():
+        await m.Note.create(id=1, body="x")
+        await m.Pin.create(id=1, note_id=1)
+    m.ran.clear()
+    return m
+
+
+@pytest.mark.asyncio
+async def test_an_unloaded_instance_holds_private_defaults_and_runs_no_hook(db_url):
+    m = await _seed_hooked(db_url)
+    async with engines.session():
+        note = (await m.Pin.get(1)).note
+
+        assert note.__pydantic_private__ == {"_cache": {}}
+        assert m.ran == []
+
+
+async def _fill_by_load(m, note):
+    await note.load()
+
+
+async def _fill_by_include(m, note):
+    await m.Pin.select().include(lambda pin: pin.note).first()
+
+
+async def _fill_by_get(m, note):
+    await m.Note.get(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fill", "connect_options"),
+    [
+        (_fill_by_load, {}),
+        (_fill_by_include, {}),
+        (_fill_by_get, {}),
+        (_fill_by_load, {"identity_map": False}),
+    ],
+    ids=["load", "include", "later-get", "load-without-identity-map"],
+)
+async def test_filling_an_unloaded_instance_runs_model_post_init_once(
+    db_url, fill, connect_options
+):
+    m = await _seed_hooked(db_url, **connect_options)
+    async with engines.session():
+        note = (await m.Pin.get(1)).note
+
+        await fill(m, note)
+
+        # Every run counts: a fill builds no other instance that runs the hook.
+        assert len(m.ran) == 1 and m.ran[0] is note
+        assert note.__pydantic_private__ == {"_cache": {"body": "x"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_map", [True, False], ids=["identity-map", "no-map"])
+async def test_refreshing_a_complete_instance_runs_no_hook_and_keeps_private_state(
+    db_url, identity_map
+):
+    m = await _seed_hooked(db_url, identity_map=identity_map)
+    async with engines.session():
+        note = await m.Note.get(1)
+        note._cache["seen"] = True
+        m.ran.clear()
+        await m.Note.where(lambda note: note.id == 1).update(body="y")
+
+        await note.refresh()
+
+        assert note.body == "y"
+        assert m.ran == []
+        assert note.__pydantic_private__ == {"_cache": {"body": "x", "seen": True}}
