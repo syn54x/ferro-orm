@@ -202,7 +202,11 @@ class M2mContext:
     target_col: str
     """The join table column that points at the related model."""
     source_id: Any
-    """The owning instance's primary key."""
+    """The owning instance's primary key, as `save()` stored it."""
+
+    def __post_init__(self) -> None:
+        # Canonicalized here, where the key enters the payload; to_wire_json walks nothing.
+        object.__setattr__(self, "source_id", canonicalize_wire_scalar(self.source_id))
 
     def to_ir_dict(self) -> dict[str, Any]:
         """Convert the details to their payload form.
@@ -1351,6 +1355,6 @@ def to_wire_json(payload: QueryIrPayload) -> str:
         {
             "ir_kind": "query",
             "ir_version": _IR_VERSION,
-            "payload": canonicalize_wire_scalar(payload.to_ir_dict()),
+            "payload": payload.to_ir_dict(),
         }
     )
