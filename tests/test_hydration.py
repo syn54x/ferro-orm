@@ -1,8 +1,8 @@
 import pytest
-from pydantic import ConfigDict
+from pydantic import ConfigDict, PrivateAttr
 
 import ferro
-from ferro import Field, Model
+from ferro import Field, Forward, Model, Relation
 
 pytestmark = pytest.mark.backend_matrix
 
@@ -342,3 +342,103 @@ async def test_hydration_order_with_fk_column_and_retired_field(db_url):
         assert list(got.__dict__) == built_keys
         assert "gone" not in got.model_dump()
         assert "gone" not in got.__dict__
+
+
+def _declare_private_notes():
+    """A `PrivateNote` with two private attributes and a `NotePin` pointing at it."""
+
+    class PrivateNote(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        body: str
+
+        _cache: dict = PrivateAttr(default_factory=dict)
+        _hits: int = PrivateAttr(default=0)
+
+    class NotePin(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        note_id: int = Field(foreign_key=PrivateNote)
+
+        note: Relation[PrivateNote] = Forward("note_id")
+
+    return PrivateNote, NotePin
+
+
+@pytest.mark.asyncio
+async def test_a_fetched_instance_holds_its_private_attribute_defaults(db_url):
+    """A fetch fills `__pydantic_private__` with each default, as the constructor does."""
+    PrivateNote, NotePin = _declare_private_notes()
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await PrivateNote(id=1, body="x").save()
+        await NotePin(id=1, note_id=1).save()
+    built = PrivateNote(id=2, body="y").__pydantic_private__
+
+    async with ferro.engines.session():
+        by_get = await PrivateNote.get(1)
+    async with ferro.engines.session():
+        by_where = (await PrivateNote.where(lambda note: note.id == 1).all())[0]
+    async with ferro.engines.session():
+        pin = await NotePin.select().include(lambda pin: pin.note).first()
+        by_include = pin.note
+
+    assert built == {"_cache": {}, "_hits": 0}
+    for fetched in (by_get, by_where, by_include):
+        assert fetched.__pydantic_private__ == built
+    assert by_get._cache is not by_where._cache
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_runs_model_post_init_once_per_new_instance(db_url):
+    """Each instance a fetch builds runs the hook; a refresh of a held one does not."""
+    ran: list[str] = []
+
+    class HookedNote(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        body: str
+
+        def model_post_init(self, context):
+            ran.append(self.body)
+
+    class HookedPin(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        note_id: int = Field(foreign_key=HookedNote)
+
+        note: Relation[HookedNote] = Forward("note_id")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await HookedNote(id=1, body="x").save()
+        await HookedNote(id=2, body="y").save()
+        await HookedPin(id=1, note_id=1).save()
+    ran.clear()
+
+    async with ferro.engines.session():
+        await HookedPin.select().include(lambda pin: pin.note).all()
+        assert ran == ["x"]
+        await HookedNote.select().order_by(lambda note: note.id).all()
+        await HookedNote.select().order_by(lambda note: note.id).all()
+        await HookedNote.get(1)
+
+    assert ran == ["x", "y"]
+
+
+@pytest.mark.asyncio
+async def test_an_exception_from_model_post_init_fails_the_fetch(db_url):
+    armed = False
+
+    class FailingNote(Model):
+        id: int | None = Field(default=None, primary_key=True)
+        body: str
+
+        def model_post_init(self, context):
+            if armed:
+                raise ValueError("hook")
+
+    await ferro.connect(db_url, auto_migrate=True)
+    async with ferro.engines.session():
+        await FailingNote(id=1, body="x").save()
+    armed = True
+
+    async with ferro.engines.session():
+        with pytest.raises(ValueError, match="hook"):
+            await FailingNote.get(1)
