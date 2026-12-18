@@ -41,9 +41,7 @@ def offset_calls(monkeypatch):
     return calls
 
 
-def test_a_query_literal_is_checked_once_and_no_literal_not_at_all(
-    fresh, offset_calls
-):
+def test_a_query_literal_is_checked_once_and_no_literal_not_at_all(fresh, offset_calls):
     class Order(Model):
         id: int | None = Field(default=None, primary_key=True)
 
