@@ -119,6 +119,16 @@ pub fn field_converters_for<'py>(
 ///
 /// Driven by the const so the list and the initializers cannot drift: a
 /// listed slot with no match arm is a loud error, never a silent skip.
+/// [DEBUG-1221] P1: `object.__setattr__`, skipping the Python `__setattr__` chain.
+fn generic_setattr<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &Bound<'py, pyo3::types::PyString>,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<()> {
+    let rc = unsafe { pyo3::ffi::PyObject_GenericSetAttr(obj.as_ptr(), name.as_ptr(), value.as_ptr()) };
+    if rc == 0 { Ok(()) } else { Err(PyErr::fetch(obj.py())) }
+}
+
 fn init_handled_slots<'py>(
     py: Python<'py>,
     cls: &Bound<'py, PyAny>,
@@ -130,7 +140,7 @@ fn init_handled_slots<'py>(
             // Materialized by the field writes in `apply_decoded_fields`.
             "__dict__" => {}
             "__pydantic_fields_set__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_fields_set__"), fields_set)?;
+                generic_setattr(instance, pyo3::intern!(py, "__pydantic_fields_set__"), fields_set.as_any())?; // [DEBUG-1221] P1
             }
             "__pydantic_extra__" => {
                 let model_config = cls.getattr(pyo3::intern!(py, "model_config"))?;
@@ -143,10 +153,10 @@ fn init_handled_slots<'py>(
                 } else {
                     py.None()
                 };
-                instance.setattr(pyo3::intern!(py, "__pydantic_extra__"), extra_slot)?;
+                generic_setattr(instance, pyo3::intern!(py, "__pydantic_extra__"), extra_slot.bind(py))?; // [DEBUG-1221] P1
             }
             "__pydantic_private__" => {
-                instance.setattr(pyo3::intern!(py, "__pydantic_private__"), py.None())?;
+                generic_setattr(instance, pyo3::intern!(py, "__pydantic_private__"), &py.None().into_bound(py))?; // [DEBUG-1221] P1
             }
             other => {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
