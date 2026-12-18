@@ -818,8 +818,9 @@ pub struct SessionState {
     /// into Python under a shard guard, so GIL-before-shard is the required
     /// lock order (asserted by `debug_assert_gil_held` in operations.rs).
     pub identity_map: DashMap<(String, String, String), Py<PyAny>>,
-    /// Amortized-sweep op counter for `identity_map`.
-    pub identity_ops: AtomicUsize,
+    /// When `identity_map` next sweeps its dead entries, and how many sweeps
+    /// it has run.
+    pub identity_sweep: IdentitySweep,
     /// The pool connection this session pinned under `connection` settings
     /// delivery, and the keys it applied on it (see
     /// [`crate::session_settings::PinnedConnection`]).
@@ -832,6 +833,23 @@ pub struct SessionState {
     pub pinned: Mutex<Option<Arc<crate::session_settings::PinnedConnection>>>,
 }
 
+/// A session identity map's sweep schedule.
+///
+/// The map sweeps once the inserts since its last sweep reach
+/// `max(1024, left)`, `left` being the entries that sweep kept. The map then
+/// never holds more than `2 * left + 1024` entries, live or dead, and a fetch
+/// of N rows sweeps about `log2(N / 1024)` times rather than `N / 1024`.
+/// Touched only with the GIL held, like the map itself.
+#[derive(Default)]
+pub struct IdentitySweep {
+    /// Inserts since the last sweep.
+    pub inserts: AtomicUsize,
+    /// Entries the last sweep left in the map.
+    pub left: AtomicUsize,
+    /// Sweeps run in this session, for `identity_map_stats`.
+    pub sweeps: AtomicUsize,
+}
+
 impl SessionState {
     /// Allocate session state carrying `settings` (empty for a plain session).
     pub fn new(settings: Vec<SessionSetting>) -> Self {
@@ -840,7 +858,7 @@ impl SessionState {
             settings: RwLock::new((0, settings)),
             settings_write_lock: Mutex::new(()),
             identity_map: DashMap::new(),
-            identity_ops: AtomicUsize::new(0),
+            identity_sweep: IdentitySweep::default(),
             pinned: Mutex::new(None),
         }
     }
@@ -986,8 +1004,13 @@ pub enum RustValue {
     Json(String),
     /// Binary column bytes.
     Blob(Vec<u8>),
-    /// UUID string (`format: uuid`).
-    Uuid(String),
+    /// A UUID as its 128-bit value (`format: uuid`), built into `uuid.UUID`
+    /// without parsing text in Python.
+    Uuid(u128),
+    /// Stored text a UUID column holds that Rust does not read as a UUID.
+    /// `uuid.UUID(text)` reads it: it accepts the looser forms Python does,
+    /// and raises its own `ValueError` for text that is no UUID at all.
+    UuidText(String),
     /// Decimal/numeric as string (preserves precision).
     Decimal(String),
     /// SQL `NULL`.
@@ -999,6 +1022,7 @@ static DATE_FROMISOFORMAT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static TIME_FROMISOFORMAT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static UUID_CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static UUID_SAFE_UNKNOWN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DECIMAL_CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 /// Resolve a module attribute path once per process and cache the handle
@@ -1023,6 +1047,48 @@ fn cached_callable<'py>(
             Ok(obj.unbind())
         })?
         .bind(py))
+}
+
+/// Set `name` on `obj` as `object.__setattr__` does, skipping the class's own
+/// `__setattr__`: a model's (Ferro's relation hook, its unloaded check,
+/// Pydantic's handler) or `uuid.UUID`'s, which refuses every write.
+///
+/// # Errors
+/// The `PyErr` the generic attribute write raises.
+pub(crate) fn object_setattr(
+    obj: &Bound<'_, PyAny>,
+    name: &Bound<'_, pyo3::types::PyString>,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    // SAFETY: all three are live, GIL-bound objects for the length of the call.
+    let rc =
+        unsafe { pyo3::ffi::PyObject_GenericSetAttr(obj.as_ptr(), name.as_ptr(), value.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(PyErr::fetch(obj.py()))
+    }
+}
+
+/// Build a `uuid.UUID` from its 128-bit value as pydantic-core does:
+/// `UUID.__new__(UUID)`, then `int` and `is_safe = SafeUUID.unknown` written
+/// with `object.__setattr__`. The result equals `UUID(text)` of the same
+/// value in `==`, `hash`, `str`, `version` and pickling, without running
+/// `UUID.__init__`, which parses the hex in Python.
+///
+/// # Errors
+/// Any `PyErr` importing `uuid` or allocating the object.
+fn uuid_from_u128(py: Python<'_>, value: u128) -> PyResult<Bound<'_, PyAny>> {
+    let cls = cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?;
+    let instance = cls.call_method1(pyo3::intern!(py, "__new__"), (cls,))?;
+    object_setattr(
+        &instance,
+        pyo3::intern!(py, "int"),
+        &value.into_bound_py_any(py)?,
+    )?;
+    let unknown = cached_callable(py, &UUID_SAFE_UNKNOWN, "uuid", &["SafeUUID", "unknown"])?;
+    object_setattr(&instance, pyo3::intern!(py, "is_safe"), unknown)?;
+    Ok(instance)
 }
 
 impl RustValue {
@@ -1062,7 +1128,10 @@ impl RustValue {
                 let bytes = pyo3::types::PyBytes::new(py, &b);
                 Ok(bytes.into_any())
             }
-            RustValue::Uuid(s) => cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?.call1((s,)),
+            RustValue::Uuid(value) => uuid_from_u128(py, value),
+            RustValue::UuidText(s) => {
+                cached_callable(py, &UUID_CLASS, "uuid", &["UUID"])?.call1((s,))
+            }
             RustValue::Decimal(s) => {
                 cached_callable(py, &DECIMAL_CLASS, "decimal", &["Decimal"])?.call1((s,))
             }

@@ -63,12 +63,17 @@ fn route_engine(
     Ok((route.connection_name.clone(), engine, tx_conn, backend))
 }
 
-/// Sweep the map for dead weakrefs every N tracked operations (FF-D D1).
+/// The fewest inserts between two sweeps of a session's identity map for
+/// dead weakrefs (FF-D D1).
 ///
-/// Amortized O(1)/op; memory is bounded by live instances plus at most one
-/// interval of tombstones. Callback-based eviction is deliberately avoided:
-/// a weakref callback fires mid-GC and would re-enter the DashMap, risking a
-/// shard-lock deadlock across the FFI boundary (AGENTS.md I-3).
+/// The map sweeps once the inserts since its last sweep reach this or the
+/// entries that sweep left, whichever is larger (see
+/// [`crate::state::IdentitySweep`]): amortized O(1) per insert, with the map
+/// never holding more than twice what its last sweep left, plus this.
+/// Callback-based eviction
+/// is deliberately avoided: a weakref callback fires mid-GC and would
+/// re-enter the DashMap, risking a shard-lock deadlock across the FFI
+/// boundary (AGENTS.md I-3).
 const IDENTITY_SWEEP_INTERVAL: usize = 1024;
 
 fn weakref_is_live(py: Python<'_>, weak: &Py<PyAny>) -> bool {
@@ -107,13 +112,18 @@ fn debug_assert_gil_held() {
 fn maybe_sweep(
     py: Python<'_>,
     map: &DashMap<(String, String, String), Py<PyAny>>,
-    ops: &std::sync::atomic::AtomicUsize,
+    sweep: &crate::state::IdentitySweep,
 ) {
     debug_assert_gil_held();
     use std::sync::atomic::Ordering;
-    if ops.fetch_add(1, Ordering::Relaxed) % IDENTITY_SWEEP_INTERVAL == IDENTITY_SWEEP_INTERVAL - 1
-    {
+    // Compared with what the last sweep left, never with `map.len()`, which
+    // already counts every insert since that sweep and would never be reached.
+    let since = sweep.inserts.fetch_add(1, Ordering::Relaxed) + 1;
+    if since >= IDENTITY_SWEEP_INTERVAL.max(sweep.left.load(Ordering::Relaxed)) {
         map.retain(|_, weak| weakref_is_live(py, weak));
+        sweep.inserts.store(0, Ordering::Relaxed);
+        sweep.left.store(map.len(), Ordering::Relaxed);
+        sweep.sweeps.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -173,7 +183,7 @@ fn identity_map_insert(
         .unbind();
     let session = session_state(session_id)?;
     session.identity_map.insert(key, weak);
-    maybe_sweep(py, &session.identity_map, &session.identity_ops);
+    maybe_sweep(py, &session.identity_map, &session.identity_sweep);
     Ok(())
 }
 
@@ -223,6 +233,25 @@ pub fn identity_map_len(py: Python<'_>, session_id: Option<String>) -> PyResult<
         .iter()
         .filter(|e| weakref_is_live(py, e.value()))
         .count())
+}
+
+/// The identity map's raw state (test diagnostic): its entries, live and
+/// dead, and the sweeps the session has run. `(0, 0)` with no session.
+#[pyfunction]
+#[pyo3(signature = (session_id=None))]
+pub fn identity_map_stats(session_id: Option<String>) -> PyResult<(usize, usize)> {
+    debug_assert_gil_held();
+    let Some(session_id) = session_id else {
+        return Ok((0, 0));
+    };
+    let session = session_state(&session_id)?;
+    Ok((
+        session.identity_map.len(),
+        session
+            .identity_sweep
+            .sweeps
+            .load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 
 fn tx_get(session_id: Option<&str>, tx_id: &str) -> PyResult<Option<TransactionHandle>> {
@@ -1189,6 +1218,16 @@ fn instances_rows_to_parsed_data(
             );
         }
     }
+    let mut root_decoder = crate::codec::RowDecoder::new(&root.codec_plan, root_pk);
+    let mut hop_decoders: Vec<crate::codec::RowDecoder<'_>> = hops
+        .iter()
+        .map(|hop| {
+            crate::codec::RowDecoder::new(
+                &hop.registration.codec_plan,
+                hop.registration.meta.pk_col.as_deref(),
+            )
+        })
+        .collect();
     rows.into_iter()
         .map(|row| {
             let mut root_values: Vec<(String, EngineValue)> = Vec::new();
@@ -1200,18 +1239,11 @@ fn instances_rows_to_parsed_data(
                     None => root_values.push((name, value)),
                 }
             }
-            let root_parsed =
-                crate::codec::typed_row_values_to_parsed(root_values, &root.codec_plan, root_pk);
-            let hop_parsed = hops
-                .iter()
+            let root_parsed = root_decoder.decode(root_values);
+            let hop_parsed = hop_decoders
+                .iter_mut()
                 .zip(hop_values)
-                .map(|(hop, values)| {
-                    crate::codec::typed_row_values_to_parsed(
-                        values,
-                        &hop.registration.codec_plan,
-                        hop.registration.meta.pk_col.as_deref(),
-                    )
-                })
+                .map(|(decoder, values)| decoder.decode(values))
                 .collect();
             (root_parsed, hop_parsed)
         })
@@ -1235,8 +1267,7 @@ fn materialize_model_row<'py>(
     use_identity_map: bool,
     row_pk_val: Option<String>,
     fields: Vec<(String, crate::state::RustValue)>,
-    py_col_names: &HashMap<String, Py<pyo3::types::PyString>>,
-    converters: &crate::hydration::FieldConverters<'py>,
+    plan: &crate::hydration::ColumnPlan<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
     if use_identity_map
         && let Some(ref pk_val) = row_pk_val
@@ -1251,25 +1282,12 @@ fn materialize_model_row<'py>(
         )?
     {
         let existing = existing_obj.bind(py).clone();
-        crate::hydration::refresh_model_instance(
-            py,
-            cls,
-            &existing,
-            fields,
-            py_col_names,
-            converters,
-        )?;
+        crate::hydration::refresh_model_instance(py, cls, &existing, fields, plan)?;
         return Ok(existing);
     }
 
-    let instance = crate::hydration::hydrate_model_instance(
-        py,
-        cls,
-        connection_name,
-        fields,
-        py_col_names,
-        converters,
-    )?;
+    let instance =
+        crate::hydration::hydrate_model_instance(py, cls, connection_name, fields, plan)?;
 
     if use_identity_map && let Some(pk_val) = row_pk_val {
         identity_map_insert(
@@ -3974,14 +3992,19 @@ pub fn fetch_filtered<'py>(
                     let cls = cls_py.bind(py);
                     let hop_classes = hop_classes_py.bind(py);
 
+                    // Every row has the same columns, so the first one sets
+                    // each model's column plan; with no rows there is nothing
+                    // to build.
+                    let Some((first_root, first_hops)) = parsed_data.first() else {
+                        return Ok(results.into_any().unbind());
+                    };
+
                     // Per-hop Python context, resolved once per fetch (not per
-                    // row): class, registry identity, hydration converters, interned
-                    // column names.
+                    // row): class, registry identity and column plan.
                     struct HopPyCtx<'py> {
                         cls: Bound<'py, PyAny>,
                         identity: String,
-                        converters: crate::hydration::FieldConverters<'py>,
-                        py_col_names: HashMap<String, Py<pyo3::types::PyString>>,
+                        plan: crate::hydration::ColumnPlan<'py>,
                     }
                     let mut hop_ctx: Vec<HopPyCtx<'_>> = Vec::with_capacity(include_hops.len());
                     for (i, hop) in include_hops.iter().enumerate() {
@@ -3995,33 +4018,27 @@ pub fn fetch_filtered<'py>(
                             })?;
                         let identity = crate::state::model_identity(&hop_cls)?;
                         let converters = crate::hydration::field_converters_for(py, &hop_cls)?;
-                        let mut py_col_names = HashMap::new();
-                        if let Some((_, first_hops)) = parsed_data.first() {
-                            for (col_name, _) in &first_hops[i].1 {
-                                py_col_names.insert(
-                                    col_name.clone(),
-                                    pyo3::types::PyString::new(py, col_name).unbind(),
-                                );
-                            }
-                        }
+                        let first_hop = first_hops.get(i).ok_or_else(|| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "fetch_filtered(): the first row carries no columns \
+                                 for included table {:?}.",
+                                hop.table
+                            ))
+                        })?;
+                        let plan =
+                            crate::hydration::ColumnPlan::new(&hop_cls, &first_hop.1, &converters)?;
                         hop_ctx.push(HopPyCtx {
                             cls: hop_cls,
                             identity,
-                            converters,
-                            py_col_names,
+                            plan,
                         });
                     }
 
-                    let mut py_col_names = HashMap::new();
-                    if let Some((first_root, _)) = parsed_data.first() {
-                        for (col_name, _) in &first_root.1 {
-                            py_col_names.insert(
-                                col_name.clone(),
-                                pyo3::types::PyString::new(py, col_name).unbind(),
-                            );
-                        }
-                    }
-                    let converters = crate::hydration::field_converters_for(py, cls)?;
+                    let root_plan = crate::hydration::ColumnPlan::new(
+                        cls,
+                        &first_root.1,
+                        &crate::hydration::field_converters_for(py, cls)?,
+                    )?;
                     let root_model_name: String =
                         cls.getattr(pyo3::intern!(py, "__name__"))?.extract()?;
 
@@ -4035,8 +4052,7 @@ pub fn fetch_filtered<'py>(
                             use_identity_map,
                             root_pk,
                             root_fields,
-                            &py_col_names,
-                            &converters,
+                            &root_plan,
                         )?;
 
                         // Walk the hops parent-before-child, tracking this row's
@@ -4101,8 +4117,7 @@ pub fn fetch_filtered<'py>(
                                 use_identity_map,
                                 hop_pk,
                                 hop_fields,
-                                &ctx.py_col_names,
-                                &ctx.converters,
+                                &ctx.plan,
                             )?;
                             crate::hydration::set_loaded_relation(
                                 py,
@@ -4129,17 +4144,16 @@ pub fn fetch_filtered<'py>(
                 let results = pyo3::types::PyList::empty(py);
                 let cls = cls_py.bind(py);
 
-                let mut py_col_names = HashMap::new();
-                if let Some(first_row) = parsed_data.first() {
-                    for (col_name, _) in &first_row.1 {
-                        py_col_names.insert(
-                            col_name.clone(),
-                            pyo3::types::PyString::new(py, col_name).unbind(),
-                        );
-                    }
-                }
-
                 if let Some(record_cls) = record_cls_py {
+                    let mut py_col_names = HashMap::new();
+                    if let Some(first_row) = parsed_data.first() {
+                        for (col_name, _) in &first_row.1 {
+                            py_col_names.insert(
+                                col_name.clone(),
+                                pyo3::types::PyString::new(py, col_name).unbind(),
+                            );
+                        }
+                    }
                     // Record path (#279): direct-to-dict record construction,
                     // deliberately bypassing the identity map — no lookup, no
                     // insert, no refresh of live instances. The hydration converters are
@@ -4155,14 +4169,15 @@ pub fn fetch_filtered<'py>(
                             "Query plan builds records but projects no fields for them",
                         )
                     })?;
+                    let record_cls = record_cls.bind(py);
                     let record_converters = record_field_converters_for(
                         py,
                         cls,
                         fields_spec,
                         hop_classes_py.as_ref(),
                         &join_plan,
-                    )?;
-                    let record_cls = record_cls.bind(py);
+                    )?
+                    .with_extra_policy_of(record_cls)?;
                     for (_, fields) in parsed_data {
                         let record = crate::hydration::hydrate_record_instance(
                             py,
@@ -4176,8 +4191,16 @@ pub fn fetch_filtered<'py>(
                     return Ok(results.into_any().unbind());
                 }
 
-                // The MODEL's hydration converters for full hydration (FF-C C4).
-                let converters = crate::hydration::field_converters_for(py, cls)?;
+                // Every row has the same columns, so the first one sets the
+                // column plan, over the MODEL's hydration converters (FF-C C4).
+                let Some((_, first_row)) = parsed_data.first() else {
+                    return Ok(results.into_any().unbind());
+                };
+                let plan = crate::hydration::ColumnPlan::new(
+                    cls,
+                    first_row,
+                    &crate::hydration::field_converters_for(py, cls)?,
+                )?;
 
                 for (row_pk_val, fields) in parsed_data {
                     let instance = materialize_model_row(
@@ -4189,8 +4212,7 @@ pub fn fetch_filtered<'py>(
                         use_identity_map,
                         row_pk_val,
                         fields,
-                        &py_col_names,
-                        &converters,
+                        &plan,
                     )?;
                     results.append(instance)?;
                 }
