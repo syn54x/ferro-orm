@@ -13,9 +13,10 @@ import pytest
 
 import ferro
 import ferro._bind_payload as bind_payload
-from ferro import Field, Model
+from ferro import Field, ManyToMany, Model, Relation
 from ferro._bind_payload import canonicalize_wire_scalar
 from ferro.query.wire import compile_query
+from ferro.relations import resolve_relationships
 from ferro.registry import REGISTRY
 
 
@@ -77,9 +78,19 @@ def test_a_many_to_many_read_carries_its_owner_key_canonical(fresh, key):
     class Tag(Model):
         id: int | None = Field(default=None, primary_key=True)
 
-    query = Tag.select()._m2m(
-        "owner_tags", "owner_key", "tag_id", value, owner="Owner", relation="tags"
+    owner_cls = type(
+        "Owner",
+        (Model,),
+        {
+            "__module__": __name__,
+            "__annotations__": {"key": annotation, "tags": Relation[list[Tag]]},
+            "key": Field(primary_key=True),
+            "tags": ManyToMany(through="owner_tags"),
+        },
     )
+    resolve_relationships()
+    query = owner_cls(key=value).tags
+
     compiled = compile_query(query, "fetch")
 
     assert compiled.payload.m2m.source_id == canonicalize_wire_scalar(value)

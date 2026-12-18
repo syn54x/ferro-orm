@@ -126,8 +126,8 @@ def test_to_wire_json_serializes_m2m_context_without_mutating_query_state():
     query_json = compile_query(query, "fetch").wire_json
     payload = json.loads(query_json)
 
-    assert query._m2m_context.source_id == source_id
-    assert isinstance(query._m2m_context.source_id, uuid.UUID)
+    assert query._m2m_context.source_id == canonicalize_wire_scalar(source_id)
+    assert query._m2m_context.source_id == str(source_id)
     assert payload["ir_kind"] == "query"
     assert payload["ir_version"] == 16
     assert payload["payload"]["m2m"]["source_id"] == str(source_id)
