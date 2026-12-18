@@ -1024,6 +1024,32 @@ fn cached_callable<'py>(
         .bind(py))
 }
 
+/// [DEBUG-1221] P2: build the Python value from the parsed JSON directly.
+/// shortcut: numbers past i64/u64 and float rounding not matched to json.loads yet.
+fn json_to_py<'py>(py: Python<'py>, v: serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::IntoPyObjectExt;
+    Ok(match v {
+        serde_json::Value::Null => py.None().into_bound(py),
+        serde_json::Value::Bool(b) => b.into_bound_py_any(py)?,
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() { i.into_bound_py_any(py)? }
+            else if let Some(u) = n.as_u64() { u.into_bound_py_any(py)? }
+            else { n.as_f64().unwrap_or(f64::NAN).into_bound_py_any(py)? }
+        }
+        serde_json::Value::String(s) => s.into_bound_py_any(py)?,
+        serde_json::Value::Array(a) => {
+            let l = pyo3::types::PyList::empty(py);
+            for x in a { l.append(json_to_py(py, x)?)?; }
+            l.into_any()
+        }
+        serde_json::Value::Object(o) => {
+            let d = pyo3::types::PyDict::new(py);
+            for (k, x) in o { d.set_item(k, json_to_py(py, x)?)?; }
+            d.into_any()
+        }
+    })
+}
+
 impl RustValue {
     /// Converts the Rust-native value into a Python object.
     ///
@@ -1056,9 +1082,7 @@ impl RustValue {
                 &["time", "fromisoformat"],
             )?
             .call1((s,)),
-            RustValue::Json(v) => {
-                cached_callable(py, &JSON_LOADS, "json", &["loads"])?.call1((v.to_string(),))
-            }
+            RustValue::Json(v) => json_to_py(py, v), // [DEBUG-1221] P2
             RustValue::Blob(b) => {
                 let bytes = pyo3::types::PyBytes::new(py, &b);
                 Ok(bytes.into_any())
