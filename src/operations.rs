@@ -111,8 +111,11 @@ fn maybe_sweep(
 ) {
     debug_assert_gil_held();
     use std::sync::atomic::Ordering;
-    if ops.fetch_add(1, Ordering::Relaxed) % IDENTITY_SWEEP_INTERVAL == IDENTITY_SWEEP_INTERVAL - 1
-    {
+    // [DEBUG-1221] P4: sweep once per map-size worth of inserts, so the sweeps
+    // of one large fetch cost O(rows), not O(rows^2 / 1024).
+    let since = ops.fetch_add(1, Ordering::Relaxed) + 1;
+    if since >= IDENTITY_SWEEP_INTERVAL.max(map.len()) {
+        ops.store(0, Ordering::Relaxed);
         map.retain(|_, weak| weakref_is_live(py, weak));
     }
 }
