@@ -792,6 +792,7 @@ pub async fn printed_pairs(
         .and_then(|row| row.values.first())
         .and_then(|(_, value)| match value {
             EngineValue::Json(json) => Some(json.clone()),
+            EngineValue::JsonRaw(b) => serde_json::from_slice(b).ok(), // [DEBUG-1221] idea a
             EngineValue::String(text) => serde_json::from_str(text).ok(),
             _ => None,
         })

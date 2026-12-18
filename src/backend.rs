@@ -402,6 +402,8 @@ pub enum EngineValue {
     Decimal(String),
     /// Native `json` / `jsonb`.
     Json(serde_json::Value),
+    /// [DEBUG-1221] idea a: raw JSON text bytes (jsonb's version byte dropped).
+    JsonRaw(Vec<u8>),
     /// SQL `NULL`.
     Null,
 }
@@ -1222,9 +1224,14 @@ fn decode_non_null_pg_value(row: &sqlx::postgres::PgRow, ordinal: usize) -> Engi
             .map(EngineValue::Timestamp),
         "DATE" => row.try_get::<NaiveDate, _>(ordinal).map(EngineValue::Date),
         "TIME" => row.try_get::<NaiveTime, _>(ordinal).map(EngineValue::Time),
-        "JSON" | "JSONB" => row
-            .try_get::<serde_json::Value, _>(ordinal)
-            .map(EngineValue::Json),
+        "JSON" | "JSONB" => row.try_get_raw(ordinal).map(|raw| {
+            // [DEBUG-1221] idea a: binary jsonb is a version byte 1, then the text.
+            use sqlx::ValueRef;
+            let bin = matches!(raw.format(), sqlx::postgres::PgValueFormat::Binary);
+            let bytes = raw.as_bytes().unwrap_or_default();
+            let bytes = if type_name == "JSONB" && bin && bytes.first() == Some(&1) { &bytes[1..] } else { bytes };
+            EngineValue::JsonRaw(bytes.to_vec())
+        }),
         "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" => {
             row.try_get::<String, _>(ordinal).map(EngineValue::String)
         }

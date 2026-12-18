@@ -983,6 +983,8 @@ pub enum RustValue {
     Time(String),
     /// Parsed JSON object or array column.
     Json(serde_json::Value),
+    /// [DEBUG-1221] idea a: raw JSON text, parsed once into Python.
+    JsonRaw(Vec<u8>),
     /// Binary column bytes.
     Blob(Vec<u8>),
     /// UUID string (`format: uuid`).
@@ -1022,6 +1024,21 @@ fn cached_callable<'py>(
             Ok(obj.unbind())
         })?
         .bind(py))
+}
+
+static PYDANTIC_FROM_JSON: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// [DEBUG-1221] idea a: FERRO_1221_JSON=jiter|pydantic|serde picks the parser.
+fn json_raw_to_py<'py>(py: Python<'py>, b: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("FERRO_1221_JSON").unwrap_or_else(|_| "jiter".into()));
+    match mode.as_str() {
+        "pydantic" => cached_callable(py, &PYDANTIC_FROM_JSON, "pydantic_core", &["from_json"])?
+            .call1((pyo3::types::PyBytes::new(py, b),)),
+        "serde" => json_to_py(py, serde_json::from_slice(b).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?),
+        // jiter 0.12.0 (last on PyO3 0.27) does not build under abi3-py39.
+        _ => cached_callable(py, &PYDANTIC_FROM_JSON, "pydantic_core", &["from_json"])?
+            .call1((pyo3::types::PyBytes::new(py, b),)),
+    }
 }
 
 static SAFE_UUID_UNKNOWN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -1102,6 +1119,7 @@ impl RustValue {
             )?
             .call1((s,)),
             RustValue::Json(v) => json_to_py(py, v), // [DEBUG-1221] P2
+            RustValue::JsonRaw(b) => json_raw_to_py(py, &b), // [DEBUG-1221] idea a
             RustValue::Blob(b) => {
                 let bytes = pyo3::types::PyBytes::new(py, &b);
                 Ok(bytes.into_any())

@@ -1904,6 +1904,12 @@ fn engine_row_to_pydict<'py>(
                 .into_bound(py),
             EngineValue::Decimal(s) => s.into_py_any(py)?.into_bound(py),
             EngineValue::Json(v) => v.to_string().into_py_any(py)?.into_bound(py),
+            // [DEBUG-1221] idea a: keep the raw-SQL text as serde printed it.
+            EngineValue::JsonRaw(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&b).into_owned())
+                .into_py_any(py)?
+                .into_bound(py),
         };
         dict.set_item(col_name, py_val)?;
     }

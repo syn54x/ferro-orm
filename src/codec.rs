@@ -387,6 +387,14 @@ pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: 
                 RustValue::Decimal(v)
             };
         }
+        EngineValue::JsonRaw(b) => {
+            // [DEBUG-1221] idea a
+            return if plan_says_str {
+                RustValue::String(String::from_utf8_lossy(&b).into_owned())
+            } else {
+                RustValue::JsonRaw(b)
+            };
+        }
         EngineValue::Json(v) => {
             return if plan_says_str {
                 RustValue::String(v.to_string())
