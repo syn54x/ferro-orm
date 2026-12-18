@@ -31,15 +31,19 @@ misses the cursor row if the query sends `…+00:00` while `save()` wrote `…Z`
   recurse; bytes / `Enum` / int / str / bool / `None` pass through;
   any other `.isoformat()` object raises.
 - Query leaves and position slots: `QueryNode.to_ir_dict` in
-  `src/ferro/query/nodes.py` and `_after_query_values` /
-  `to_wire_json` in `src/ferro/query/wire.py`.
+  `src/ferro/query/nodes.py` and `_after_query_values` in
+  `src/ferro/query/wire.py`. Each literal is canonicalized once, where it
+  enters the payload; `to_wire_json` serializes the payload as given and
+  walks nothing, so a new kind of literal in the payload is canonicalized
+  where it is built.
 - `update()`: `update_bind_payload` runs the helper, then dict-level
   `to_json` (enums still stringify on that path).
 - Many-to-many keys: for `add`, `remove` and `clear`,
   `Query._m2m_owner_key` runs the helper on the owner's key and
   `Query._m2m_keys` on each related key in `src/ferro/query/builder.py`;
-  the read of the relation carries the owner's key in the payload
-  `to_wire_json` canonicalizes. Every statement sends the value `save()`
+  the read of the relation carries the owner's key canonicalized by the
+  same helper where it enters the payload (`M2mContext.__post_init__` in
+  `src/ferro/query/wire.py`). Every statement sends the value `save()`
   wrote, and the core binds it by the join column's storage
   (`join_key_expr`), with no cascade of its own.
 - Raw SQL: `_marshal` in `src/ferro/raw.py` calls the helper for those
