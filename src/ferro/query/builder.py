@@ -9,6 +9,7 @@ reaches the database until a query is awaited through one of its methods.
 # ``wire.compile_query``.
 
 import copy
+from ferro._core import PendingRows as _PendingRows  # [DEBUG-1221] idea e
 from collections.abc import Awaitable
 from typing import (
     TYPE_CHECKING,
@@ -1473,6 +1474,8 @@ class Query(Generic[T]):
             for_update=self._for_update,
             no_key_update=self._no_key_update,
         )
+        if type(rows) is _PendingRows:  # [DEBUG-1221] idea e
+            rows = rows.hydrate()
         if self._before is not None:
             rows.reverse()
         return rows

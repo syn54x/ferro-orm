@@ -146,6 +146,7 @@ fn clear_registry() -> PyResult<()> {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     hydration::verify_pydantic_slot_abi(m.py())?;
     m.add_class::<state::RouteHandle>()?;
+    m.add_class::<operations::PendingRows>()?; // [DEBUG-1221] idea e
     m.add_function(wrap_pyfunction!(schema::register_model_schema, m)?)?;
     m.add_function(wrap_pyfunction!(connection::connect, m)?)?;
     m.add_function(wrap_pyfunction!(connection::_redact_url, m)?)?;

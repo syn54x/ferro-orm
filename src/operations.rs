@@ -4140,6 +4140,24 @@ pub fn fetch_filtered<'py>(
                 typed_rows_to_parsed_data(rows, &schema_for_decode, pk_for_decode)
             };
 
+            // [DEBUG-1221] idea e: hand the decoded rows to the event loop thread.
+            static ON_LOOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if record_cls_py.is_none()
+                && *ON_LOOP.get_or_init(|| std::env::var_os("FERRO_1221_LOOP").is_some())
+            {
+                let pending = PendingRows {
+                    inner: std::sync::Mutex::new(Some(PendingInner {
+                        cls: cls_py,
+                        connection_name: connection_name.clone(),
+                        name: name.clone(),
+                        session_id: session_id.clone(),
+                        use_identity_map,
+                        rows: parsed_data,
+                    })),
+                };
+                return Python::attach(|py| Ok(Py::new(py, pending)?.into_any()));
+            }
+
             Python::attach(|py| {
                 let results = pyo3::types::PyList::empty(py);
                 let cls = cls_py.bind(py);
@@ -4221,6 +4239,64 @@ pub fn fetch_filtered<'py>(
         scope.finish(outcome).await
     };
     pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))
+}
+
+/// [DEBUG-1221] idea e: decoded rows waiting to be built on the caller's thread.
+#[pyclass(module = "ferro._core")]
+pub struct PendingRows {
+    inner: std::sync::Mutex<Option<PendingInner>>,
+}
+
+struct PendingInner {
+    cls: Py<PyAny>,
+    connection_name: String,
+    name: String,
+    session_id: Option<String>,
+    use_identity_map: bool,
+    rows: Vec<ParsedRow>,
+}
+
+#[pymethods]
+impl PendingRows {
+    /// Build the instances, on the thread that calls this.
+    fn hydrate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending rows lock poisoned"))?
+            .take()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("rows already built"))?;
+        let cls = inner.cls.bind(py);
+        let results = pyo3::types::PyList::empty(py);
+        let mut py_col_names = HashMap::new();
+        if let Some(first_row) = inner.rows.first() {
+            for (col_name, _) in &first_row.1 {
+                py_col_names.insert(col_name.clone(), pyo3::types::PyString::new(py, col_name).unbind());
+            }
+        }
+        let converters = crate::hydration::field_converters_for(py, cls)?;
+        let row_plan = inner
+            .rows
+            .first()
+            .map(|(_, first)| crate::hydration::RowPlan::new(py, first, &converters));
+        for (row_pk_val, fields) in inner.rows {
+            let instance = materialize_model_row(
+                py,
+                cls,
+                &inner.connection_name,
+                &inner.name,
+                inner.session_id.as_deref(),
+                inner.use_identity_map,
+                row_pk_val,
+                fields,
+                &py_col_names,
+                &converters,
+                row_plan.as_ref(),
+            )?;
+            results.append(instance)?;
+        }
+        Ok(results.into_any().unbind())
+    }
 }
 
 /// Parse and check a count's plan, and name its statement-log records:
