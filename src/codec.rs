@@ -389,7 +389,7 @@ pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: 
         }
         EngineValue::Json(v) => {
             return if plan_says_str {
-                RustValue::String(v.to_string())
+                RustValue::String(v)
             } else {
                 RustValue::Json(v)
             };
@@ -433,12 +433,12 @@ pub fn decode_engine_value(value: EngineValue, plan: &ModelCodecPlan, col_name: 
                 Ok(parsed) => RustValue::BigInt(parsed),
                 Err(_) => RustValue::String(v),
             },
-            Some(ColumnCodec::Json) => {
-                if let Ok(json_val) = serde_json::from_str(&v) {
-                    RustValue::Json(json_val)
-                } else {
-                    RustValue::String(v)
-                }
+            // A syntax check only: `IgnoredAny` reads no number into a float,
+            // so the text reaches its one parse with every digit.
+            Some(ColumnCodec::Json)
+                if serde_json::from_str::<serde::de::IgnoredAny>(&v).is_ok() =>
+            {
+                RustValue::Json(v)
             }
             _ => RustValue::String(v),
         },

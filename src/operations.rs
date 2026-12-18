@@ -1900,7 +1900,7 @@ fn engine_row_to_pydict<'py>(
                 .into_py_any(py)?
                 .into_bound(py),
             EngineValue::Decimal(s) => s.into_py_any(py)?.into_bound(py),
-            EngineValue::Json(v) => v.to_string().into_py_any(py)?.into_bound(py),
+            EngineValue::Json(v) => v.into_py_any(py)?.into_bound(py),
         };
         dict.set_item(col_name, py_val)?;
     }
@@ -7167,9 +7167,24 @@ mod engine_value_to_rust_value_tests {
             &schema,
             "payload",
         );
-        assert!(
-            matches!(out, RustValue::Json(v) if v.get("k").and_then(|x| x.as_str()) == Some("v"))
-        );
+        assert!(matches!(out, RustValue::Json(v) if v == r#"{"k":"v"}"#));
+    }
+
+    #[test]
+    fn json_column_keeps_an_integer_past_64_bits_as_its_text() {
+        let schema = json_schema();
+        let document = r#"{"big": 12345678901234567890123}"#;
+        let out =
+            engine_value_to_rust_value(EngineValue::String(document.into()), &schema, "payload");
+        assert!(matches!(out, RustValue::Json(v) if v == document));
+    }
+
+    #[test]
+    fn json_column_keeps_text_that_is_not_json_as_a_string() {
+        let schema = json_schema();
+        let out =
+            engine_value_to_rust_value(EngineValue::String("plain".into()), &schema, "payload");
+        assert!(matches!(out, RustValue::String(v) if v == "plain"));
     }
 }
 
