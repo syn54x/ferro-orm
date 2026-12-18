@@ -70,9 +70,7 @@ def repr_args(instance: Any) -> list[tuple[str | None, Any]]:
     return [(pk, instance.__dict__[pk]), (None, _Tag())]
 
 
-def fill(
-    instance: Any, columns: Mapping[str, Any], markers: Mapping[str, Any]
-) -> None:
+def fill(instance: Any, columns: Mapping[str, Any], markers: Mapping[str, Any]) -> None:
     """Write a row's decoded `columns` into `instance`, in place.
 
     `instance.__dict__` comes out as a fresh hydration lays it out: the
