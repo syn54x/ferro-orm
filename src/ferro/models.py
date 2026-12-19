@@ -63,6 +63,7 @@ from .metaclass import (
     prune_cached_relations,
 )
 from .query import Predicate, Query
+from .query.nodes import QueryNode
 from .session import _to_the_end
 from .state import (
     _CURRENT_TRANSACTION,
@@ -1167,8 +1168,16 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         if pk_field_name is None:
             raise RuntimeError(f"Model {cls.__name__} does not define a primary key")
 
-        query = cls.where(_field_eq(pk_field_name, pk), session=session)
-        return await (query.for_update() if for_update else query).first()
+        # prototype #1224: the key predicate is built as the node the lambda
+        # `lambda row: row.<pk> == pk` would build, on a fresh query that no
+        # later call can see, so no stand-in, no parameter lookup and no clone.
+        query = Query(cls, session=session)
+        query.where_clause.append(QueryNode(pk_field_name, "==", pk, owner=cls))
+        query._limit = 1
+        if for_update:
+            query = query.for_update()
+        rows = await query.all()
+        return rows[0] if rows else None
 
     async def refresh(
         self, *, using: str | None = None, session: "Session | None" = None

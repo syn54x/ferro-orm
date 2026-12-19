@@ -9,6 +9,7 @@ import difflib
 import inspect
 import re
 import sys
+from types import FunctionType
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -87,6 +88,17 @@ def _row_name(selector: object, model_cls: type) -> str:
     `lambda sale: ...`), or the model's name in snake case when there is no
     such parameter to read.
     """
+    # prototype #1224: a plain function's parameter names live on its code
+    # object, so read them there; inspect.signature is ~4 us a call. Anything
+    # inspect would treat differently (a method, a partial, __wrapped__ or
+    # __signature__ set) still goes through inspect.
+    if type(selector) is FunctionType and not (
+        "__wrapped__" in selector.__dict__ or "__signature__" in selector.__dict__
+    ):
+        code = selector.__code__
+        if code.co_argcount:
+            return code.co_varnames[0]
+        return _snake(model_cls.__name__)
     try:
         signature = inspect.signature(selector, **_SIGNATURE_OPTIONS)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         parameters = signature.parameters.values()
