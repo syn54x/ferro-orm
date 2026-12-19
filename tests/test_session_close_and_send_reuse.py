@@ -81,9 +81,7 @@ async def test_closing_a_pinned_session_returns_the_reset_awaitable(
 
 @pytest.mark.asyncio
 @pytest.mark.backend_matrix
-async def test_every_terminal_sends_without_building_a_send_pair(
-    db_url, monkeypatch
-):
+async def test_every_terminal_sends_without_building_a_send_pair(db_url, monkeypatch):
     await ferro.connect(db_url, auto_migrate=True)
 
     def refuse(*_args: object, **_kwargs: object) -> None:
