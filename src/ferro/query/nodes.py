@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
+from types import FunctionType
 from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeAlias, TypeVar, get_origin
 
 from .._bind_payload import canonicalize_wire_scalar
@@ -87,6 +88,17 @@ def _row_name(selector: object, model_cls: type) -> str:
     `lambda sale: ...`), or the model's name in snake case when there is no
     such parameter to read.
     """
+    # A plain function keeps its parameter names on its code object, as
+    # inspect.signature reads them, at a fraction of the cost. Whatever
+    # inspect reads differently (wraps, __signature__, a partial, a method)
+    # goes through inspect.
+    if type(selector) is FunctionType and not (
+        "__wrapped__" in selector.__dict__ or "__signature__" in selector.__dict__
+    ):
+        code = selector.__code__
+        if code.co_argcount:
+            return code.co_varnames[0]
+        return _snake(model_cls.__name__)
     try:
         signature = inspect.signature(selector, **_SIGNATURE_OPTIONS)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         parameters = signature.parameters.values()
