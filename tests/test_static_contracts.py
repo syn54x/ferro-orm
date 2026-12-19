@@ -56,15 +56,28 @@ def test_mutating_query_methods_cannot_carry_pagination():
         assert decorators & {"terminal", "_update_terminal"}, (
             f"Query.{method_name} must be a @terminal so .sql() shares its body"
         )
+        # The pair is built once at import (`_send_update = send(...)`), so the
+        # method calls the module-level name and builds no pair of its own.
+        pair = f"_send_{method_name}"
         sends = [
-            tuple(arg.id for arg in node.args if isinstance(arg, ast.Name))
+            node.func.id
             for node in ast.walk(method)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "send"
+            and node.func.id in {"send", pair}
         ]
-        assert sends == [(f"{method_name}_filtered", f"render_{method_name}")], (
-            f"Query.{method_name}() must send through "
+        assert sends == [pair], f"Query.{method_name}() must send through {pair}"
+        bound = [
+            tuple(arg.id for arg in node.value.args if isinstance(arg, ast.Name))
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and [t.id for t in node.targets if isinstance(t, ast.Name)] == [pair]
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "send"
+        ]
+        assert bound == [(f"{method_name}_filtered", f"render_{method_name}")], (
+            f"{pair} must be bound once to "
             f"send({method_name}_filtered, render_{method_name})"
         )
 
