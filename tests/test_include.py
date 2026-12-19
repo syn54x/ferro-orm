@@ -32,7 +32,9 @@ from ferro import (
     Reverse,
     execute,
 )
+from ferro._core import render_count
 from ferro.query import builder as builder_module
+from ferro.query.rendered import send
 
 pytestmark = pytest.mark.backend_matrix
 
@@ -456,7 +458,7 @@ async def test_count_payload_stays_root_instances_under_include(db_url, monkeypa
         captured["envelope"] = json.loads(query_ir_json)
         return 0
 
-    monkeypatch.setattr(builder_module, "count_filtered", _capture)
+    monkeypatch.setattr(builder_module, "_send_count", send(_capture, render_count))
     await ferro.connect(db_url, auto_migrate=True)
 
     await INTransaction.using("default").select().include(lambda t: t.account).count()
