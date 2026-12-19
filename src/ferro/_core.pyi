@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -808,7 +808,7 @@ def open_session(
     settings: Optional[list[tuple[str, str]]] = None,
     declared: Optional[list[tuple[str, str]]] = None,
 ) -> tuple[str, str]: ...
-async def close_session(session_id: str, connection_name: str) -> None: ...
+def close_session(session_id: str, connection_name: str) -> Awaitable[None] | None: ...
 async def set_session_config(
     session_id: str,
     connection_name: str,

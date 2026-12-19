@@ -2536,8 +2536,10 @@ pub fn open_session(
 /// Close a session after all transactions have exited, releasing the
 /// connection it pinned (if it pinned one).
 ///
-/// A session under `transaction` settings delivery holds nothing to release,
-/// and this awaits no round trip for it. A session under `connection`
+/// A session holding no pinned connection, which is every session under
+/// `transaction` settings delivery, has nothing to release: this returns
+/// `None` and no awaitable, so the close makes no trip into tokio. A session
+/// under `connection`
 /// delivery holds one pool connection carrying its settings at
 /// database-session scope; closing resets **exactly the keys it set** and
 /// hands the connection back. Never `RESET ALL`: that would also wipe
@@ -2556,7 +2558,8 @@ pub fn open_session(
 ///         names the reset's records in the statement log.
 ///
 /// Returns:
-///     None
+///     Awaitable[None] | None: The reset to await when the session holds a
+///         pinned connection, else `None`.
 ///
 /// # Errors
 /// `PyRuntimeError` when transactions are still active, when the session is
@@ -2568,12 +2571,19 @@ pub fn close_session(
     py: Python<'_>,
     session_id: String,
     connection_name: String,
-) -> PyResult<Bound<'_, PyAny>> {
+) -> PyResult<Option<Bound<'_, PyAny>>> {
     let log = operation_log(py, crate::sql_log::SETTINGS, &connection_name, no_secrets)?;
     ensure_session_idle_for_close(&session_id)?;
     let session = unregister_session(&session_id).ok_or_else(|| {
         pyo3::exceptions::PyRuntimeError::new_err(format!("Session '{}' is not active", session_id))
     })?;
+
+    // An empty, unlocked pin slot has nothing to reset, so the close needs no
+    // trip into tokio. A held slot, or one an operation is still pinning,
+    // keeps the reset future below.
+    if session.pinned.try_lock().is_ok_and(|slot| slot.is_none()) {
+        return Ok(None);
+    }
 
     let operation = async move {
         let pin = session.pinned.lock().await.take();
@@ -2582,7 +2592,7 @@ pub fn close_session(
             None => Ok(()),
         }
     };
-    pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation))
+    pyo3_async_runtimes::tokio::future_into_py(py, crate::sql_log::scope(log, operation)).map(Some)
 }
 
 /// Mutate a live session's effective settings (`Session.set_config`, #411).
