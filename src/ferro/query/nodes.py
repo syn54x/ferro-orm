@@ -81,6 +81,11 @@ else:
     _SIGNATURE_OPTIONS = {}
 
 
+# A function attribute through which inspect.signature reads other parameters
+# than the function's code object lists.
+_SIGNATURE_OVERRIDES = ("__wrapped__", "__signature__", "__partialmethod__")
+
+
 def _row_name(selector: object, model_cls: type) -> str:
     """The name an error gives the row a lambda receives.
 
@@ -90,10 +95,10 @@ def _row_name(selector: object, model_cls: type) -> str:
     """
     # A plain function keeps its parameter names on its code object, as
     # inspect.signature reads them, at a fraction of the cost. Whatever
-    # inspect reads differently (wraps, __signature__, a partial, a method)
-    # goes through inspect.
-    if type(selector) is FunctionType and not (
-        "__wrapped__" in selector.__dict__ or "__signature__" in selector.__dict__
+    # inspect reads differently (wraps, __signature__, a partial or
+    # partialmethod, a method) goes through inspect.
+    if type(selector) is FunctionType and selector.__dict__.keys().isdisjoint(
+        _SIGNATURE_OVERRIDES
     ):
         code = selector.__code__
         if code.co_argcount:

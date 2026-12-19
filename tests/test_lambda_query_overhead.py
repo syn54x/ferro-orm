@@ -118,6 +118,11 @@ class _Holder:
     def method(self, order):
         return order.id == 1
 
+    def _scaled(self, scale, order):
+        return order.id == scale
+
+    partial_method = functools.partialmethod(_scaled, 1)
+
 
 _SELECTORS: dict[str, Any] = {
     "lambda": lambda order: order.id == 1,
@@ -132,6 +137,7 @@ _SELECTORS: dict[str, Any] = {
     "partial": functools.partial(lambda scale, order: order.id == scale, 1),
     "callable object": _CallableObject(),
     "bound method": _Holder().method,
+    "partialmethod read from its class": _Holder.partial_method,
     "builtin": len,
 }
 
