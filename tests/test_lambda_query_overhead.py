@@ -160,7 +160,7 @@ def _dump(row: Any) -> Any:
 
 
 def _by_key(model: type[Model], pk: Any) -> Callable[[Any], Any]:
-    key = model.__ferro_pk__
+    key: Any = model.__ferro_pk__
     return lambda row: getattr(row, key) == pk
 
 
@@ -314,7 +314,9 @@ async def test_a_key_lookup_sends_its_lambda_querys_statement(
     for run in _LOOKUPS[lookup]:
         async with engines.session():
             await LookupOrder.where(lambda order: order.id == 1).delete()
-            await LookupTicket.where(lambda ticket: ticket.code == _TICKET_CODE).delete()
+            await LookupTicket.where(
+                lambda ticket: ticket.code == _TICKET_CODE
+            ).delete()
             await LookupOrder(id=1, customer_id=3, status="open").save()
             await LookupTicket(code=_TICKET_CODE, title="t").save()
         async with engines.session():
@@ -357,15 +359,15 @@ def _wire_where(query: Any) -> list[dict[str, Any]]:
     return json.loads(compile_query(query, "fetch").wire_json)["payload"]["where"]
 
 
-def _conditional(flag: bool, value: int) -> Callable[[Any], Any]:
+def _conditional(flag: bool, value: int) -> Any:
     return lambda order: (order.customer_id == value) if flag else (order.id == value)
 
 
-def _none_of(ids: list[int]) -> Callable[[Any], Any]:
+def _none_of(ids: list[int]) -> Any:
     return lambda order: functools.reduce(operator.and_, [order.id != i for i in ids])
 
 
-def _status_is(status: str | None) -> Callable[[Any], Any]:
+def _status_is(status: str | None) -> Any:
     return lambda order: order.status == status
 
 

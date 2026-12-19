@@ -817,6 +817,29 @@ class Query(Generic[T]):
         _register_join_paths(node, new._joins)
         return new
 
+    def _where_key(self, pk: Any) -> Self:
+        """Add the condition that the primary key equals `pk`.
+
+        The condition is the one `where(lambda row: row.<key> == pk)` adds,
+        built with no lambda and no row stand-in.
+
+        Args:
+            pk: The primary key value to match.
+
+        Returns:
+            A new query with the condition added.
+        """
+        new = self._clone()
+        new.where_clause.append(
+            QueryNode(
+                getattr(self.model_cls, "__ferro_pk__", None),
+                "==",
+                pk,
+                owner=self.model_cls,
+            )
+        )
+        return new
+
     @overload
     def select(self) -> Self: ...
 
