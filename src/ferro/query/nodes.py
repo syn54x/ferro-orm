@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
+from types import FunctionType
 from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeAlias, TypeVar, get_origin
 
 from .._bind_payload import canonicalize_wire_scalar
@@ -80,6 +81,11 @@ else:
     _SIGNATURE_OPTIONS = {}
 
 
+# A function attribute through which inspect.signature reads other parameters
+# than the function's code object lists.
+_SIGNATURE_OVERRIDES = ("__wrapped__", "__signature__", "__partialmethod__")
+
+
 def _row_name(selector: object, model_cls: type) -> str:
     """The name an error gives the row a lambda receives.
 
@@ -87,6 +93,17 @@ def _row_name(selector: object, model_cls: type) -> str:
     `lambda sale: ...`), or the model's name in snake case when there is no
     such parameter to read.
     """
+    # A plain function keeps its parameter names on its code object, as
+    # inspect.signature reads them, at a fraction of the cost. Whatever
+    # inspect reads differently (wraps, __signature__, a partial or
+    # partialmethod, a method) goes through inspect.
+    if type(selector) is FunctionType and selector.__dict__.keys().isdisjoint(
+        _SIGNATURE_OVERRIDES
+    ):
+        code = selector.__code__
+        if code.co_argcount:
+            return code.co_varnames[0]
+        return _snake(model_cls.__name__)
     try:
         signature = inspect.signature(selector, **_SIGNATURE_OPTIONS)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
         parameters = signature.parameters.values()

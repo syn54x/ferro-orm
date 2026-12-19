@@ -945,8 +945,8 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
 
         if pk_val is not None:
             name = self.__class__.__ferro_identity__
-            query = Query(self.__class__, using=route.connection_name).where(
-                _field_eq(pk_field_name, pk_val)
+            query = Query(self.__class__, using=route.connection_name)._where_key(
+                pk_val
             )
             await query.delete()
             _core_evict_instance(name, str(pk_val), route)
@@ -1167,7 +1167,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         if pk_field_name is None:
             raise RuntimeError(f"Model {cls.__name__} does not define a primary key")
 
-        query = cls.where(_field_eq(pk_field_name, pk), session=session)
+        query = Query(cls, session=session)._where_key(pk)
         return await (query.for_update() if for_update else query).first()
 
     async def refresh(
@@ -1211,7 +1211,7 @@ class Model(BaseModel, CheckerGeneric[K], metaclass=ModelMetaclass):
         # instance would run model_post_init on a copy nobody holds.
         row = await (
             Query(self.__class__, using=route.connection_name)
-            .where(_field_eq(pk_field_name, pk_val))
+            ._where_key(pk_val)
             .select(*self.__class__.__ferro_columns__)
             .first()
         )
@@ -1730,7 +1730,7 @@ class ModelConnection[M: Model]:
                 f"Model {self.model_cls.__name__} does not define a primary key"
             )
 
-        query = self.where(_field_eq(pk_field_name, pk))
+        query = self.select()._where_key(pk)
         return await (query.for_update() if for_update else query).first()
 
     async def bulk_create(self, instances: list[M]) -> int:

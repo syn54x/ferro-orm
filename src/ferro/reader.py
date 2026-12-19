@@ -228,14 +228,10 @@ class ModelReader(BaseModel, Generic[M], metaclass=_ModelReaderMeta):
     async def _by_key(
         cls, pk: Any, *, using: str | None = None, session: Session | None = None
     ) -> Self | None:
-        from .models import _field_eq
-
         model = cls.dto_model
-        key = model.__ferro_pk__
-        if key is None:
+        if model.__ferro_pk__ is None:
             raise RuntimeError(f"Model {model.__name__} does not define a primary key")
-        query = cls._query(using=using, session=session).where(_field_eq(key, pk))
-        return await query.first()
+        return await cls._query(using=using, session=session)._where_key(pk).first()
 
     @classmethod
     async def get(cls, pk: Any, *, session: Session | None = None) -> Self:
