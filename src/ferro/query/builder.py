@@ -88,6 +88,12 @@ _Target = TypeVar("_Target", bound="Model | None")
 # always goes through Rows._wrap — never pydantic validation (ADR-0007).
 _ROWS_OF_ROW: type[Rows[Row]] = Rows[Row]
 
+# Each terminal sends through one pair, built here once rather than per call.
+_send_fetch = send(fetch_filtered, render_fetch)
+_send_count = send(count_filtered, render_count)
+_send_update = send(update_filtered, render_update)
+_send_delete = send(delete_filtered, render_delete)
+
 
 def _dotted_order_key(entry: OrderByEntry) -> str:
     """``account.label`` for a traversed key, ``id`` for a root key."""
@@ -1487,7 +1493,7 @@ class Query(Generic[T]):
         """
         compiled = compile_query(self, "fetch")
         route = await self._transaction_or_using()
-        rows = await send(fetch_filtered, render_fetch)(
+        rows = await _send_fetch(
             self.model_cls,
             compiled.wire_json,
             route,
@@ -1526,7 +1532,7 @@ class Query(Generic[T]):
         self._refuse_lock(f"{operation}()")
         compiled = compile_query(self, "count")
         route = await self._transaction_or_using()
-        return await send(count_filtered, render_count)(
+        return await _send_count(
             model_identity(self.model_cls),
             compiled.wire_json,
             route,
@@ -1605,7 +1611,7 @@ class Query(Generic[T]):
         else:
             compiled = compile_query(self, "update", assignments=fields)
         route = await self._transaction_or_using()
-        return await send(update_filtered, render_update)(
+        return await _send_update(
             model_identity(self.model_cls),
             compiled.wire_json,
             route,
@@ -1652,7 +1658,7 @@ class Query(Generic[T]):
         self._refuse_lock("delete()")
         compiled = compile_query(self, "delete")
         route = await self._transaction_or_using()
-        return await send(delete_filtered, render_delete)(
+        return await _send_delete(
             model_identity(self.model_cls),
             compiled.wire_json,
             route,
@@ -2535,7 +2541,7 @@ class ProjectedQuery(Query[T]):
         """
         compiled = compile_query(self, "fetch")
         route = await self._transaction_or_using()
-        records = await send(fetch_filtered, render_fetch)(
+        records = await _send_fetch(
             self.model_cls,
             compiled.wire_json,
             route,
