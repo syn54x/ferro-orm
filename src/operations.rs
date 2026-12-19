@@ -2539,10 +2539,9 @@ pub fn open_session(
 /// A session holding no pinned connection, which is every session under
 /// `transaction` settings delivery, has nothing to release: this returns
 /// `None` and no awaitable, so the close makes no trip into tokio. A session
-/// under `connection`
-/// delivery holds one pool connection carrying its settings at
-/// database-session scope; closing resets **exactly the keys it set** and
-/// hands the connection back. Never `RESET ALL`: that would also wipe
+/// under `connection` delivery holds one pool connection carrying its
+/// settings at database-session scope; closing resets **exactly the keys it
+/// set** and hands the connection back. Never `RESET ALL`: that would also wipe
 /// pool-level state such as the `search_path` Ferro's `after_connect` hook
 /// installs, so every later query on that connection would resolve tables in
 /// the wrong schema.
